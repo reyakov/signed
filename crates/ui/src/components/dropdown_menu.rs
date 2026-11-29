@@ -236,8 +236,13 @@ impl RenderOnce for DropdownMenu {
             })
         };
 
-        let trigger_bounds: TriggerBoundsCell = Rc::new(RefCell::new(None));
-        let chevron_bounds: TriggerBoundsCell = Rc::new(RefCell::new(None));
+        // Keyed so the panel can anchor to bounds captured by the last paint.
+        let trigger_bounds: TriggerBoundsCell = window
+            .use_keyed_state((self.id.clone(), "trigger-bounds"), cx, |_, _| {
+                Rc::new(RefCell::new(None)) as TriggerBoundsCell
+            })
+            .read(cx)
+            .clone();
 
         let items = if self.open {
             self.items
@@ -247,6 +252,7 @@ impl RenderOnce for DropdownMenu {
             Rc::from([])
         };
 
+        let chevron_bounds: TriggerBoundsCell = Rc::new(RefCell::new(None));
         let on_close = Some(on_open.clone());
 
         let spec = MenuPanelSpec {

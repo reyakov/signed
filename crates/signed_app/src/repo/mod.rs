@@ -26,7 +26,7 @@ use ui::clipboard::CopyRow;
 use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::dropdown_menu::DropdownMenu;
 use ui::icons::{Icon, IconRole};
-use ui::layout::panel::Panel;
+use ui::layout::panel::{Panel, SplitSide};
 use ui::layout::root::RootContext as _;
 use ui::menu::MenuItem;
 use ui::popover::Popover;
@@ -35,12 +35,14 @@ use ui::spinner::Spinner;
 use ui::theme::ActiveTheme as _;
 use ui::tooltip::Tooltip;
 
+mod about;
 pub mod dialogs;
 pub mod files;
 pub mod helpers;
 pub mod history;
 pub mod refs;
 
+use about::RepoAboutView;
 use files::RepoFilesView;
 use helpers::{CommitTree, RepoData, clone_group};
 use history::RepoHistoryView;
@@ -1379,6 +1381,30 @@ impl RepoDetailView {
         AboutModel::sync(&mut self.header, &self.store, nip05.as_deref(), cx);
     }
 
+    /// Opens the repository's announcement in the split pane.
+    fn open_about(&mut self, cx: &mut Context<Self>) {
+        let Some(announcement) = self.store.read(cx).announcement.as_ref() else {
+            return;
+        };
+        let id = SharedString::from(format!("about:{}", announcement.panel_key()));
+
+        let store = self.store.clone();
+        let directory = self.directory.clone();
+
+        log_dropped(self.workspace.update(cx, |workspace, cx| {
+            workspace.panels().clone().update(cx, |panels, cx| {
+                let view = cx.new(|_| RepoAboutView::new(store, directory));
+                panels.insert_split_at(
+                    id,
+                    RepoAboutView::WIDTH,
+                    SplitSide::Trailing,
+                    Arc::new(view),
+                    cx,
+                );
+            });
+        }));
+    }
+
     pub(super) fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.store.read(cx).addr().is_none() {
             return self.render_init_banner(cx);
@@ -1557,16 +1583,10 @@ impl RepoDetailView {
 
                                 let mut items = vec![MenuItem::new("About").handler({
                                     let weak = weak_menu_items.clone();
-                                    let announcement = Arc::clone(&announcement_for_menu);
 
                                     move |_, cx| {
                                         if let Err(error) = weak.update(cx, |this, cx| {
-                                            let dialog = dialogs::about::AboutDialog::new(
-                                                Arc::clone(&announcement),
-                                                this.directory.clone(),
-                                                cx,
-                                            );
-                                            cx.open_dialog(dialog);
+                                            this.open_about(cx);
                                         }) {
                                             log::warn!("failed to open about: {error}");
                                         }
@@ -1766,21 +1786,35 @@ impl RepoDetailView {
 
         let owner = self.directory.read(cx).profile(&announcement.owner, cx);
         let owner_name = owner.name();
+        let owner_key = announcement.owner;
 
         h_flex()
             .min_w_0()
             .gap_2()
             .child(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
+                Button::new(format!("repo-owner:{}", owner_key.to_hex()))
+                    .variant(ButtonVariant::Ghost)
+                    .small()
+                    .fully_rounded(false)
+                    .accessibility_label(owner_name.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        log_dropped(this.workspace.update(cx, |root, cx| {
+                            root.open_profile(owner_key, window, cx);
+                        }));
+                    }))
                     .child(
-                        Avatar::new(announcement.owner)
-                            .name(owner_name.clone())
-                            .picture(owner.picture())
-                            .small(),
-                    )
-                    .child(div().min_w_0().text_xs().truncate().child(owner_name)),
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(
+                                Avatar::new(owner_key)
+                                    .name(owner_name.clone())
+                                    .picture(owner.picture())
+                                    .fully_rounded(true)
+                                    .small(),
+                            )
+                            .child(div().min_w_0().text_xs().truncate().child(owner_name)),
+                    ),
             )
             .when(!rest.is_empty(), |this| {
                 this.child(

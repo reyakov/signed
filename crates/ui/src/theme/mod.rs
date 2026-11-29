@@ -295,6 +295,7 @@ impl Theme {
         let window_variant = ThemeVariant::from_appearance(window.appearance());
         let theme = cx.global::<Theme>();
         let engine = cx.global::<ThemeEngine>();
+
         if engine.mode_override.is_none()
             && engine
                 .preset
@@ -538,9 +539,11 @@ impl ThemeEngine {
             let preset = engine.preset.as_ref().map(|(_, def)| def.clone());
             let mode_override = engine.mode_override;
             let custom = engine.custom.clone();
+
             let variant = mode_override
                 .or(preset.as_ref().and_then(|def| def.mode()))
                 .unwrap_or(system_appearance);
+
             (
                 preset,
                 mode_override,
@@ -552,8 +555,10 @@ impl ThemeEngine {
         let resolved = ResolvedTheme::resolve(&system, preset.as_ref(), mode_override, custom);
 
         cx.set_reduce_motion(resolved.accessibility.reduce_motion);
+
         let theme = Theme::from_resolved(resolved);
         let theme_changed = cx.try_global::<Theme>() != Some(&theme);
+
         if theme_changed {
             cx.set_global(theme);
             cx.refresh_windows();

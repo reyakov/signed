@@ -113,10 +113,9 @@ impl Styled for Avatar {
 }
 
 impl RenderOnce for Avatar {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
         let size = self.size;
-        let side = size.avatar_rems() * window.rem_size();
 
         let radius = if self.fully_rounded {
             theme.radius.full
@@ -143,7 +142,6 @@ impl RenderOnce for Avatar {
             .when(!has_picture, |avatar| {
                 avatar.child(PixelAvatar {
                     seed,
-                    side,
                     radius,
                     fully_rounded: self.fully_rounded,
                 })
@@ -155,7 +153,6 @@ impl RenderOnce for Avatar {
 #[derive(IntoElement)]
 struct PixelAvatar {
     seed: u64,
-    side: Pixels,
     radius: Pixels,
     fully_rounded: bool,
 }
@@ -207,16 +204,11 @@ impl RenderOnce for PixelAvatar {
             .to_hsla()
         };
 
-        let inset = if self.fully_rounded {
-            self.side / GRID_SIZE as f32
-        } else {
-            Pixels::ZERO
-        };
+        let fully_rounded = self.fully_rounded;
 
         div()
             .flex_none()
-            .size(self.side)
-            .p(inset)
+            .size_full()
             .rounded(self.radius)
             .bg(Hsla {
                 a: PIXEL_AVATAR_TINT_ALPHA,
@@ -224,18 +216,33 @@ impl RenderOnce for PixelAvatar {
             })
             .child(
                 canvas(
-                    |bounds, _, _| bounds.size,
-                    move |bounds, area, window, _| {
-                        let cell = area.width / GRID_SIZE as f32;
+                    move |bounds, _, _| {
+                        // Rounded avatars keep one empty cell between art and edge.
+                        let inset = if fully_rounded {
+                            bounds.size.width / GRID_SIZE as f32
+                        } else {
+                            Pixels::ZERO
+                        };
+
+                        Bounds {
+                            origin: bounds.origin + point(inset, inset),
+                            size: size(
+                                bounds.size.width - inset * 2.0,
+                                bounds.size.height - inset * 2.0,
+                            ),
+                        }
+                    },
+                    move |_bounds, area, window, _| {
+                        let cell = area.size.width / GRID_SIZE as f32;
                         for (index, value) in pattern.iter().enumerate() {
                             if *value == 0 {
                                 continue;
                             }
                             let color = if *value == 2 { shade } else { main };
-                            let top_left = bounds.origin
+                            let top_left = area.origin
                                 + point(
-                                    (index % GRID_SIZE) as f32 * cell,
-                                    (index / GRID_SIZE) as f32 * cell,
+                                    cell * (index % GRID_SIZE) as f32,
+                                    cell * (index / GRID_SIZE) as f32,
                                 );
                             window.paint_quad(fill(
                                 Bounds {

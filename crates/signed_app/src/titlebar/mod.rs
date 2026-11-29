@@ -435,6 +435,7 @@ impl TitlebarView {
         let picture = profile.picture();
         let public_key = profile.public_key();
         let weak = self.weak.clone();
+        let app = self.app.clone();
 
         Menu::new("user-menu")
             .open(self.user_menu_open)
@@ -467,6 +468,14 @@ impl TitlebarView {
             })
             .items(move |_, _| {
                 vec![
+                    MenuItem::new("View profile").handler({
+                        let app = app.clone();
+                        move |window, cx| {
+                            log_dropped(app.update(cx, |root, cx| {
+                                root.open_profile(public_key, window, cx);
+                            }));
+                        }
+                    }),
                     MenuItem::new("Settings").handler({
                         let weak = weak.clone();
                         move |_, cx| {
