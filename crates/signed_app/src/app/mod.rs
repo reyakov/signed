@@ -127,9 +127,11 @@ impl AppRoot {
     pub fn mount(window: &mut Window, cx: &mut App) -> Entity<Root> {
         let root = cx.new(|cx| Root::new(window, cx));
         let content = cx.new(|cx| AppRoot::new(window, cx));
+
         root.update(cx, |root, cx| {
             root.set_content(content, cx);
         });
+
         root
     }
 

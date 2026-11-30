@@ -12,8 +12,6 @@ mod repos;
 mod state;
 mod sync_status;
 
-use std::path::{Path, PathBuf};
-
 pub use backend::{Backend, BackendEvent};
 pub use bootstrap::{sync_bootstrap_only, user_grasp_list_servers};
 pub use checkouts::CheckoutsStore;
@@ -26,17 +24,25 @@ pub use push::{GraspServer, PushOutcome};
 pub use refresh::{RefreshGate, RefreshRequest};
 pub use repo::RepoStore;
 pub use repos::RepoListStore;
+use settings::SettingsStore;
 pub use signed_git::{Nip34Binding, Nip34Kind};
 use signed_nostr::NostrBackend;
 pub use state::{GitPushMode, GitPushPolicy, GitRef, PushStep, PushStepStatus, SyncState};
 pub use sync_status::{CheckoutSyncStatus, SyncEvent, SyncStatusDirectory, SyncStatusStore};
 
-pub fn init(
-    db_path: impl AsRef<Path>,
-    repos_root: impl Into<PathBuf>,
-    scan_paths: Vec<PathBuf>,
-    cx: &mut App,
-) -> anyhow::Result<()> {
+/// Loads the settings, creates the data directories and installs the stores every frontend shares.
+pub fn init(cx: &mut App) -> anyhow::Result<()> {
+    SettingsStore::set_global(cx.new(|_| SettingsStore::new(paths::settings_file())), cx);
+
+    let settings = SettingsStore::global(cx);
+    let scan_paths = settings.read(cx).settings().local_repos.scan_paths.clone();
+
+    for dir in [paths::nostr_dir(), paths::repos_dir()] {
+        if let Err(error) = std::fs::create_dir_all(dir) {
+            log::warn!("failed to create {}: {error}", dir.display());
+        }
+    }
+
     // rustls uses the `aws_lc_rs` provider by default.
     if rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -45,7 +51,7 @@ pub fn init(
         log::debug!("a crypto provider is already installed");
     }
 
-    let db_path = db_path.as_ref().to_path_buf();
+    let db_path = paths::nostr_dir().to_path_buf();
 
     let backend = match cx
         .foreground_executor()
@@ -73,9 +79,9 @@ pub fn init(
             if backend.is_ok() {
                 cx.show_system_notification(gpui::SystemNotification {
                     tag: "signed-nostr-db".into(),
-                    title: "Nostr cache unavailable".into(),
+                    title: "Nostr Storage unavailable".into(),
                     body: format!(
-                        "{} could not be opened; this session uses a temporary cache",
+                        "{} could not be opened, this session uses a temporary storage",
                         db_path.display()
                     )
                     .into(),
@@ -89,7 +95,7 @@ pub fn init(
 
     let (client, signer) = (backend.client, backend.signer);
 
-    Mirrors::install(repos_root);
+    Mirrors::install(paths::repos_dir().to_path_buf());
 
     Backend::set_global(cx.new(|cx| Backend::new(client, signer, cx)), cx);
     RepoListStore::set_global(cx.new(RepoListStore::new), cx);

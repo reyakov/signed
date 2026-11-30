@@ -29,8 +29,8 @@ icons = [
 [dependencies]
 metadata = { path = "../crates/metadata" }
 paths = { path = "../crates/paths" }
-settings = { path = "../crates/settings" }
-signed_app = { path = "../crates/signed_app" }
+settings.workspace = true
+signed_app.workspace = true
 signed_state = { path = "../crates/signed_state" }
 
 gpui.workspace = true

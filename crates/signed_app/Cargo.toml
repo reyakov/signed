@@ -7,7 +7,7 @@ publish.workspace = true
 [dependencies]
 metadata = { path = "../metadata" }
 paths = { path = "../paths" }
-settings = { path = "../settings" }
+settings.workspace = true
 signed_core = { path = "../signed_core" }
 signed_git = { path = "../signed_git" }
 signed_nostr = { path = "../signed_nostr" }
@@ -23,6 +23,7 @@ log.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+tempfile = "3"
 
 [lints]
 workspace = true

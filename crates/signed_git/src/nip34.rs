@@ -1,4 +1,6 @@
+use anyhow::Result;
 use nostr::prelude::*;
+use signed_core::Announcement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nip34Kind {
@@ -59,5 +61,38 @@ impl Nip34Binding {
             identifier,
             grasp_urls,
         }
+    }
+}
+
+/// A repository's `nip34.json`, the local metadata `nak git` keeps.
+#[derive(serde::Serialize)]
+pub struct Nip34Metadata {
+    pub identifier: String,
+    pub name: String,
+    pub description: String,
+    /// The owner's public key, encoded as `npub`.
+    pub owner: String,
+    /// Grasp server hostnames.
+    #[serde(rename = "grasp-servers")]
+    pub grasp_servers: Vec<String>,
+    #[serde(rename = "earliest-unique-commit")]
+    pub earliest_unique_commit: String,
+}
+
+impl Nip34Metadata {
+    /// The metadata of an announced repository.
+    pub fn from_announcement(announcement: &Announcement) -> Result<Self> {
+        Ok(Self {
+            identifier: announcement.id.clone(),
+            name: announcement.name.clone().unwrap_or_default(),
+            description: announcement.description.clone().unwrap_or_default(),
+            owner: announcement.owner.to_bech32()?,
+            grasp_servers: announcement
+                .relays
+                .iter()
+                .filter_map(|relay| relay.domain().map(str::to_owned))
+                .collect(),
+            earliest_unique_commit: announcement.euc.clone().unwrap_or_default(),
+        })
     }
 }

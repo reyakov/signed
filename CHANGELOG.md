@@ -4,11 +4,14 @@
 
 ### Added
 
+- Add a `si` command line interface that opens the desktop app and clones, publishes, syncs and deletes repositories with the app's identity, data and keychain, without the app running
+- Install the `si` command from Settings, which links the binary built next to the app into a folder on your PATH
 - Add a confirmation dialog before deleting a repository
 - Browse the files of a commit as of that commit from the Commits list, the short id on a row shows the commit's files in place of the worktree and the branch selector shows the commit until a branch or tag is picked again
 
 ### Changed
 
+- Publishing a local repository now also writes a `nak git` compatible `nip34.json` into it, kept out of the repository through `.git/info/exclude`
 - Show a pull request's description, commits and changes in one scrollable main panel, and its discussion with a pinned comment form in the split pane
 - Show the repository owner's avatar and the pull request title in a pull request's tab
 - Show each pull request commit's id, title and changed line counts on one row
@@ -26,6 +29,7 @@
 
 ### Fixed
 
+- Fix a long description in Settings pushing its control past the dialog's edge, the description now wraps inside the row
 - Fix the status badge on issue and pull request rows sitting below the title instead of centered with it
 - Fix opening a local repository or switching its branch discarding uncommitted changes, a checkout now refuses to overwrite uncommitted edits or untracked files and leaves the branch untouched when it fails
 - Fix viewing a commit diff crashing when the repository configures an external diff driver

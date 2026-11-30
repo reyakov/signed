@@ -11,7 +11,7 @@ mod worktree;
 pub use cache::GitCache;
 pub use diff::{CommitDiff, DiffHunk, DiffLine, DiffLineKind, DiffStatus, FileDiff};
 pub use history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
-pub use nip34::{GraspSignals, Nip34Binding, Nip34Kind};
+pub use nip34::{GraspSignals, Nip34Binding, Nip34Kind, Nip34Metadata};
 pub use patch::PatchParser;
 pub use repo::{Repo, RepoRefState};
 pub use scan::LocalRepo;

@@ -8,7 +8,8 @@ publish.workspace = true
 signed_core = { path = "../signed_core" }
 signed_git = { path = "../signed_git" }
 signed_nostr = { path = "../signed_nostr" }
-settings = { path = "../settings" }
+settings.workspace = true
+paths = { path = "../paths" }
 utils = { path = "../utils" }
 
 nostr.workspace = true

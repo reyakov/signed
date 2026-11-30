@@ -12,7 +12,7 @@ use nostr::prelude::*;
 use crate::GixResultExt as _;
 use crate::diff::{CommitDiff, DiffStatus, FileDiff, HunkCollector, PatchCollector};
 use crate::history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
-use crate::nip34::{GraspSignals, Nip34Binding, Nip34Json, Nip34Kind};
+use crate::nip34::{GraspSignals, Nip34Binding, Nip34Json, Nip34Kind, Nip34Metadata};
 use crate::sync::{RefSync, RepoSyncStatus};
 use crate::worktree::WorktreeSnapshot;
 
@@ -1844,6 +1844,42 @@ impl Repo {
             config.set_raw_value("nostr.repo", naddr).into_anyhow()?;
             Ok(())
         })
+    }
+
+    /// Writes `nak`'s `nip34.json` into the worktree and keeps the file out of the repository.
+    pub fn write_nip34_json(&self, metadata: &Nip34Metadata) -> Result<()> {
+        let workdir = self
+            .inner
+            .workdir()
+            .ok_or_else(|| anyhow::anyhow!("the repository has no worktree"))?;
+
+        let json = serde_json::to_string_pretty(metadata)?;
+        std::fs::write(workdir.join("nip34.json"), json)?;
+
+        let exclude = self.inner.common_dir().join("info").join("exclude");
+        let mut content = match std::fs::read_to_string(&exclude) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error.into()),
+        };
+
+        if content.lines().any(|line| line.trim() == "nip34.json") {
+            return Ok(());
+        }
+
+        if !content.is_empty() && !content.ends_with('\n') {
+            content.push('\n');
+        }
+
+        content.push_str("nip34.json\n");
+        std::fs::create_dir_all(
+            exclude
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("invalid exclude path"))?,
+        )?;
+        std::fs::write(&exclude, content)?;
+
+        Ok(())
     }
 
     /// Matches grasp URLs by shape: two path segments with an npub owner.

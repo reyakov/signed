@@ -1,5 +1,7 @@
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use gpui::{
     AnyElement, App, AppContext as _, Div, ElementId, Entity, IntoElement, ParentElement as _,
     PathPromptOptions, SharedString, Styled as _, WeakEntity, Window, div, px,
@@ -9,12 +11,18 @@ use ui::button::{Button, ButtonVariant};
 use ui::common::{StyledExt as _, h_flex, v_flex};
 use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState};
+use ui::layout::root::RootContext as _;
 use ui::select::{Select, SelectOption};
 use ui::theme::ActiveTheme as _;
+use ui::toast::Toast;
 use ui::tooltip::Tooltip;
 
 use crate::settings::{PathRow, ServerRow, SettingsDialog};
 use crate::shared::labels::ServerInputExt as _;
+use crate::shared::log_dropped;
+
+/// The name of the command line tool's binary.
+const CLI_NAME: &str = "si";
 
 /// The title and description a settings row or block opens with.
 fn setting_header(
@@ -44,7 +52,7 @@ pub fn setting_row(
         .w_full()
         .justify_between()
         .gap_4()
-        .child(setting_header(cx, title, description))
+        .child(setting_header(cx, title, description).flex_1().min_w_0())
         .child(div().w(px(200.)).flex_shrink_0().child(control))
         .into_any_element()
 }
@@ -372,4 +380,181 @@ fn choose_default_folder(
         dialog.tasks.push(task);
     })
     .ok();
+}
+
+/// Where the `si` command is installed.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) enum CliInstall {
+    /// The app was built without the `si` binary next to it.
+    Missing,
+    NotInstalled,
+    Installed(PathBuf),
+}
+
+/// The folders `si` is installed into in order of preference, the first one that accepts it.
+fn cli_install_dirs() -> Vec<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        // Windows puts this per-user folder on the PATH.
+        return vec![PathBuf::from(local).join("Microsoft").join("WindowsApps")];
+    }
+
+    vec![PathBuf::from("/usr/local/bin"), paths::user_bin_dir()]
+}
+
+/// Where the `si` command built with this app is installed.
+pub(crate) fn current_cli_install() -> CliInstall {
+    cli_install(
+        paths::sibling_binary(CLI_NAME).as_deref(),
+        &cli_install_dirs(),
+    )
+}
+
+/// Whether `binary` is installed, given the folders it may live in.
+pub(crate) fn cli_install(binary: Option<&Path>, dirs: &[PathBuf]) -> CliInstall {
+    let Some(binary) = binary else {
+        return CliInstall::Missing;
+    };
+
+    let Some(name) = binary.file_name() else {
+        return CliInstall::NotInstalled;
+    };
+
+    for dir in dirs {
+        let link = dir.join(name);
+
+        if is_cli_link(&link, binary) {
+            return CliInstall::Installed(link);
+        }
+    }
+
+    CliInstall::NotInstalled
+}
+
+/// Whether `link` is this app's installed `binary`.
+fn is_cli_link(link: &Path, binary: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        link.is_file()
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::fs::read_link(link).is_ok_and(|target| target == binary)
+    }
+}
+
+/// Installs `binary` into the first folder of `dirs` that accepts it, returning the installed path.
+pub(crate) fn install_cli_binary(binary: &Path, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> {
+    let mut failure = None;
+
+    for dir in dirs {
+        match install_into(binary, dir) {
+            Ok(link) => return Ok(link),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error.into()),
+            Err(error) => failure = Some(error),
+        }
+    }
+
+    let failure =
+        failure.unwrap_or_else(|| std::io::Error::other("there is no folder to install into"));
+
+    Err(failure.into())
+}
+
+/// Links `binary` into `dir`, creating the folder when it does not exist yet.
+fn install_into(binary: &Path, dir: &Path) -> std::io::Result<PathBuf> {
+    let name = binary
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "the binary has no name"))?;
+    let link = dir.join(name);
+
+    if let Err(error) = replace_link(binary, &link) {
+        if error.kind() != ErrorKind::NotFound {
+            return Err(error);
+        }
+
+        std::fs::create_dir_all(dir)?;
+        replace_link(binary, &link)?;
+    }
+
+    Ok(link)
+}
+
+/// Points `link` at `binary`, replacing a previous install and leaving any other file untouched.
+fn replace_link(binary: &Path, link: &Path) -> std::io::Result<()> {
+    if let Ok(metadata) = link.symlink_metadata() {
+        // A previous install is a symlink, or a copy on Windows.
+        if metadata.file_type().is_symlink() || cfg!(windows) {
+            std::fs::remove_file(link)?;
+        } else {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!("{} already exists and was left untouched", link.display()),
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        std::fs::copy(binary, link)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::os::unix::fs::symlink(binary, link)?;
+    }
+
+    Ok(())
+}
+
+/// The description of the command line tool row for the current install state.
+pub(crate) fn cli_description(cli: &CliInstall) -> SharedString {
+    match cli {
+        CliInstall::Missing => {
+            "The `si` binary was not found next to the app, so there is nothing to install.".into()
+        }
+        CliInstall::NotInstalled => {
+            "Install the `si` command to manage repositories from a terminal.".into()
+        }
+        CliInstall::Installed(link) => format!(
+            "`si` is installed at {}. Its folder must be on your PATH.",
+            link.display()
+        )
+        .into(),
+    }
+}
+
+/// The button of the command line tool row.
+pub(crate) fn install_cli_button(this: &WeakEntity<SettingsDialog>, cli: &CliInstall) -> Button {
+    let label = match cli {
+        CliInstall::Installed(_) => "Reinstall",
+        _ => "Install",
+    };
+
+    Button::new("settings-install-cli")
+        .label(label)
+        .w_full()
+        .disabled(matches!(cli, CliInstall::Missing))
+        .on_click({
+            let this = this.clone();
+            move |_, _, cx| install_cli(&this, cx)
+        })
+}
+
+fn install_cli(this: &WeakEntity<SettingsDialog>, cx: &mut App) {
+    let installed = paths::sibling_binary(CLI_NAME)
+        .with_context(|| "the `si` binary was not found next to the app")
+        .and_then(|binary| install_cli_binary(&binary, &cli_install_dirs()));
+
+    log_dropped(this.update(cx, |dialog, cx| {
+        dialog.refresh_cli();
+
+        if let Err(error) = &installed {
+            cx.toast(
+                Toast::new(format!("Failed to install `si`: {error:#}")).icon(IconRole::Warning),
+            );
+        }
+
+        cx.notify();
+    }));
 }

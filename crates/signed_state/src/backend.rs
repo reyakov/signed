@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,8 +11,8 @@ use nostr::event::IntoEventBuilder;
 use nostr::nips::nip19::Nip19Coordinate;
 use nostr_connect::prelude::*;
 use nostr_sdk::prelude::*;
-use signed_core::{Announcement, Filters, RepoAddr};
-use signed_git::{GitCache, Repo};
+use signed_core::{Announcement, Deletions, Filters, RepoAddr};
+use signed_git::{GitCache, Nip34Metadata, Repo};
 use signed_nostr::{SignedAuthUrlHandler, UniversalSigner, Update};
 
 use crate::bootstrap::{
@@ -229,9 +229,20 @@ impl Backend {
         let task: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
             let content = match user.await {
                 Ok(Some((_username, secret))) => String::from_utf8(secret)?,
-                _ => {
+                Ok(None) => {
                     this.update(cx, |this, cx| {
                         if this.session == session {
+                            cx.emit(BackendEvent::SignerRequired);
+                        }
+                    })?;
+                    return Ok(());
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        if this.session == session {
+                            cx.emit(BackendEvent::error(format!(
+                                "failed to read the stored credential: {error}"
+                            )));
                             cx.emit(BackendEvent::SignerRequired);
                         }
                     })?;
@@ -798,8 +809,6 @@ impl Backend {
                 .await;
             }
 
-            // The ngit-compatible `nostr.repo` marker makes the next scan
-            // detect the repository instead of offering to publish it again.
             let coordinate = RepoAddr::new(event.pubkey, repo_id.clone());
             match Nip19Coordinate::new(coordinate.into(), servers.clone()).to_bech32() {
                 Ok(naddr) => {
@@ -814,7 +823,27 @@ impl Backend {
                 Err(error) => log::warn!("failed to encode the repository coordinate: {error}"),
             }
 
-            Announcement::from_event(&event).ok_or_else(|| anyhow!("failed to parse announcement"))
+            let announcement = Announcement::from_event(&event)
+                .ok_or_else(|| anyhow!("failed to parse announcement"))?;
+
+            Self::write_nip34_json(&path, &announcement, cx).await;
+
+            Ok(announcement)
+        })
+    }
+
+    /// Records the announcement in `nak`'s `nip34.json`, which keeps itself out of the repository.
+    fn write_nip34_json(path: &Path, announcement: &Announcement, cx: &mut AsyncApp) -> Task<()> {
+        let metadata = Nip34Metadata::from_announcement(announcement);
+        let path = path.to_path_buf();
+
+        cx.background_spawn(async move {
+            let written =
+                metadata.and_then(|metadata| Repo::open(&path)?.write_nip34_json(&metadata));
+
+            if let Err(error) = written {
+                log::warn!("failed to write nip34.json: {error:#}");
+            }
         })
     }
 
@@ -1078,6 +1107,45 @@ impl Backend {
         })
     }
 
+    /// The latest announcement of `addr` and its latest state's `HEAD`, syncing the bootstrap relays when the database has neither.
+    pub async fn load_announcement(
+        client: &Client,
+        addr: &RepoAddr,
+    ) -> Result<Option<(Announcement, Option<String>)>, Error> {
+        if let Some(found) = Self::stored_announcement(client, addr).await? {
+            return Ok(Some(found));
+        }
+
+        sync_bootstrap_only(client, addr.announcement_filter(), SyncOptions::default()).await?;
+        Self::stored_announcement(client, addr).await
+    }
+
+    async fn stored_announcement(
+        client: &Client,
+        addr: &RepoAddr,
+    ) -> Result<Option<(Announcement, Option<String>)>, Error> {
+        let db = client.database();
+        let deletions = Deletions::from_events(db.query(Filters::deletions()).await?);
+
+        let announcement = db
+            .query(addr.announcement_filter())
+            .await?
+            .into_iter()
+            .filter(|event| !deletions.is_deleted(event))
+            .max_by_key(|event| event.created_at)
+            .and_then(|event| Announcement::from_event(&event));
+
+        let head = db
+            .query(addr.state_filter())
+            .await?
+            .into_iter()
+            .filter(|event| !deletions.is_deleted(event))
+            .max_by_key(|event| event.created_at)
+            .and_then(|event| SyncState::parse(&event).head);
+
+        Ok(announcement.map(|announcement| (announcement, head)))
+    }
+
     fn bootstrap_user(&mut self, public_key: PublicKey, cx: &mut Context<Self>) {
         let client = self.client.clone();
 
@@ -1155,6 +1223,7 @@ impl Backend {
 
     pub fn sign_out(&mut self, cx: &mut Context<Self>) {
         self.supersede_session();
+
         // Nothing may be signed with the identity the user just left.
         self.signer.swap_inner(Keys::generate());
         self.current_user = None;
@@ -1177,8 +1246,10 @@ impl Backend {
             Ok::<(), Error>(())
         })
         .detach();
+
         cx.emit(BackendEvent::SignerChanged);
         cx.emit(BackendEvent::SignerRequired);
+
         cx.notify();
     }
 
