@@ -133,12 +133,14 @@ impl Inbox {
         format!("signed-inbox-state:{}", me.to_hex())
     }
 
-    async fn load_state(client: &Client, me: PublicKey) -> Result<Option<InboxReadState>, Error> {
-        let filter = Filter::new()
+    fn state_filter(me: PublicKey) -> Filter {
+        Filter::new()
             .kind(Kind::ApplicationSpecificData)
-            .identifier(Self::inbox_state_d_tag(me));
+            .identifier(Self::inbox_state_d_tag(me))
+    }
 
-        let events = client.database().query(filter).await?;
+    async fn load_state(client: &Client, me: PublicKey) -> Result<Option<InboxReadState>, Error> {
+        let events = client.database().query(Self::state_filter(me)).await?;
 
         let Some(event) = events.into_iter().max_by_key(|event| event.created_at) else {
             return Ok(None);
@@ -159,12 +161,15 @@ impl Inbox {
         me: PublicKey,
         state: &InboxReadState,
     ) -> Result<(), Error> {
+        let db = client.database();
+        db.delete(Self::state_filter(me)).await?;
+
         let event = EventBuilder::new(Kind::ApplicationSpecificData)
             .content(serde_json::to_string(state)?)
             .tags([Tag::identifier(Self::inbox_state_d_tag(me))])
             .finalize(&Keys::generate())?;
 
-        client.database().save_event(&event).await?;
+        db.save_event(&event).await?;
 
         Ok(())
     }

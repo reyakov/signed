@@ -46,6 +46,20 @@ impl Default for GraspServersSettings {
     }
 }
 
+impl GraspServersSettings {
+    /// The configured defaults, or the built-in servers when the list is empty.
+    pub fn servers(&self) -> Vec<String> {
+        if self.default_servers.is_empty() {
+            DEFAULT_GRASP_SERVERS
+                .iter()
+                .map(|server| (*server).to_owned())
+                .collect()
+        } else {
+            self.default_servers.clone()
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalReposSettings {

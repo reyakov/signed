@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -52,10 +52,7 @@ impl LocalReposStore {
             return;
         };
 
-        let mut repos = (*self.repos).clone();
-        repos.remove(index);
-
-        self.repos = Arc::new(repos);
+        Arc::make_mut(&mut self.repos).remove(index);
 
         cx.notify();
     }
@@ -121,6 +118,10 @@ impl LocalReposStore {
         own: &[Announcement],
     ) -> Vec<ResolvedLocalRepo> {
         let shown: HashSet<RepoAddr> = own.iter().map(Announcement::addr).collect();
+        let known: HashMap<RepoAddr, &Announcement> = known
+            .iter()
+            .map(|announcement| (announcement.addr(), announcement))
+            .collect();
 
         repos
             .iter()
@@ -135,11 +136,7 @@ impl LocalReposStore {
 
                 let announcement = addr
                     .as_ref()
-                    .and_then(|addr| {
-                        known
-                            .iter()
-                            .find(|announcement| announcement.addr() == *addr)
-                    })
+                    .and_then(|addr| known.get(addr).copied())
                     .cloned();
 
                 Some(ResolvedLocalRepo {

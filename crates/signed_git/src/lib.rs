@@ -15,7 +15,7 @@ pub use nip34::{GraspSignals, Nip34Binding, Nip34Kind, Nip34Metadata};
 pub use patch::PatchParser;
 pub use repo::{Repo, RepoRefState};
 pub use scan::LocalRepo;
-pub use sync::{RefSync, RepoSyncStatus};
+pub use sync::RepoSyncStatus;
 pub use worktree::WorktreeSnapshot;
 
 pub(crate) trait GixResultExt<T> {

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -15,8 +15,8 @@ use nostr::prelude::{PublicKey, Url};
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{FileCommit, GitCache, Repo};
 use signed_state::{
-    Backend, BackendEvent, LocalReposStore, Mirrors, Nip34Binding, Nip34Kind, PushStepStatus,
-    RefreshGate, RefreshRequest, RepoListStore, RepoStore, SyncStatusDirectory,
+    Backend, BackendEvent, LocalReposStore, Nip34Binding, Nip34Kind, PushStepStatus, RefreshGate,
+    RefreshRequest, RepoListStore, RepoStore,
 };
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
@@ -150,8 +150,6 @@ pub struct RepoDetailView {
     tasks: Vec<Task<Result<(), Error>>>,
     /// Profiles rendered by the header and maintainers.
     pub(super) directory: Entity<ProfileDirectory>,
-    /// Sync status feeding the per-commit sync buttons.
-    sync_directory: Entity<SyncStatusDirectory>,
     /// Only a commit sync reports push steps; republish stays silent.
     sync_progress: bool,
     /// Folds mirror refreshes requested while one is running.
@@ -206,7 +204,6 @@ impl RepoDetailView {
         let backend = Backend::global(cx);
         let weak = cx.weak_entity();
 
-        let sync_directory = SyncStatusDirectory::new(cx);
         let files = cx.new(RepoFilesView::new);
 
         let tabs = AppRoot::repo_tabs(&store, &workspace, cx);
@@ -216,12 +213,6 @@ impl RepoDetailView {
             cx.new(|_| RepoHistoryView::new(store.clone(), workspace.clone(), weak.clone()));
 
         let mut subscriptions = vec![];
-
-        subscriptions.push(
-            cx.observe_in(&sync_directory, window, |this, _, window, cx| {
-                this.sync_history_source(window, cx);
-            }),
-        );
 
         subscriptions.push(cx.subscribe(&backend, |this, _, event, cx| {
             let BackendEvent::PushProgress { addr, status } = event else {
@@ -276,7 +267,6 @@ impl RepoDetailView {
             refs,
             tasks: Vec::new(),
             directory: ProfileDirectory::new(cx),
-            sync_directory,
             sync_progress: false,
             mirror_refresh: RefreshGate::default(),
             repo_menu_open: false,
@@ -316,8 +306,6 @@ impl RepoDetailView {
             .push(cx.observe_in(store, window, |this, store, window, cx| {
                 this.sync_header(cx);
                 this.track_profiles(cx);
-                this.track_sync_status(cx);
-
                 if !this.repo_started && store.read(cx).announcement.is_some() {
                     this.load_repo(window, cx);
                 } else if this.loading
@@ -332,6 +320,11 @@ impl RepoDetailView {
 
                 cx.notify();
             }));
+        self._subscriptions.push(cx.subscribe_in(
+            store,
+            window,
+            |this, _store, _event, window, cx| this.sync_history_source(window, cx),
+        ));
     }
 
     fn track_profiles(&mut self, cx: &mut Context<Self>) {
@@ -362,16 +355,6 @@ impl RepoDetailView {
         });
     }
 
-    fn track_sync_status(&mut self, cx: &mut Context<Self>) {
-        let Some(addr) = self.store.read(cx).addr().cloned() else {
-            return;
-        };
-
-        self.sync_directory.update(cx, |directory, cx| {
-            directory.track([addr], cx);
-        });
-    }
-
     /// Commits list a local checkout with unpushed commits, so they can be synced one by one.
     fn history_source(&self, displayed: &Path, cx: &App) -> PathBuf {
         let store = self.store.read(cx);
@@ -380,9 +363,9 @@ impl RepoDetailView {
             return displayed.to_path_buf();
         }
 
-        let Some(addr) = store.addr() else {
+        if store.addr().is_none() {
             return displayed.to_path_buf();
-        };
+        }
         let owned = Backend::global(cx)
             .read(cx)
             .current_user()
@@ -392,10 +375,12 @@ impl RepoDetailView {
             return displayed.to_path_buf();
         }
 
-        let statuses = self.sync_directory.read(cx).statuses_of(addr);
+        let statuses = &store.sync_statuses;
         statuses
             .iter()
-            .find(|checkout| checkout.status.head.is_some() && checkout.status.ahead_total > 0)
+            .find(|checkout| {
+                checkout.status.head.is_some() && !checkout.status.ahead_commits.is_empty()
+            })
             .map(|checkout| checkout.path.clone())
             .unwrap_or_else(|| displayed.to_path_buf())
     }
@@ -418,21 +403,15 @@ impl RepoDetailView {
         let backend = Backend::global(cx);
         let checkout = self.history.read(cx).worktree().map(Path::to_path_buf);
 
-        let ahead = self
-            .store
+        let is_owner = backend
             .read(cx)
-            .addr()
-            .cloned()
-            .filter(|_| {
-                let user = backend.read(cx).current_user();
-                user.is_some_and(|user| self.store.read(cx).is_author(&user))
-            })
-            .map(|addr| {
-                self.sync_directory
-                    .read(cx)
-                    .ahead_commits_of(&addr, checkout.as_deref())
-            })
-            .unwrap_or_default();
+            .current_user()
+            .is_some_and(|user| self.store.read(cx).is_author(&user));
+        let ahead = if is_owner {
+            self.store.read(cx).ahead_commits(checkout.as_deref())
+        } else {
+            HashMap::new()
+        };
 
         self.history.update(cx, |history, cx| {
             history.set_ahead(ahead, cx);
@@ -465,7 +444,6 @@ impl RepoDetailView {
         self.loading = true;
         self.error = None;
         self.track_profiles(cx);
-        self.track_sync_status(cx);
         cx.notify();
 
         let (announcement, local_path) = {
@@ -512,7 +490,7 @@ impl RepoDetailView {
         let disk = {
             let addr = addr.clone();
             cx.background_spawn(async move {
-                match Mirrors::open(&addr)? {
+                match GitCache::global().open(&addr)? {
                     Some(repo) => Ok(Some(RepoData::load(&repo)?)),
                     None => Ok(None),
                 }
@@ -529,7 +507,7 @@ impl RepoDetailView {
                     let addr = addr.clone();
                     let clone_urls = clone_urls.clone();
                     cx.background_spawn(async move {
-                        let repo = Mirrors::ensure(&addr, &clone_urls)?;
+                        let repo = GitCache::global().ensure_clone(&addr, &clone_urls)?;
                         RepoData::load(&repo)
                     })
                     .await
@@ -573,7 +551,7 @@ impl RepoDetailView {
         let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
             let refresh = cx
                 .background_spawn(async move {
-                    let Some(repo) = Mirrors::open(&addr)? else {
+                    let Some(repo) = GitCache::global().open(&addr)? else {
                         return Ok::<_, Error>(None);
                     };
 
@@ -755,12 +733,7 @@ impl RepoDetailView {
                 .filter(|name| !name.trim().is_empty())
                 .unwrap_or_else(|| addr.identifier().to_owned());
 
-            let name = GitCache::sanitize_path_component(&name);
-            if name.is_empty() {
-                "repository".to_owned()
-            } else {
-                name
-            }
+            GitCache::checkout_name(&name)
         };
 
         let prompt = cx.prompt_for_paths(PathPromptOptions {
@@ -1100,7 +1073,7 @@ impl RepoDetailView {
         };
 
         let store = self.store.clone();
-        let mirror = Mirrors::path(&announcement.addr());
+        let mirror = GitCache::global().repo_path(&announcement.addr());
 
         let urls: Vec<String> = announcement
             .clone

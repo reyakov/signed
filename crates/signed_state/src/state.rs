@@ -9,6 +9,7 @@ use nostr_sdk::prelude::*;
 use signed_core::Announcement;
 use signed_git::Repo;
 
+use crate::backend::Backend;
 use crate::push::{GraspServer, PushOutcome, grasp_base_url};
 
 /// How much to push to the grasp servers.
@@ -170,16 +171,6 @@ impl SyncState {
             mode: GitPushMode::default(),
             policy: GitPushPolicy::default(),
         })
-    }
-
-    pub fn with_mode(mut self, mode: GitPushMode) -> Self {
-        self.mode = mode;
-        self
-    }
-
-    pub fn with_policy(mut self, policy: GitPushPolicy) -> Self {
-        self.policy = policy;
-        self
     }
 
     /// Reconciles the local repository with the grasp servers, fetching missing refs.
@@ -461,30 +452,18 @@ impl SyncState {
         let step = PushStep::AnnounceRepository;
         on_step(PushStepStatus::Running(step.clone()), cx)?;
 
-        let published = Announcement::from_event(&announcement)
-            .ok_or_else(|| anyhow!("failed to parse announcement"))?;
+        let published = Announcement::from_event(&announcement)?;
 
         // Ensure the relays are connected before sending the announcement event.
         for url in &published.relays {
-            client.add_relay(url).and_connect().await.ok();
+            if let Err(e) = client.add_relay(url).and_connect().await {
+                log::warn!("failed to connect relay {url}: {e}");
+            }
         }
 
-        let output = client.send_event(&announcement).broadcast().await?;
-
-        // Handle the case where no relay accepted the announcement event.
-        if output.success.is_empty() {
-            let reasons = output
-                .failed
-                .values()
-                .cloned()
-                .collect::<Vec<String>>()
-                .join(", ");
-
-            // Run the callback to report the failure
-            let step = PushStepStatus::Failed(step, format!("event not accepted: {reasons}"));
-            on_step(step, cx)?;
-
-            bail!("event not accepted: {reasons}");
+        if let Err(error) = Backend::publish(client, &announcement).await {
+            on_step(PushStepStatus::Failed(step, error.to_string()), cx)?;
+            return Err(error);
         }
 
         on_step(PushStepStatus::Done(step), cx)?;
@@ -504,27 +483,6 @@ impl SyncState {
         }
 
         Ok(announcement)
-    }
-
-    /// Retracts a live announcement; call when `announce_and_push` fails.
-    pub async fn retract_announcement<S>(
-        client: &Client,
-        signer: &S,
-        id: EventId,
-    ) -> Result<(), Error>
-    where
-        S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
-    {
-        let builder = EventDeletionRequest::new().id(id);
-        let deletion = builder.finalize_async(signer).await?;
-        let output = client.send_event(&deletion).broadcast().await?;
-
-        // Without relay acceptance the deletion request stays live.
-        if output.success.is_empty() {
-            bail!("deletion event not accepted by any relay");
-        }
-
-        Ok(())
     }
 
     /// Refspecs to force push all heads and tags to the grasp servers.

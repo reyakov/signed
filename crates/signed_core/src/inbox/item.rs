@@ -13,27 +13,21 @@ pub struct InboxItem {
     pub events: Vec<Event>,
     pub own_events: Vec<Event>,
     pub unread_ids: Vec<EventId>,
-    pub archived: bool,
 }
 
 impl InboxItem {
-    /// Returns the thread title from the root, own events, or events.
-    pub fn title(&self) -> String {
+    fn primary(&self) -> Option<&Event> {
         self.root_event
             .as_ref()
             .or_else(|| self.own_events.first())
             .or_else(|| self.events.first())
-            .map(|event| event.activity_subject())
-            .unwrap_or_else(|| "Untitled".to_string())
     }
 
-    /// Returns the kind of the thread's primary event.
-    pub fn kind(&self) -> Option<Kind> {
-        self.root_event
-            .as_ref()
-            .or_else(|| self.own_events.first())
-            .or_else(|| self.events.first())
-            .map(|event| event.kind)
+    /// Returns the thread title from the root, own events, or events.
+    pub fn title(&self) -> String {
+        self.primary()
+            .map(|event| event.activity_subject())
+            .unwrap_or_else(|| "Untitled".to_string())
     }
 
     /// Returns the newest timestamp among the root, own, and other events.
@@ -69,7 +63,7 @@ impl InboxItem {
         rest.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
-                .then_with(|| b.id.to_hex().cmp(&a.id.to_hex()))
+                .then_with(|| b.id.cmp(&a.id))
         });
         rest.truncate(limit.saturating_sub(events.len()));
 
@@ -78,12 +72,12 @@ impl InboxItem {
         events
     }
 
-    /// Returns whether the thread has unread events and is not archived.
+    /// Returns whether the thread has unread events.
     pub fn is_unread(&self) -> bool {
-        !self.archived && !self.unread_ids.is_empty()
+        !self.unread_ids.is_empty()
     }
 
-    /// Recomputes unread ids and the archived flag from the read state.
+    /// Recomputes unread ids from the read state.
     pub fn apply_state(&mut self, state: &InboxReadState) {
         self.unread_ids = self
             .events
@@ -92,8 +86,5 @@ impl InboxItem {
             .filter(|event| !state.is_read(event))
             .map(|event| event.id)
             .collect();
-
-        self.archived =
-            !self.events.is_empty() && self.events.iter().all(|event| state.is_archived(event));
     }
 }

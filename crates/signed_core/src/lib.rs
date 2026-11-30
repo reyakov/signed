@@ -9,7 +9,7 @@ pub mod status;
 pub mod upstream;
 
 pub use addr::RepoAddr;
-pub use announcement::Announcement;
+pub use announcement::{Announcement, AnnouncementError};
 pub use deletions::Deletions;
 pub use filters::Filters;
 pub use git_event::GitEvent;

@@ -21,14 +21,6 @@ impl GraspServer {
             reason: Some(reason.into()),
         }
     }
-
-    pub fn relay(&self) -> &RelayUrl {
-        &self.relay
-    }
-
-    pub fn reason(&self) -> Option<&str> {
-        self.reason.as_deref()
-    }
 }
 
 #[derive(Debug, Clone, Default)]

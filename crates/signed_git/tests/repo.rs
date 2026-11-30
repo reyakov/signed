@@ -445,25 +445,40 @@ fn sync_status_lists_commits_missing_from_nostr() {
     let third = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("third");
 
     let branch = repo.current_branch().expect("branch");
-    let ahead = repo
-        .sync_status(&[(format!("refs/heads/{branch}"), root.clone())])
-        .expect("status");
+    let ahead = repo.sync_status(&[(format!("refs/heads/{branch}"), root.clone())]);
     assert_eq!(ahead.head.as_deref(), Some(branch.as_str()));
-    assert_eq!(ahead.ahead_total, 2);
     assert_eq!(ahead.ahead_commits.len(), 2);
     assert!(ahead.ahead_commits.contains(&second));
     assert!(ahead.ahead_commits.contains(&third));
     assert!(!ahead.ahead_commits.contains(&root));
 
-    let in_sync = repo
-        .sync_status(&[(format!("refs/heads/{branch}"), third)])
-        .expect("status");
+    let in_sync = repo.sync_status(&[(format!("refs/heads/{branch}"), third)]);
     assert!(in_sync.ahead_commits.is_empty());
 
-    let missing = repo
-        .sync_status(&[(format!("refs/heads/{branch}"), "0".repeat(40))])
-        .expect("status");
+    let missing = repo.sync_status(&[(format!("refs/heads/{branch}"), "0".repeat(40))]);
     assert!(missing.ahead_commits.is_empty());
+}
+
+#[test]
+fn clone_fetches_the_nostr_refs_in_one_pass() {
+    let server = tempfile::tempdir().expect("tempdir");
+    let server_repo = bare_server(server.path(), "npub1test", "repo");
+    let (dir, repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&repo, "initial");
+    let head = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("head");
+    let base_url = format!("file://{}", server.path().display());
+    repo.push_all(&base_url, "npub1test", "repo").expect("push");
+    git_run(&server_repo, &["update-ref", "refs/nostr/abc", &head]);
+
+    let clone_dir = tempfile::tempdir().expect("tempdir");
+    let clone = clone_dir.path().join("clone");
+    let url = format!("file://{}", server_repo.display());
+    Repo::clone(&[&url], &clone).expect("clone");
+
+    assert_eq!(
+        git_in(&clone, &["rev-parse", "refs/nostr/abc"]).expect("nostr ref"),
+        head
+    );
 }
 
 #[test]
@@ -495,9 +510,7 @@ fn publishing_a_commit_advances_the_remote_tip() {
         root
     );
 
-    let status = repo
-        .sync_status(&[(refname.clone(), root.clone())])
-        .expect("status");
+    let status = repo.sync_status(&[(refname.clone(), root.clone())]);
     assert_eq!(status.ahead_commits.len(), 2);
     assert!(status.ahead_commits.contains(&second));
     assert!(status.ahead_commits.contains(&third));
@@ -515,9 +528,7 @@ fn publishing_a_commit_advances_the_remote_tip() {
         second
     );
 
-    let status = repo
-        .sync_status(&[(refname, second.clone())])
-        .expect("status");
+    let status = repo.sync_status(&[(refname, second.clone())]);
     assert_eq!(status.ahead_commits, vec![third]);
 }
 
@@ -546,7 +557,7 @@ fn sync_status_skips_a_merged_commit_that_would_rewind_the_branch() {
     );
     let merge = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("merge");
 
-    let status = repo.sync_status(&[(refname, mainline)]).expect("status");
+    let status = repo.sync_status(&[(refname, mainline)]);
     assert!(status.ahead_commits.contains(&merge));
     assert!(!status.ahead_commits.contains(&root));
     // Publishing the side commit would drop the merge and everything after it.
@@ -570,7 +581,7 @@ fn sync_status_skips_a_diverged_history() {
     commit_all(&repo, "local");
     let local = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("local");
 
-    let status = repo.sync_status(&[(refname, published)]).expect("status");
+    let status = repo.sync_status(&[(refname, published)]);
     assert!(status.ahead_commits.is_empty());
     assert!(!status.ahead_commits.contains(&local));
 }
@@ -1031,10 +1042,6 @@ fn entries_at_lists_a_commits_files_directories_first() {
     assert_eq!(repo.entries().expect("entries"), expected);
     assert_eq!(
         Repo::pick_readme(&entries).as_deref(),
-        Some(Path::new("readme.md"))
-    );
-    assert_eq!(
-        repo.find_readme().expect("readme").as_deref(),
         Some(Path::new("readme.md"))
     );
 }

@@ -12,8 +12,8 @@ use gpui::{
 use metadata::ProfileDirectory;
 use nostr::prelude::{EventId, Kind, Url};
 use signed_core::{GitEvent, PullRequest, RepoAddr};
-use signed_git::{FileCommit, PatchParser};
-use signed_state::{Backend, Mirrors, RepoStore};
+use signed_git::{FileCommit, GitCache, PatchParser};
+use signed_state::{Backend, RepoStore};
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant, GroupedBadge};
 use ui::button::Button;
@@ -321,7 +321,7 @@ impl PullRequestDetailView {
 
                 Some(
                     cx.background_spawn(async move {
-                        let repo = Mirrors::ensure(&addr, &clone_urls)?;
+                        let repo = GitCache::global().ensure_clone(&addr, &clone_urls)?;
                         let gix_repo = repo.inner();
 
                         let workdir = gix_repo

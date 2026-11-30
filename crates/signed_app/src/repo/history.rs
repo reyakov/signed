@@ -126,7 +126,7 @@ impl RepoHistoryView {
         let task: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    Repo::open_cached(&worktree).and_then(|repo| repo.all_commits())
+                    Repo::open(&worktree).and_then(|repo| repo.all_commits())
                 })
                 .await;
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -10,10 +10,10 @@ use gix::progress::Discard;
 use nostr::prelude::*;
 
 use crate::GixResultExt as _;
-use crate::diff::{CommitDiff, DiffStatus, FileDiff, HunkCollector, PatchCollector};
+use crate::diff::{CommitDiff, DiffStatus, FileDiff, HunkCollector};
 use crate::history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
 use crate::nip34::{GraspSignals, Nip34Binding, Nip34Json, Nip34Kind, Nip34Metadata};
-use crate::sync::{RefSync, RepoSyncStatus};
+use crate::sync::RepoSyncStatus;
 use crate::worktree::WorktreeSnapshot;
 
 const OBJECT_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -41,18 +41,8 @@ impl Repo {
         Self { inner }
     }
 
-    /// Opens the repository at `workdir`.
+    /// Opens the repository at `workdir` with the object cache that diffs and walks need.
     pub fn open(workdir: &Path) -> Result<Self> {
-        Ok(Self::new(gix::open(workdir)?))
-    }
-
-    /// Opens the repository at `workdir`, or `None` on failure.
-    pub fn try_open(workdir: &Path) -> Option<Self> {
-        Self::open(workdir).ok()
-    }
-
-    /// Opens the repository at `workdir` with a larger object cache for big diffs.
-    pub fn open_cached(workdir: &Path) -> Result<Self> {
         let mut repo = gix::open(workdir)?;
         repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
         Ok(Self::new(repo))
@@ -134,15 +124,9 @@ impl Repo {
         }
 
         let mut last_error = None;
-
         for url in clone_urls {
             match Self::clone_from(url.as_ref(), path) {
-                Ok(repo) => {
-                    if let Err(error) = repo.fetch() {
-                        log::warn!("failed to fetch NIP-34 refs after cloning: {error:#}");
-                    }
-                    return Ok(repo);
-                }
+                Ok(repo) => return Ok(repo),
                 Err(error) => last_error = Some(error),
             }
         }
@@ -156,11 +140,10 @@ impl Repo {
     /// Clones a single URL into `path`.
     fn clone_from(url: &str, path: &Path) -> Result<Self> {
         let url = Self::transport_url(url);
-        let url = gix::url::parse(url)
-            .into_anyhow()
-            .context("invalid clone URL")?;
+        let url = gix::url::parse(url).into_anyhow()?;
 
-        let mut prepare = gix::prepare_clone(url, path)?;
+        let mut prepare =
+            gix::prepare_clone(url, path)?.with_fetch_options(Self::nostr_fetch_options()?);
         let (mut checkout, _fetch) = prepare.fetch_then_checkout(Discard, &IS_INTERRUPTED)?;
         let (repo, _checkout) = checkout.main_worktree(Discard, &IS_INTERRUPTED)?;
 
@@ -310,26 +293,10 @@ impl Repo {
         Some(String::from_utf8_lossy(name.shorten()).into_owned())
     }
 
-    /// Returns whether a ref named `name` exists.
-    pub fn ref_exists(&self, name: &str) -> bool {
-        self.inner.find_reference(name).is_ok()
-    }
-
     /// Lists sorted local branch names.
     pub fn branches(&self) -> Result<Vec<String>> {
         let mut names = Vec::new();
         for reference in self.inner.references()?.local_branches()? {
-            let reference = reference.map_err(|error| anyhow::anyhow!("{error}"))?;
-            names.push(String::from_utf8_lossy(reference.name().shorten()).into_owned());
-        }
-        names.sort();
-        Ok(names)
-    }
-
-    /// Lists sorted tag names.
-    pub fn tags(&self) -> Result<Vec<String>> {
-        let mut names = Vec::new();
-        for reference in self.inner.references()?.tags()? {
             let reference = reference.map_err(|error| anyhow::anyhow!("{error}"))?;
             names.push(String::from_utf8_lossy(reference.name().shorten()).into_owned());
         }
@@ -481,149 +448,22 @@ impl Repo {
         Self::tree_diff(self, old_tree.as_ref(), &new_tree)
     }
 
-    /// Produces the unified diff patch text of a commit against its first parent.
+    /// Produces the unified diff of a commit against its first parent, as `git show` prints it.
     pub fn commit_patch(&self, id: &str) -> Result<String> {
-        use gix::diff::blob::platform::prepare_diff::Operation;
-        use gix::object::tree::diff::Change;
-        use gix::objs::tree::EntryKind;
+        let output = Self::run_git(
+            self.workdir_or_dot(),
+            &["show", "--format=", "--first-parent", id],
+            "git show",
+        )?;
 
-        let commit_id = self.inner.rev_parse_single(id.as_bytes())?;
-        let commit = commit_id.object()?.into_commit();
-        let new_tree = commit.tree()?;
-        let old_tree = match commit.parent_ids().next() {
-            Some(parent) => Some(parent.object()?.into_commit().tree()?),
-            None => None,
-        };
-
-        let changes = self
-            .inner
-            .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), None)?;
-
-        let mut cache = self.inner.diff_resource_cache_for_tree_diff()?;
-        let mut patch = String::new();
-
-        for change in changes {
-            let attached = Change::from_change_ref(change.to_ref(), &self.inner, &self.inner);
-
-            let (path, old_path, status, mode) = match attached {
-                Change::Addition {
-                    location,
-                    entry_mode,
-                    ..
-                } if !matches!(entry_mode.kind(), EntryKind::Tree | EntryKind::Commit) => {
-                    (location.to_owned(), None, DiffStatus::Added, entry_mode)
-                }
-                Change::Deletion {
-                    location,
-                    entry_mode,
-                    ..
-                } if !matches!(entry_mode.kind(), EntryKind::Tree | EntryKind::Commit) => {
-                    (location.to_owned(), None, DiffStatus::Deleted, entry_mode)
-                }
-                Change::Modification {
-                    location,
-                    previous_entry_mode,
-                    entry_mode,
-                    ..
-                } if !matches!(entry_mode.kind(), EntryKind::Tree | EntryKind::Commit)
-                    && !matches!(
-                        previous_entry_mode.kind(),
-                        EntryKind::Tree | EntryKind::Commit
-                    ) =>
-                {
-                    (location.to_owned(), None, DiffStatus::Modified, entry_mode)
-                }
-                Change::Rewrite {
-                    location,
-                    source_location,
-                    source_entry_mode,
-                    entry_mode,
-                    copy,
-                    ..
-                } if !matches!(entry_mode.kind(), EntryKind::Tree | EntryKind::Commit)
-                    && !matches!(
-                        source_entry_mode.kind(),
-                        EntryKind::Tree | EntryKind::Commit
-                    ) =>
-                {
-                    let status = if copy {
-                        DiffStatus::Copied
-                    } else {
-                        DiffStatus::Renamed
-                    };
-                    (
-                        location.to_owned(),
-                        Some(source_location.to_owned()),
-                        status,
-                        entry_mode,
-                    )
-                }
-                _ => continue,
-            };
-
-            let old = String::from_utf8_lossy(old_path.as_ref().unwrap_or(&path)).into_owned();
-            let new = String::from_utf8_lossy(&path).into_owned();
-            patch.push_str(&format!("diff --git a/{old} b/{new}\n"));
-
-            match status {
-                DiffStatus::Added => {
-                    patch.push_str(&format!("new file mode {:o}\n", mode.value()));
-                }
-                DiffStatus::Deleted => {
-                    patch.push_str(&format!("deleted file mode {:o}\n", mode.value()));
-                }
-                DiffStatus::Renamed => {
-                    patch.push_str(&format!("rename from {old}\nrename to {new}\n"));
-                }
-                DiffStatus::Copied => {
-                    patch.push_str(&format!("copy from {old}\ncopy to {new}\n"));
-                }
-                DiffStatus::Modified => {}
-            }
-
-            if status == DiffStatus::Added {
-                patch.push_str("--- /dev/null\n");
-            } else {
-                patch.push_str(&format!("--- a/{old}\n"));
-            }
-
-            if status == DiffStatus::Deleted {
-                patch.push_str("+++ /dev/null\n");
-            } else {
-                patch.push_str(&format!("+++ b/{new}\n"));
-            }
-
-            let platform = attached.diff(&mut cache)?;
-
-            let outcome = platform.resource_cache.prepare_diff().into_anyhow()?;
-
-            match outcome.operation {
-                Operation::InternalDiff { algorithm } => {
-                    // Keep line endings so a missing final newline can be marked.
-                    let input = gix::diff::blob::InternedInput::new(
-                        outcome.old.intern_source(),
-                        outcome.new.intern_source(),
-                    );
-                    let diff = gix::diff::blob::diff_with_slider_heuristics(algorithm, &input);
-                    let text = gix::diff::blob::UnifiedDiff::new(
-                        &diff,
-                        &input,
-                        PatchCollector::new(),
-                        Default::default(),
-                    )
-                    .consume()?;
-                    patch.push_str(&text);
-                }
-                Operation::SourceOrDestinationIsBinary => {
-                    patch.push_str(&format!("Binary files a/{old} and b/{new} differ\n"));
-                }
-                Operation::ExternalCommand { .. } => {
-                    unreachable!("external diff drivers are disabled")
-                }
-            }
+        if !output.status.success() {
+            bail!(
+                "git show failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
         }
 
-        Ok(patch)
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Diffs the trees of `base` and `tip` directly, files sorted by path.
@@ -917,68 +757,12 @@ impl Repo {
         false
     }
 
-    /// Counts commits in `branch` since `base`, or 0 when either is unknown.
-    pub fn commits_ahead(&self, base: &str, branch: &str) -> u32 {
-        let (Some(base), Some(branch)) = (self.resolve_commit(base), self.resolve_commit(branch))
-        else {
-            return 0;
-        };
-
-        let Ok(walk) = self.inner.rev_walk([branch]).with_hidden([base]).all() else {
-            return 0;
-        };
-
-        walk.filter_map(Result::ok).count().min(u32::MAX as usize) as u32
-    }
-
-    /// Resolves a revision to a gix id.
-    fn resolve_commit<'a>(&'a self, rev: &str) -> Option<gix::Id<'a>> {
-        self.inner.rev_parse_single(rev.as_bytes()).ok()
-    }
-
-    /// Classifies every local branch against the Nostr state refs, ignoring tags.
-    pub fn sync_status(&self, remote_refs: &[(String, String)]) -> Result<RepoSyncStatus> {
-        let local_refs = self.ref_state()?;
-        let local = RepoSyncStatus::branches(&local_refs.refs);
-        let remote = RepoSyncStatus::branches(remote_refs);
-        let names: BTreeSet<&str> = local.keys().chain(remote.keys()).copied().collect();
-
-        let mut refs = Vec::new();
-        let mut ahead_total = 0;
-        let mut behind_total = 0;
-
-        for name in names {
-            let sync = match (local.get(name), remote.get(name)) {
-                (Some(local_commit), Some(remote_commit)) => {
-                    self.branch_sync(local_commit, remote_commit)
-                }
-                (Some(_), None) => RefSync::LocalOnly,
-                (None, Some(_)) => RefSync::RemoteOnly,
-                (None, None) => continue,
-            };
-
-            match &sync {
-                RefSync::LocalAhead { ahead } => ahead_total += ahead,
-                RefSync::RemoteAhead { behind } => behind_total += behind,
-                RefSync::Diverged { ahead, behind } => {
-                    ahead_total += ahead;
-                    behind_total += behind;
-                }
-                RefSync::InSync | RefSync::LocalOnly | RefSync::RemoteOnly => {}
-            }
-
-            refs.push((name.to_owned(), sync));
+    /// Lists the commits the checkout has that the Nostr state refs lack.
+    pub fn sync_status(&self, remote_refs: &[(String, String)]) -> RepoSyncStatus {
+        RepoSyncStatus {
+            head: self.current_branch(),
+            ahead_commits: self.head_ahead_commits(remote_refs),
         }
-
-        let ahead_commits = self.head_ahead_commits(remote_refs);
-
-        Ok(RepoSyncStatus {
-            refs,
-            ahead_total,
-            behind_total,
-            head: local_refs.head.clone(),
-            ahead_commits,
-        })
     }
 
     /// Commit ids reachable from HEAD but not from any remote ref, newest first.
@@ -1040,45 +824,6 @@ impl Repo {
                     .is_ok_and(|base| base.as_deref() == Some(published.as_str()))
             })
             .collect()
-    }
-
-    /// Classifies a branch present on both sides.
-    fn branch_sync(&self, local_commit: &str, remote_commit: &str) -> RefSync {
-        if local_commit == remote_commit {
-            return RefSync::InSync;
-        }
-
-        match self.merge_base(local_commit, remote_commit) {
-            Ok(Some(base)) if base == remote_commit => RefSync::LocalAhead {
-                ahead: self.commits_ahead(&base, local_commit) as usize,
-            },
-            Ok(Some(base)) if base == local_commit => RefSync::RemoteAhead {
-                behind: self.commits_ahead(&base, remote_commit) as usize,
-            },
-            Ok(Some(base)) => RefSync::Diverged {
-                ahead: self.commits_ahead(&base, local_commit) as usize,
-                behind: self.commits_ahead(&base, remote_commit) as usize,
-            },
-            // Unrelated histories share no base, so every commit counts.
-            Ok(None) => RefSync::Diverged {
-                ahead: self.count_reachable(local_commit),
-                behind: self.count_reachable(remote_commit),
-            },
-            // Nostr tip missing locally, so at least that commit differs.
-            Err(_) => RefSync::RemoteAhead { behind: 1 },
-        }
-    }
-
-    /// Counts commits reachable from a commit id.
-    fn count_reachable(&self, commit: &str) -> usize {
-        let Ok(commit_id) = self.inner.rev_parse_single(commit.as_bytes()) else {
-            return 0;
-        };
-
-        match self.inner.rev_walk([commit_id]).all() {
-            Ok(walk) => walk.filter_map(Result::ok).count(),
-            Err(_) => 0,
-        }
     }
 
     /// Lists every worktree path relative to the root, directories first.
@@ -1156,20 +901,6 @@ impl Repo {
         }
     }
 
-    /// Finds the top-level README, preferring markdown extensions.
-    pub fn find_readme(&self) -> Result<Option<PathBuf>> {
-        let Some(workdir) = self.inner.workdir() else {
-            return Ok(None);
-        };
-
-        let mut names = Vec::new();
-        for entry in std::fs::read_dir(workdir)? {
-            names.push(PathBuf::from(entry?.file_name()));
-        }
-
-        Ok(Self::pick_readme(&names))
-    }
-
     /// The top-level README among `entries`, preferring markdown extensions.
     pub fn pick_readme(entries: &[PathBuf]) -> Option<PathBuf> {
         let mut candidates: Vec<PathBuf> = entries
@@ -1201,22 +932,34 @@ impl Repo {
         candidates.into_iter().next()
     }
 
-    /// Captures worktree entries, README, and ref state in one pass.
     pub fn snapshot(&self) -> Result<WorktreeSnapshot> {
-        let readme_path = self.find_readme()?;
+        let entries = self.entries()?;
+        let state = self.ref_state()?;
+        let readme_path = Self::pick_readme(&entries);
+
         let readme = match &readme_path {
             Some(path) => self.read(path)?,
             None => None,
         };
-        Ok(WorktreeSnapshot::new(
-            self.entries()?,
+
+        let names = |prefix: &str| -> Vec<String> {
+            state
+                .refs
+                .iter()
+                .filter(|(name, _)| name.starts_with(prefix))
+                .map(|(name, _)| name[prefix.len()..].to_owned())
+                .collect()
+        };
+
+        Ok(WorktreeSnapshot {
+            entries,
             readme_path,
             readme,
-            self.current_branch(),
-            self.head_commit()?,
-            self.branches()?,
-            self.tags()?,
-        ))
+            current_branch: state.head,
+            head_commit: self.head_commit()?,
+            branches: names("refs/heads/"),
+            tags: names("refs/tags/"),
+        })
     }
 
     /// Checks out a local branch, replacing worktree contents.
@@ -1459,9 +1202,9 @@ impl Repo {
         Ok(patch)
     }
 
-    /// Fetches `origin` including the `refs/nostr/*` PR refs.
-    pub fn fetch(&self) -> Result<()> {
-        let options = gix::remote::ref_map::Options {
+    /// Fetch options that add the `refs/nostr/*` pull request refs.
+    fn nostr_fetch_options() -> Result<gix::remote::ref_map::Options> {
+        Ok(gix::remote::ref_map::Options {
             extra_refspecs: vec![
                 gix::refspec::parse(
                     gix::bstr::BStr::new("+refs/nostr/*:refs/nostr/*"),
@@ -1471,12 +1214,15 @@ impl Repo {
                 .to_owned(),
             ],
             ..Default::default()
-        };
+        })
+    }
 
+    /// Fetches `origin` including the `refs/nostr/*` PR refs.
+    pub fn fetch(&self) -> Result<()> {
         self.inner
             .find_remote("origin")?
             .connect(gix::remote::Direction::Fetch)?
-            .prepare_fetch(Discard, options)?
+            .prepare_fetch(Discard, Self::nostr_fetch_options()?)?
             .receive(Discard, &IS_INTERRUPTED)?;
 
         Ok(())

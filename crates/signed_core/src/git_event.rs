@@ -18,9 +18,6 @@ pub trait GitEvent {
 
     /// Returns whether the event is git activity.
     fn is_git_activity(&self) -> bool;
-
-    /// Returns whether an `e` or `E` tag points at the root event.
-    fn references_root(&self, root: &EventId) -> bool;
 }
 
 impl GitEvent for Event {
@@ -96,13 +93,5 @@ impl GitEvent for Event {
             | Kind::GitStatusDraft => crate::Filters::is_git_status(self),
             _ => false,
         }
-    }
-
-    /// Compares `e` and `E` tag contents against the root id.
-    fn references_root(&self, root: &EventId) -> bool {
-        let root = root.to_hex();
-        self.tags
-            .iter()
-            .any(|tag| matches!(tag.kind(), "e" | "E") && tag.content() == Some(root.as_str()))
     }
 }

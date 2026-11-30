@@ -165,7 +165,7 @@ impl RepoListStore {
                     continue;
                 }
 
-                let Some(announcement) = Announcement::from_event(&event) else {
+                let Ok(announcement) = Announcement::from_event(&event) else {
                     continue;
                 };
 
@@ -260,7 +260,7 @@ impl RepoListStore {
                 }
             };
 
-            let again = this.update(cx, |this, cx| {
+            this.update(cx, |this, cx| {
                 let changed = *this.announcements != announcements
                     || *this.last_activity != last_activity
                     || *this.counts != counts;
@@ -274,14 +274,10 @@ impl RepoListStore {
                     cx.notify();
                 }
 
-                this.refresh.finish()
-            })?;
-
-            if again {
-                this.update(cx, |this, cx| {
+                if this.refresh.finish() {
                     this.refresh(cx);
-                })?;
-            }
+                }
+            })?;
 
             Ok(())
         })

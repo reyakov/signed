@@ -52,7 +52,6 @@ where
             sort_newest_first(&mut own_events);
 
             let root_event = lookup(root);
-
             let mut item = InboxItem {
                 root,
                 address: root_event
@@ -63,7 +62,6 @@ where
                 events,
                 own_events,
                 unread_ids: Vec::new(),
-                archived: false,
             };
             item.apply_state(state);
             item

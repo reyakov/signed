@@ -6,11 +6,10 @@ use anyhow::Error;
 use gpui::{App, AppContext, Context, Entity, Global, Subscription};
 use settings::{CheckoutRecord, CheckoutsSettings, SettingsStore};
 use signed_core::{Announcement, RepoAddr};
-use signed_git::Repo;
+use signed_git::{GitCache, LocalRepo};
 use utils::same_repo_url;
 
 use crate::backend::{Backend, BackendEvent};
-use crate::git_store::Mirrors;
 use crate::local_repos::LocalReposStore;
 use crate::refresh::{RefreshGate, RefreshRequest};
 use crate::repos::RepoListStore;
@@ -30,17 +29,18 @@ struct Remembered {
 impl Remembered {
     fn resolve_associations<'a, A>(
         remembered: &[Remembered],
-        scanned: &[(PathBuf, Option<String>, Option<String>)],
+        scanned: &[LocalRepo],
         announcements: A,
     ) -> HashMap<RepoAddr, Vec<PathBuf>>
     where
         A: IntoIterator<Item = &'a Announcement>,
     {
         let announcements: Vec<&Announcement> = announcements.into_iter().collect();
-        let mut out: HashMap<RepoAddr, Vec<PathBuf>> = HashMap::new();
 
+        let mut out: HashMap<RepoAddr, Vec<PathBuf>> = HashMap::new();
         let mut sorted: Vec<&Remembered> = remembered.iter().collect();
         sorted.sort_by_key(|record| std::cmp::Reverse(record.last_used));
+
         for record in sorted {
             let paths = out.entry(record.addr.clone()).or_default();
             if !paths.contains(&record.path) {
@@ -48,23 +48,24 @@ impl Remembered {
             }
         }
 
-        for (path, origin, root) in scanned {
+        for repo in scanned {
             for announcement in &announcements {
-                let url_match = origin.as_deref().is_some_and(|origin| {
+                let url_match = repo.origin.as_deref().is_some_and(|origin| {
                     announcement
                         .clone
                         .iter()
                         .any(|url| same_repo_url(origin, url.as_str()))
                 });
 
-                let euc_match = root
+                let euc_match = repo
+                    .root_commit
                     .as_deref()
                     .is_some_and(|root| announcement.euc.as_deref() == Some(root));
 
                 if url_match || euc_match {
                     let paths = out.entry(announcement.addr()).or_default();
-                    if !paths.contains(path) {
-                        paths.push(path.clone());
+                    if !paths.contains(&repo.path) {
+                        paths.push(repo.path.clone());
                     }
                 }
             }
@@ -93,57 +94,51 @@ impl CheckoutsStore {
 
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut subscriptions = Vec::new();
-        let mut checkouts_settings = CheckoutsSettings::default();
+        let settings = SettingsStore::global(cx);
+        let local = LocalReposStore::global(cx);
+        let repos = RepoListStore::global(cx);
+        let backend = Backend::global(cx);
 
-        if !cfg!(target_arch = "wasm32") {
-            let settings = SettingsStore::global(cx);
-            let local = LocalReposStore::global(cx);
-            let repos = RepoListStore::global(cx);
-            let backend = Backend::global(cx);
+        let weak = cx.weak_entity();
+        let checkouts_settings = settings.read(cx).settings().checkouts.clone();
 
-            checkouts_settings = settings.read(cx).settings().checkouts.clone();
+        subscriptions.push(cx.observe(&settings, |this, settings, cx| {
+            let checkouts = settings.read(cx).settings().checkouts.clone();
+            if this.checkouts_settings == checkouts {
+                return;
+            }
+            // Only edits to the checkouts section affect the derived state
+            this.checkouts_settings = checkouts;
+            this.refresh(cx);
+        }));
 
-            subscriptions.push(cx.observe(&settings, |this, settings, cx| {
-                let checkouts = settings.read(cx).settings().checkouts.clone();
-                if this.checkouts_settings == checkouts {
-                    return;
+        subscriptions.push(cx.observe(&local, |this, _local, cx| {
+            this.refresh(cx);
+        }));
+
+        subscriptions.push(cx.observe(&repos, |this, _repos, cx| {
+            this.refresh(cx);
+        }));
+
+        // Another identity's repositories must not keep the old associations alive.
+        subscriptions.push(cx.subscribe(&backend, |this, _backend, event, cx| {
+            if matches!(event, BackendEvent::SignerChanged) {
+                let had_state = !this.by_repo.is_empty();
+                this.by_repo.clear();
+
+                if had_state {
+                    cx.notify();
                 }
-                // Only edits to the checkouts section affect the derived state
-                this.checkouts_settings = checkouts;
                 this.refresh(cx);
-            }));
+            }
+        }));
 
-            subscriptions.push(cx.observe(&local, |this, _local, cx| {
+        cx.defer(move |cx| {
+            weak.update(cx, |this, cx| {
                 this.refresh(cx);
-            }));
-
-            subscriptions.push(cx.observe(&repos, |this, _repos, cx| {
-                this.refresh(cx);
-            }));
-
-            // Another identity's repositories must not keep the old associations alive.
-            subscriptions.push(cx.subscribe(&backend, |this, _backend, event, cx| {
-                if matches!(event, BackendEvent::SignerChanged) {
-                    let had_state = !this.by_repo.is_empty();
-                    this.by_repo.clear();
-                    if had_state {
-                        cx.notify();
-                    }
-
-                    this.refresh(cx);
-                }
-            }));
-        }
-
-        if !cfg!(target_arch = "wasm32") {
-            let weak = cx.weak_entity();
-            cx.defer(move |cx| {
-                weak.update(cx, |this, cx| {
-                    this.refresh(cx);
-                })
-                .ok();
-            });
-        }
+            })
+            .ok();
+        });
 
         Self {
             by_repo: HashMap::new(),
@@ -155,10 +150,6 @@ impl CheckoutsStore {
     }
 
     pub fn record(&mut self, path: PathBuf, addr: RepoAddr, cx: &mut Context<Self>) {
-        if cfg!(target_arch = "wasm32") {
-            return;
-        }
-
         let settings = SettingsStore::global(cx);
         let addr_str = addr.to_string();
 
@@ -227,43 +218,34 @@ impl CheckoutsStore {
 
         let announcements = RepoListStore::global(cx).read(cx).announcements.clone();
         let scanned = LocalReposStore::global(cx).read(cx).repos.clone();
-        let cache_root = Mirrors::root().canonicalize().ok();
 
         let work = cx.background_spawn(async move {
-            let mut facts = Vec::new();
-            for scanned in scanned.iter() {
-                let path = &scanned.path;
+            let cache_root = GitCache::global().root().canonicalize().ok();
+            let scanned: Vec<LocalRepo> = scanned
+                .iter()
+                .filter(|repo| {
+                    !cache_root
+                        .as_ref()
+                        .is_some_and(|root| repo.path.starts_with(root))
+                })
+                .cloned()
+                .collect();
 
-                if cache_root
-                    .as_ref()
-                    .is_some_and(|root| path.starts_with(root))
-                {
-                    continue;
-                }
-
-                let (origin, root) = match Repo::open(path) {
-                    Ok(repo) => (
-                        repo.origin_url().ok().flatten(),
-                        repo.root_commit().ok().flatten(),
-                    ),
-                    Err(_) => (None, None),
-                };
-
-                facts.push((path.clone(), origin, root));
-            }
-
-            let associations =
-                Remembered::resolve_associations(&remembered, &facts, announcements.iter());
-
-            associations
+            Remembered::resolve_associations(&remembered, &scanned, announcements.iter())
                 .into_iter()
-                .map(|(addr, paths)| (addr, paths.into_iter().filter(|p| p.is_dir()).collect()))
+                .map(|(addr, paths)| {
+                    (
+                        addr,
+                        paths.into_iter().filter(|path| path.is_dir()).collect(),
+                    )
+                })
                 .collect::<HashMap<RepoAddr, Vec<PathBuf>>>()
         });
 
         cx.spawn(async move |this, cx| {
             let associations = work.await;
-            let again = this.update(cx, |this, cx| {
+
+            this.update(cx, |this, cx| {
                 let changed = this.by_repo != associations;
                 this.by_repo = associations;
 
@@ -271,12 +253,10 @@ impl CheckoutsStore {
                     cx.notify();
                 }
 
-                this.refresh.finish()
+                if this.refresh.finish() {
+                    this.refresh(cx);
+                }
             })?;
-
-            if again {
-                this.update(cx, |this, cx| this.refresh(cx))?;
-            }
 
             Ok::<(), Error>(())
         })

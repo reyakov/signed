@@ -8,7 +8,7 @@ use gpui::{App, AsyncApp, Entity, Subscription};
 use nostr::nips::nip19::Nip19Coordinate;
 use nostr::prelude::{PublicKey, RelayUrl, ToBech32 as _};
 use paths::APP_ID;
-use settings::{DEFAULT_GRASP_SERVERS, SettingsStore};
+use settings::SettingsStore;
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{GitCache, Repo};
 use signed_state::{Backend, BackendEvent, CheckoutsStore};
@@ -292,7 +292,14 @@ async fn clone(args: CloneArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
 
     let destination = match args.path {
         Some(path) => path,
-        None => std::env::current_dir()?.join(folder_name(&announcement)),
+        None => std::env::current_dir()?.join(GitCache::checkout_name(
+            announcement
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&announcement.id),
+        )),
     };
 
     let urls = announcement.clone.clone();
@@ -315,24 +322,6 @@ async fn clone(args: CloneArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     );
 
     Ok(())
-}
-
-/// The folder a repository is cloned into: its name or identifier, sanitized for the file system.
-fn folder_name(announcement: &Announcement) -> String {
-    let name = announcement
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(&announcement.id);
-
-    let name = GitCache::sanitize_path_component(name);
-
-    if name.is_empty() {
-        "repository".to_owned()
-    } else {
-        name
-    }
 }
 
 async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
@@ -428,23 +417,13 @@ async fn account_grasp_servers(
     };
 
     if urls.is_empty() {
-        let defaults = cx.update(|cx| {
+        urls = cx.update(|cx| {
             SettingsStore::global(cx)
                 .read(cx)
                 .settings()
                 .grasp_servers
-                .default_servers
-                .clone()
+                .servers()
         });
-
-        urls = if defaults.is_empty() {
-            DEFAULT_GRASP_SERVERS
-                .iter()
-                .map(|url| (*url).to_owned())
-                .collect()
-        } else {
-            defaults
-        };
     }
 
     Ok(urls

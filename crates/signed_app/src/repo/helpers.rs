@@ -72,7 +72,7 @@ impl CommitTree {
 
     /// Lists the tree and README of `commit` in the repository at `worktree`.
     pub(super) fn snapshot(worktree: &Path, commit: &str) -> Result<Self, Error> {
-        let repo = Repo::open_cached(worktree)?;
+        let repo = Repo::open(worktree)?;
         let entries = repo.entries_at(commit)?;
         let readme_path = Repo::pick_readme(&entries);
         let readme = match &readme_path {

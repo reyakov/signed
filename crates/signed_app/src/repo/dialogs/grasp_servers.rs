@@ -4,7 +4,7 @@ use gpui::{
     Styled as _, Task, Window, div,
 };
 use nostr::prelude::RelayUrl;
-use settings::{DEFAULT_GRASP_SERVERS, GraspServersSettings};
+use settings::GraspServersSettings;
 use signed_state::Backend;
 use ui::button::{Button, ButtonVariant};
 use ui::common::{Sizable, h_flex, v_flex};
@@ -29,14 +29,7 @@ pub struct GraspServersState {
 impl GraspServersState {
     /// Defaults used until the user's grasp list loads and replaces them.
     pub fn new_default(settings: &GraspServersSettings) -> Self {
-        let urls: Vec<String> = if settings.default_servers.is_empty() {
-            DEFAULT_GRASP_SERVERS
-                .iter()
-                .map(|url| (*url).to_owned())
-                .collect()
-        } else {
-            settings.default_servers.clone()
-        };
+        let urls = settings.servers();
 
         Self {
             loading_servers: true,

@@ -547,7 +547,7 @@ impl RepoFilesView {
             let content = cx
                 .background_spawn(async move {
                     match commit {
-                        Some(commit) => Repo::open_cached(&worktree)
+                        Some(commit) => Repo::open(&worktree)
                             .and_then(|repo| repo.read_at(&commit, Path::new(&path_for_read)))
                             .map(|bytes| {
                                 bytes.map_or_else(
@@ -711,7 +711,7 @@ impl RepoFilesView {
             let rels: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
             let result = cx
                 .background_spawn(async move {
-                    Repo::open_cached(&worktree).and_then(|repo| repo.last_commits(&rels))
+                    Repo::open(&worktree).and_then(|repo| repo.last_commits(&rels))
                 })
                 .await;
 

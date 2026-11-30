@@ -1,16 +1,16 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Error, bail};
-use gpui::{App, AppContext, Context, Subscription, Task};
+use gpui::{App, AppContext, Context, EventEmitter, Subscription, Task};
 use nostr::event::IntoEventBuilder;
 use nostr_sdk::prelude::*;
 use settings::{EventFetchingStrategy, SettingsStore};
-use signed_core::{
-    Announcement, Deletions, Filters, GitEvent, PullRequest, RepoAddr, RepoStatus, filters,
-};
-use signed_git::{Nip34Binding, Repo};
+use signed_core::{Announcement, Deletions, Filters, PullRequest, RepoAddr, RepoStatus, filters};
+use signed_git::{Nip34Binding, Repo, RepoSyncStatus};
+use signed_nostr::Update;
 
 use crate::backend::{Backend, BackendEvent};
 use crate::bootstrap::user_grasp_list_servers;
@@ -18,9 +18,27 @@ use crate::checkouts::CheckoutsStore;
 use crate::patch_series::{MAX_PATCH_EVENT_BYTES, PatchSeries};
 use crate::push::{PushOutcome, grasp_base_url, grasp06_prs_url, pr_clone_urls};
 use crate::repos::RepoListStore;
-use crate::state::{GitRef, PushStepStatus, SyncState};
-use crate::sync_status::SyncStatusStore;
+use crate::state::{GitRef, SyncState};
 
+/// Statuses of the tracked checkouts changed.
+#[derive(Debug, Clone)]
+pub enum RepoStoreEvent {
+    SyncStatusesChanged,
+}
+
+impl EventEmitter<RepoStoreEvent> for RepoStore {}
+
+/// A checkout compared against the repository state published on Nostr.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutSyncStatus {
+    pub path: PathBuf,
+    pub status: RepoSyncStatus,
+}
+
+const SYNC_POLL: Duration = Duration::from_secs(180);
+const MAX_SYNC_CHECKOUTS: usize = 8;
+
+#[derive(Default)]
 pub struct RepoStore {
     addr: Option<RepoAddr>,
     // Seeded from the open-time hint, replaced by the database's latest on the
@@ -33,23 +51,20 @@ pub struct RepoStore {
     // Views distinguish "no data yet" from a genuinely empty repository with it.
     pub loaded: bool,
     pub head: Option<String>,
-    // Refs and timestamp of the latest state event, for sync detection.
+    // Refs of the latest state event, for sync detection.
     pub state_refs: Vec<GitRef>,
-    pub state_at: Option<Timestamp>,
     pub issues: Vec<Event>,
     pub patches: Vec<Event>,
     pub pull_requests: Vec<Event>,
-    pub comments: Vec<Event>,
+    comments_by_root: HashMap<EventId, Vec<Event>>,
     status_by_root: HashMap<EventId, RepoStatus>,
-    open_issue_count: usize,
-    open_pr_count: usize,
     pub last_error: Option<String>,
     pub last_warning: Option<String>,
     // The repository is out of sync on the rejected servers until republished.
     pub last_push_warning: Option<String>,
     pub pushing: bool,
-    pub push_steps: Vec<PushStepStatus>,
     pub cloning: bool,
+    pub sync_statuses: Vec<CheckoutSyncStatus>,
     // Avoids re-subscribing and re-fetching on every refresh.
     repo_relays: HashSet<RelayUrl>,
     // Covers NIP-22 comments and statuses without an `a` tag.
@@ -59,13 +74,15 @@ pub struct RepoStore {
     tasks: Vec<Task<Result<(), Error>>>,
     // The latest refresh; assigning it cancels the previous one.
     refresh_task: Option<Task<Result<(), Error>>>,
-    _subscription: Option<Subscription>,
+    sync_poll: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl RepoStore {
     pub fn new(addr: RepoAddr, hint: Option<Announcement>, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         let subscription = Self::subscribe_backend(cx);
+        let checkouts_subscription = Self::subscribe_checkouts(cx);
 
         let announced_relays = hint
             .as_ref()
@@ -76,6 +93,7 @@ impl RepoStore {
             let result = weak.update(cx, |this, cx| {
                 this.subscribe_remote(cx);
                 this.connect_announced_relays(&announced_relays, cx);
+                this.start_sync_poll(cx);
                 this.refresh(cx);
             });
 
@@ -87,63 +105,17 @@ impl RepoStore {
         Self {
             addr: Some(addr),
             announcement: hint,
-            path: None,
-            nip34: None,
-            loaded: false,
-            head: None,
-            state_refs: Vec::new(),
-            state_at: None,
-            issues: Vec::new(),
-            patches: Vec::new(),
-            pull_requests: Vec::new(),
-            comments: Vec::new(),
-            status_by_root: HashMap::new(),
-            open_issue_count: 0,
-            open_pr_count: 0,
-            last_error: None,
-            last_warning: None,
-            last_push_warning: None,
-            pushing: false,
-            push_steps: Vec::new(),
-            cloning: false,
-            repo_relays: HashSet::new(),
-            root_fetches: HashSet::new(),
-            synced_maintainers: HashSet::new(),
-            tasks: Vec::new(),
-            refresh_task: None,
-            _subscription: Some(subscription),
+            _subscriptions: vec![subscription, checkouts_subscription],
+            ..Self::default()
         }
     }
 
     pub fn new_local(path: PathBuf, nip34: Option<Nip34Binding>) -> Self {
         Self {
-            addr: None,
-            announcement: None,
             path: Some(path),
             nip34,
             loaded: true,
-            head: None,
-            state_refs: Vec::new(),
-            state_at: None,
-            issues: Vec::new(),
-            patches: Vec::new(),
-            pull_requests: Vec::new(),
-            comments: Vec::new(),
-            status_by_root: HashMap::new(),
-            open_issue_count: 0,
-            open_pr_count: 0,
-            last_error: None,
-            last_warning: None,
-            last_push_warning: None,
-            pushing: false,
-            push_steps: Vec::new(),
-            cloning: false,
-            repo_relays: HashSet::new(),
-            root_fetches: HashSet::new(),
-            synced_maintainers: HashSet::new(),
-            tasks: Vec::new(),
-            refresh_task: None,
-            _subscription: None,
+            ..Self::default()
         }
     }
 
@@ -163,8 +135,9 @@ impl RepoStore {
         self.announcement = Some(announcement.clone());
         self.loaded = false;
 
-        if self._subscription.is_none() {
-            self._subscription = Some(Self::subscribe_backend(cx));
+        if self._subscriptions.is_empty() {
+            self._subscriptions = vec![Self::subscribe_backend(cx), Self::subscribe_checkouts(cx)];
+            self.start_sync_poll(cx);
         }
 
         self.subscribe_remote(cx);
@@ -172,63 +145,59 @@ impl RepoStore {
         self.refresh(cx);
     }
 
+    fn subscribe_checkouts(cx: &mut Context<Self>) -> Subscription {
+        cx.observe(&CheckoutsStore::global(cx), |this, _checkouts, cx| {
+            this.refresh(cx);
+        })
+    }
+
     fn subscribe_backend(cx: &mut Context<Self>) -> Subscription {
         let backend = Backend::global(cx);
 
-        cx.subscribe(&backend, |this, _backend, event, cx| {
-            if let BackendEvent::PushProgress { addr, status } = event {
-                if this.addr.as_ref() == Some(addr) {
-                    this.apply_push_step(status.clone(), cx);
+        cx.subscribe(&backend, |this, _backend, event, cx| match event {
+            BackendEvent::SignerChanged => this.refresh(cx),
+            BackendEvent::RepoUpdates(updates) => {
+                let Some(addr) = this.addr.as_ref() else {
+                    return;
+                };
+
+                if updates.iter().any(|update| this.affected_by(addr, update)) {
+                    this.refresh(cx);
                 }
-
-                return;
             }
-
-            let Some(addr) = this.addr.as_ref() else {
-                return;
-            };
-
-            let relevant = match event {
-                BackendEvent::RepoUpdates(updates) => updates.iter().any(|update| {
-                    let deletion =
-                        update.kind == Kind::EventDeletion || update.kind == Kind::RequestToVanish;
-
-                    let coordinate = update.coordinate.as_ref() == Some(addr.coordinate());
-                    let author = update.author == addr.public_key();
-
-                    let authored = (update.kind == Kind::GitRepoAnnouncement
-                        || update.kind == Kind::RepoState)
-                        && author;
-
-                    let comment = update.kind == Kind::Comment;
-                    let status = RepoStatus::from_kind(update.kind).is_some();
-
-                    deletion || coordinate || authored || comment || status
-                }),
-                _ => false,
-            };
-
-            if relevant {
-                this.refresh(cx);
-            }
+            _ => {}
         })
+    }
+
+    /// Whether an event may change what this repository shows.
+    fn affected_by(&self, addr: &RepoAddr, update: &Update) -> bool {
+        let deletion = update.kind == Kind::EventDeletion || update.kind == Kind::RequestToVanish;
+        let coordinate = update.coordinate.as_ref() == Some(addr.coordinate());
+
+        let authored = matches!(update.kind, Kind::GitRepoAnnouncement | Kind::RepoState)
+            && update.author == addr.public_key();
+
+        let thread = (update.kind == Kind::Comment || RepoStatus::from_kind(update.kind).is_some())
+            && update.references.iter().any(|id| self.knows(*id));
+
+        deletion || coordinate || authored || thread
+    }
+
+    /// Whether `id` is a thread root or a comment this store holds.
+    fn knows(&self, id: EventId) -> bool {
+        self.issues
+            .iter()
+            .chain(&self.patches)
+            .chain(&self.pull_requests)
+            .any(|event| event.id == id)
+            || self
+                .comments_by_root
+                .iter()
+                .any(|(root, comments)| *root == id || comments.iter().any(|event| event.id == id))
     }
 
     pub fn addr(&self) -> Option<&RepoAddr> {
         self.addr.as_ref()
-    }
-
-    fn apply_push_step(&mut self, status: PushStepStatus, cx: &mut Context<Self>) {
-        match self
-            .push_steps
-            .iter_mut()
-            .find(|entry| entry.step() == status.step())
-        {
-            Some(entry) => *entry = status,
-            None => self.push_steps.push(status),
-        }
-
-        cx.notify();
     }
 
     fn repo_filters(addr: &RepoAddr) -> Vec<Filter> {
@@ -336,19 +305,14 @@ impl RepoStore {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.addr.is_none() {
-            return;
-        }
-        self.run_refresh(cx);
-    }
-
-    fn run_refresh(&mut self, cx: &mut Context<Self>) {
         let Some(addr) = self.addr.clone() else {
             return;
         };
 
         let backend = Backend::global(cx);
         let client = backend.read(cx).client();
+        let signed_in = backend.read(cx).current_user().is_some();
+        let checkout_paths = CheckoutsStore::global(cx).read(cx).associations_of(&addr);
 
         let work = cx.background_spawn(async move {
             let (announcements, states, activity, deletion_events) = async {
@@ -369,12 +333,11 @@ impl RepoStore {
                 .filter(|e| !deletions.is_deleted(e));
 
             let announcement = utils::latest(all_announcements)
-                .as_ref()
-                .and_then(Announcement::from_event);
+                .map(|event| Announcement::from_event(&event))
+                .transpose()?;
 
             let all_states = states.into_iter().filter(|e| !deletions.is_deleted(e));
-            let state =
-                utils::latest(all_states).map(|event| (SyncState::parse(&event), event.created_at));
+            let state = utils::latest(all_states).map(|event| SyncState::parse(&event));
 
             let (mut issues, mut patches, mut pull_requests, mut statuses, mut comments) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -383,6 +346,7 @@ impl RepoStore {
                 if deletions.is_deleted(&event) {
                     continue;
                 }
+
                 match event.kind {
                     Kind::GitIssue => issues.push(event),
                     Kind::GitPatch => patches.push(event),
@@ -394,7 +358,9 @@ impl RepoStore {
             }
 
             let mut seen_comments: HashSet<EventId> = comments.iter().map(|e| e.id).collect();
-            let db = client.database();
+            let mut seen_statuses: HashSet<EventId> = statuses.iter().map(|e| e.id).collect();
+            let mut comments_by_root: HashMap<EventId, Vec<Event>> = HashMap::new();
+            let mut sync_statuses = Vec::new();
 
             let roots = issues
                 .iter()
@@ -403,27 +369,26 @@ impl RepoStore {
                 .map(|e| e.id);
 
             for filter in Filters::comments_for(roots) {
-                for event in db.query(filter).await? {
-                    if seen_comments.insert(event.id) {
+                for event in client.database().query(filter).await? {
+                    if !deletions.is_deleted(&event) && seen_comments.insert(event.id) {
                         comments.push(event);
                     }
                 }
             }
 
-            let mut seen_statuses: HashSet<EventId> = statuses.iter().map(|e| e.id).collect();
-            let db = client.database();
-
-            let roots = issues
-                .iter()
-                .chain(&patches)
-                .chain(&pull_requests)
-                .map(|e| e.id);
-
-            for root in roots {
-                for event in db.query(Filters::statuses_for([root])).await? {
-                    if seen_statuses.insert(event.id) {
-                        statuses.push(event);
-                    }
+            for event in client
+                .database()
+                .query(Filters::statuses_for(
+                    issues
+                        .iter()
+                        .chain(&patches)
+                        .chain(&pull_requests)
+                        .map(|e| e.id),
+                ))
+                .await?
+            {
+                if !deletions.is_deleted(&event) && seen_statuses.insert(event.id) {
+                    statuses.push(event);
                 }
             }
 
@@ -431,6 +396,27 @@ impl RepoStore {
             utils::sort_newest_first(&mut patches);
             utils::sort_newest_first(&mut pull_requests);
             comments.sort_by_key(|comment| comment.created_at);
+
+            let roots: HashSet<EventId> = issues
+                .iter()
+                .chain(&patches)
+                .chain(&pull_requests)
+                .map(|event| event.id)
+                .collect();
+
+            for comment in comments {
+                for tag in comment.tags.iter() {
+                    if matches!(tag.kind(), "e" | "E")
+                        && let Some(id) = tag.content().and_then(|hex| EventId::from_hex(hex).ok())
+                        && roots.contains(&id)
+                    {
+                        comments_by_root
+                            .entry(id)
+                            .or_default()
+                            .push(comment.clone());
+                    }
+                }
+            }
 
             let maintainers = announcement
                 .as_ref()
@@ -440,18 +426,24 @@ impl RepoStore {
             let status_by_root =
                 Self::resolve_statuses(&issues, &patches, &pull_requests, &statuses, &maintainers);
 
-            let open_issue_count = issues
-                .iter()
-                .filter(|issue| Self::status_in(&status_by_root, issue) == RepoStatus::Open)
-                .count();
+            if signed_in && let Some(state) = &state {
+                let remote_refs: Vec<(String, String)> = state
+                    .refs
+                    .iter()
+                    .map(|git_ref| (git_ref.name.clone(), git_ref.commit.to_string()))
+                    .collect();
 
-            let open_pr_count = pull_requests
-                .iter()
-                .filter(|pr| {
-                    pr.kind == Kind::GitPullRequest
-                        && Self::status_in(&status_by_root, pr) == RepoStatus::Open
-                })
-                .count();
+                for path in checkout_paths.iter().take(MAX_SYNC_CHECKOUTS) {
+                    let Ok(repo) = Repo::open(path) else {
+                        continue;
+                    };
+
+                    sync_statuses.push(CheckoutSyncStatus {
+                        path: path.clone(),
+                        status: repo.sync_status(&remote_refs),
+                    });
+                }
+            }
 
             Ok::<_, Error>((
                 announcement,
@@ -460,9 +452,8 @@ impl RepoStore {
                 patches,
                 pull_requests,
                 status_by_root,
-                open_issue_count,
-                open_pr_count,
-                comments,
+                comments_by_root,
+                sync_statuses,
             ))
         });
 
@@ -474,9 +465,8 @@ impl RepoStore {
                 patches,
                 pull_requests,
                 status_by_root,
-                open_issue_count,
-                open_pr_count,
-                comments,
+                comments_by_root,
+                sync_statuses,
             ) = match work.await {
                 Ok(data) => data,
                 Err(e) => {
@@ -491,9 +481,15 @@ impl RepoStore {
                 let keep_hint = announcement.is_none() && !this.loaded;
                 let first_pass = !this.loaded;
 
-                let state_changed = state.as_ref().is_some_and(|(state, _)| {
+                let state_changed = state.as_ref().is_some_and(|state| {
                     this.head.as_deref() != state.head.as_deref() || this.state_refs != state.refs
                 });
+
+                let sync_changed = this.sync_statuses != sync_statuses;
+                if sync_changed {
+                    this.sync_statuses = sync_statuses;
+                    cx.emit(RepoStoreEvent::SyncStatusesChanged);
+                }
 
                 let changed = first_pass
                     || (!keep_hint && this.announcement != announcement)
@@ -501,8 +497,9 @@ impl RepoStore {
                     || this.issues != issues
                     || this.patches != patches
                     || this.pull_requests != pull_requests
-                    || this.comments != comments
-                    || this.status_by_root != status_by_root;
+                    || this.comments_by_root != comments_by_root
+                    || this.status_by_root != status_by_root
+                    || sync_changed;
 
                 if !keep_hint {
                     this.announcement = announcement;
@@ -524,19 +521,16 @@ impl RepoStore {
 
                 this.sync_maintainer_relays(&maintainers, cx);
 
-                if let Some((state, created_at)) = state {
+                if let Some(state) = state {
                     this.head = state.head;
                     this.state_refs = state.refs;
-                    this.state_at = Some(created_at);
                 }
 
                 this.issues = issues;
                 this.patches = patches;
                 this.pull_requests = pull_requests;
-                this.comments = comments;
+                this.comments_by_root = comments_by_root;
                 this.status_by_root = status_by_root;
-                this.open_issue_count = open_issue_count;
-                this.open_pr_count = open_pr_count;
                 this.loaded = true;
 
                 let roots = this
@@ -583,14 +577,6 @@ impl RepoStore {
         Self::status_in(&self.status_by_root, root)
     }
 
-    pub fn issue_count(&self) -> usize {
-        self.open_issue_count
-    }
-
-    pub fn pull_request_count(&self) -> usize {
-        self.open_pr_count
-    }
-
     pub fn is_author(&self, user: &PublicKey) -> bool {
         self.addr
             .as_ref()
@@ -619,9 +605,7 @@ impl RepoStore {
     }
 
     pub fn comments_of(&self, root: &EventId) -> impl Iterator<Item = &Event> {
-        self.comments
-            .iter()
-            .filter(move |e| e.references_root(root))
+        self.comments_by_root.get(root).into_iter().flatten()
     }
 
     pub fn comment(&mut self, root: &Event, content: String, cx: &mut Context<Self>) {
@@ -725,20 +709,14 @@ impl RepoStore {
         // GRASP-06 hosting falls back to the settings defaults.
         //
         // That happens when the author has no published grasp list.
-        let defaults: Vec<RelayUrl> = {
-            let settings = settings::SettingsStore::global(cx).read(cx).settings();
-            let urls: Vec<String> = if settings.grasp_servers.default_servers.is_empty() {
-                settings::DEFAULT_GRASP_SERVERS
-                    .iter()
-                    .map(|url| (*url).to_owned())
-                    .collect()
-            } else {
-                settings.grasp_servers.default_servers.clone()
-            };
-            urls.iter()
-                .filter_map(|url| RelayUrl::parse(url).ok())
-                .collect()
-        };
+        let defaults: Vec<RelayUrl> = settings::SettingsStore::global(cx)
+            .read(cx)
+            .settings()
+            .grasp_servers
+            .servers()
+            .iter()
+            .filter_map(|url| RelayUrl::parse(url).ok())
+            .collect();
 
         cx.spawn(async move |this, cx| {
             let root_patch = match Self::publish_patch_series(
@@ -894,25 +872,8 @@ impl RepoStore {
                 }
             }
 
-            let publish_result: Result<Event, Error> = async {
-                let output = client.send_event(&event).broadcast().await?;
-
-                if output.success.is_empty() && !output.failed.is_empty() {
-                    let reasons = output
-                        .failed
-                        .values()
-                        .cloned()
-                        .collect::<Vec<String>>()
-                        .join(", ");
-                    bail!("event not accepted by any relay: {reasons}");
-                }
-
-                Ok(event)
-            }
-            .await;
-
-            let pr_event = match publish_result {
-                Ok(event) => event,
+            let pr_event = match Backend::publish(&client, &event).await {
+                Ok(()) => event,
                 Err(e) => {
                     this.update(cx, |this, cx| {
                         this.last_error = Some(e.to_string());
@@ -1096,25 +1057,7 @@ impl RepoStore {
                 }
             };
 
-            let publish_result: Result<Event, Error> = async {
-                let event = builder.finalize_async(&signer).await?;
-                let output = client.send_event(&event).broadcast().await?;
-
-                if output.success.is_empty() && !output.failed.is_empty() {
-                    let reasons = output
-                        .failed
-                        .values()
-                        .cloned()
-                        .collect::<Vec<String>>()
-                        .join(", ");
-                    bail!("event not accepted by any relay: {reasons}");
-                }
-
-                Ok(event)
-            }
-            .await;
-
-            if let Err(e) = publish_result {
+            if let Err(e) = Backend::publish_builder(&client, &signer, builder).await {
                 return this.update(cx, |this, cx| {
                     this.last_error = Some(e.to_string());
                     cx.notify();
@@ -1194,7 +1137,7 @@ impl RepoStore {
         let backend = Backend::global(cx);
         let push = backend.update(cx, |backend, cx| backend.push_repository(announcement, cx));
 
-        self.run_push(push, None, cx)
+        self.run_push(push, cx)
     }
 
     /// Republishes the mirror and deletes grasp refs the mirror does not have.
@@ -1212,7 +1155,7 @@ impl RepoStore {
         let backend = Backend::global(cx);
         let push = backend.update(cx, |backend, cx| backend.reset_repository(announcement, cx));
 
-        self.run_push(push, None, cx)
+        self.run_push(push, cx)
     }
 
     pub fn push_checkout_commit(
@@ -1227,9 +1170,9 @@ impl RepoStore {
             )));
         }
 
-        let Some(addr) = self.addr.clone() else {
+        if self.addr.is_none() {
             return self.action_error("This repository is not published to Nostr yet", cx);
-        };
+        }
 
         let Some(announcement) = self.action_announcement(cx) else {
             return self.action_error("Repository announcement is not loaded yet", cx);
@@ -1243,7 +1186,7 @@ impl RepoStore {
             backend.push_checkout_commit(announcement, path.clone(), head, commit, cx)
         });
 
-        self.run_push(push, Some(addr), cx)
+        self.run_push(push, cx)
     }
 
     fn track_task(&mut self, task: Task<Result<(), Error>>) {
@@ -1254,11 +1197,9 @@ impl RepoStore {
     fn run_push(
         &mut self,
         push: Task<Result<PushOutcome, Error>>,
-        pushed_checkout: Option<RepoAddr>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), Error>> {
         self.pushing = true;
-        self.push_steps.clear();
         self.last_error = None;
         self.last_push_warning = None;
         cx.notify();
@@ -1267,24 +1208,18 @@ impl RepoStore {
             // Cancellation releases the busy flag too, not only completion.
             let guard = cx.on_drop(&this, |this, cx| {
                 this.pushing = false;
-                this.push_steps.clear();
                 cx.notify();
             });
             let result = push.await;
 
             this.update(cx, |this, cx| {
                 this.pushing = false;
-                this.push_steps.clear();
 
                 match &result {
                     Ok(outcome) => {
                         this.last_error = None;
                         this.last_push_warning = outcome.partial_warning();
-
-                        let sync_status = SyncStatusStore::global(cx);
-                        let addr = pushed_checkout.clone().or_else(|| this.addr.clone());
-
-                        sync_status.update(cx, |store, _| store.probe(addr));
+                        this.refresh(cx);
                     }
                     Err(e) => {
                         this.last_error = Some(format!("Push failed: {e}"));
@@ -1298,6 +1233,49 @@ impl RepoStore {
             guard.abort();
             result.map(|_| ())
         })
+    }
+
+    /// Commit ids missing on Nostr, mapped to their checkout; restricted to `checkout` if known.
+    pub fn ahead_commits(&self, checkout: Option<&Path>) -> HashMap<String, PathBuf> {
+        let selected: Vec<&CheckoutSyncStatus> = match checkout.and_then(|path| {
+            self.sync_statuses
+                .iter()
+                .find(|status| status.path.as_path() == path)
+        }) {
+            Some(status) => vec![status],
+            None => self.sync_statuses.iter().collect(),
+        };
+
+        let mut commits = HashMap::new();
+
+        for status in selected {
+            if status.status.head.is_none() {
+                continue;
+            }
+            for id in &status.status.ahead_commits {
+                commits
+                    .entry(id.clone())
+                    .or_insert_with(|| status.path.clone());
+            }
+        }
+
+        commits
+    }
+
+    /// Re-reads the checkouts every three minutes; commits can land on disk without an event.
+    fn start_sync_poll(&mut self, cx: &mut Context<Self>) {
+        if self.sync_poll.is_some() {
+            return;
+        }
+
+        self.sync_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SYNC_POLL).await;
+                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     pub fn delete_repository(&mut self, cx: &mut Context<Self>) -> Task<Result<(), Error>> {
@@ -1415,36 +1393,20 @@ impl RepoStore {
             (backend.client(), backend.signer())
         };
 
-        let task: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
-            let publish_result: Result<Event, Error> = async {
-                let event = builder.finalize_async(&signer).await?;
-                let output = client.send_event(&event).broadcast().await?;
+        cx.spawn(async move |this, cx| {
+            let result = Backend::publish_builder(&client, &signer, builder)
+                .await
+                .map(|_| ());
 
-                if output.success.is_empty() && !output.failed.is_empty() {
-                    let reasons = output
-                        .failed
-                        .values()
-                        .cloned()
-                        .collect::<Vec<String>>()
-                        .join(", ");
-                    bail!("event not accepted by any relay: {reasons}");
-                }
-
-                Ok(event)
-            }
-            .await;
-
-            if let Err(e) = &publish_result {
+            if let Err(e) = &result {
                 this.update(cx, |this, cx| {
                     this.last_error = Some(e.to_string());
                     cx.notify();
                 })?;
             }
 
-            publish_result.map(|_| ())
-        });
-
-        task
+            result
+        })
     }
 
     fn status_in(status_by_root: &HashMap<EventId, RepoStatus>, root: &Event) -> RepoStatus {
@@ -1548,22 +1510,14 @@ impl RepoStore {
                 tags.push(tag);
             }
 
-            let builder = EventBuilder::new(Kind::GitPatch)
-                .content(part.clone())
-                .tags(tags);
-
-            let event = builder.finalize_async(signer).await?;
-            let output = client.send_event(&event).broadcast().await?;
-
-            if output.success.is_empty() && !output.failed.is_empty() {
-                let reasons = output
-                    .failed
-                    .values()
-                    .cloned()
-                    .collect::<Vec<String>>()
-                    .join(", ");
-                bail!("event not accepted by any relay: {reasons}");
-            }
+            let event = Backend::publish_builder(
+                client,
+                signer,
+                EventBuilder::new(Kind::GitPatch)
+                    .content(part.clone())
+                    .tags(tags),
+            )
+            .await?;
 
             if root.is_none() {
                 root = Some(event.clone());

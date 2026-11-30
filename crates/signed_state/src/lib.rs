@@ -1,7 +1,6 @@
 mod backend;
 mod bootstrap;
 mod checkouts;
-mod git_store;
 mod inbox;
 mod local_repos;
 mod patch_series;
@@ -10,25 +9,23 @@ mod refresh;
 mod repo;
 mod repos;
 mod state;
-mod sync_status;
 
 pub use backend::{Backend, BackendEvent};
 pub use bootstrap::{sync_bootstrap_only, user_grasp_list_servers};
 pub use checkouts::CheckoutsStore;
-pub use git_store::Mirrors;
 use gpui::{App, AppContext};
 pub use inbox::Inbox;
 pub use local_repos::{LocalReposStore, ResolvedLocalRepo};
 pub use nostr_sdk::prelude::Timestamp;
 pub use push::{GraspServer, PushOutcome};
 pub use refresh::{RefreshGate, RefreshRequest};
-pub use repo::RepoStore;
+pub use repo::{CheckoutSyncStatus, RepoStore, RepoStoreEvent};
 pub use repos::RepoListStore;
 use settings::SettingsStore;
+use signed_git::GitCache;
 pub use signed_git::{Nip34Binding, Nip34Kind};
 use signed_nostr::NostrBackend;
 pub use state::{GitPushMode, GitPushPolicy, GitRef, PushStep, PushStepStatus, SyncState};
-pub use sync_status::{CheckoutSyncStatus, SyncEvent, SyncStatusDirectory, SyncStatusStore};
 
 /// Loads the settings, creates the data directories and installs the stores every frontend shares.
 pub fn init(cx: &mut App) -> anyhow::Result<()> {
@@ -95,13 +92,12 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
 
     let (client, signer) = (backend.client, backend.signer);
 
-    Mirrors::install(paths::repos_dir().to_path_buf());
+    GitCache::install_global(paths::repos_dir().to_path_buf());
 
     Backend::set_global(cx.new(|cx| Backend::new(client, signer, cx)), cx);
     RepoListStore::set_global(cx.new(RepoListStore::new), cx);
     LocalReposStore::set_global(cx.new(|cx| LocalReposStore::new(scan_paths, cx)), cx);
     CheckoutsStore::set_global(cx.new(CheckoutsStore::new), cx);
-    SyncStatusStore::set_global(cx.new(SyncStatusStore::new), cx);
 
     Ok(())
 }

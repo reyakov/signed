@@ -66,21 +66,22 @@ impl PassphraseDialog {
         let task = backend.update(cx, |backend, cx| backend.restore_with_passphrase(&pass, cx));
         let handle = self.handle.clone();
 
-        self.task = Some(cx.spawn(async move |this, cx| match task.await {
-            Ok(_) => {
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+
+            if result.is_ok() {
                 cx.update(|cx| handle.close(cx));
-                log_dropped(this.update(cx, |this, cx| {
-                    this.busy = false;
-                    cx.notify();
-                }));
             }
-            Err(error) => {
-                log_dropped(this.update(cx, |this, cx| {
-                    this.busy = false;
+
+            log_dropped(this.update(cx, |this, cx| {
+                this.busy = false;
+
+                if let Err(error) = result {
                     this.error = Some(error.to_string().into());
-                    cx.notify();
-                }));
-            }
+                }
+
+                cx.notify();
+            }));
         }));
     }
 }

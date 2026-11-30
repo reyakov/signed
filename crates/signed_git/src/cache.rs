@@ -1,11 +1,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::Result;
 use signed_core::{Announcement, RepoAddr};
 
 use crate::repo::Repo;
+
+static GLOBAL: OnceLock<GitCache> = OnceLock::new();
 
 #[derive(Debug, Clone)]
 pub struct GitCache {
@@ -123,5 +125,30 @@ impl GitCache {
             announcement.owner.to_hex(),
             Self::sanitize_path_component(&announcement.id)
         )
+    }
+
+    /// Installs the process-wide cache rooted at `root`; later calls keep the first one.
+    pub fn install_global(root: impl Into<PathBuf>) {
+        if GLOBAL.set(Self::new(root.into())).is_err() {
+            log::warn!("git cache root is already set, keeping the first one");
+        }
+    }
+
+    /// The cache installed by [`Self::install_global`].
+    pub fn global() -> &'static Self {
+        GLOBAL
+            .get()
+            .expect("git cache is initialized by signed_state::init")
+    }
+
+    /// A folder name for a checkout of `name`, `repository` when nothing safe is left.
+    pub fn checkout_name(name: &str) -> String {
+        let name = Self::sanitize_path_component(name);
+
+        if name.is_empty() {
+            "repository".to_owned()
+        } else {
+            name
+        }
     }
 }

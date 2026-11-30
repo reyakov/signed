@@ -341,10 +341,8 @@ impl InboxView {
 
     fn group_sections(&self) -> Vec<InboxSection> {
         let mut by_repo: HashMap<Option<RepoAddr>, InboxSection> = HashMap::new();
+
         for (ix, item) in self.threads.iter().enumerate() {
-            if item.archived {
-                continue;
-            }
             let address = item.address.clone();
             let section = by_repo
                 .entry(address.clone())
@@ -356,9 +354,11 @@ impl InboxView {
                     entries: Vec::new(),
                     latest: Timestamp::default(),
                 });
+
             if item.is_unread() {
                 section.unread += 1;
             }
+
             section.latest = section.latest.max(item.latest_activity());
             section.entries.push(ix);
         }
@@ -371,6 +371,7 @@ impl InboxView {
                     .cmp(&self.threads[*a].latest_activity())
             });
         }
+
         sections.sort_by_key(|section| std::cmp::Reverse(section.latest));
         sections
     }

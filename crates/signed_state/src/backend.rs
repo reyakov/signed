@@ -1,12 +1,12 @@
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Error, anyhow, bail};
 use bitcoin_hashes::sha1::Hash as Sha1Hash;
-use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Global, Task};
+use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Global, Task, WeakEntity};
 use nostr::event::IntoEventBuilder;
 use nostr::nips::nip19::Nip19Coordinate;
 use nostr_connect::prelude::*;
@@ -18,7 +18,6 @@ use signed_nostr::{SignedAuthUrlHandler, UniversalSigner, Update};
 use crate::bootstrap::{
     ensure_bootstrap_relays, subscribe_bootstrap_only, sync_bootstrap_only, user_grasp_list_servers,
 };
-use crate::git_store::Mirrors;
 use crate::inbox::Inbox;
 use crate::push::{PushOutcome, grasp_base_url, grasp_clone_url};
 use crate::repos::RepoListStore;
@@ -94,6 +93,34 @@ impl UpdateEvent {
     }
 }
 
+#[derive(Default)]
+struct PendingUpdates {
+    profiles: HashSet<PublicKey>,
+    grasps: HashSet<PublicKey>,
+    repos: Vec<Update>,
+}
+
+impl PendingUpdates {
+    /// Queues one update; `false` when the notification stream ended.
+    fn push(&mut self, next: Option<UpdateEvent>) -> bool {
+        match next {
+            Some(UpdateEvent::Profile(author)) => {
+                self.profiles.insert(author);
+                true
+            }
+            Some(UpdateEvent::Grasp(author)) => {
+                self.grasps.insert(author);
+                true
+            }
+            Some(UpdateEvent::Repo(update)) => {
+                self.repos.push(update);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 impl EventEmitter<BackendEvent> for Backend {}
 
 struct GlobalBackend(Entity<Backend>);
@@ -106,7 +133,7 @@ pub struct Backend {
     current_user: Option<PublicKey>,
     inbox: Entity<Inbox>,
     passphrase_required: bool,
-    pushing_repos: Entity<HashSet<RepoAddr>>,
+    pushing_repos: HashSet<RepoAddr>,
     /// Bumped by every explicit identity action, results from an older session are dropped.
     session: u64,
     _pump: Task<Result<(), Error>>,
@@ -127,23 +154,10 @@ impl Backend {
 
         let pump: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
             let mut notifications = pump_client.notifications();
-            let mut pending_profiles: HashSet<PublicKey> = HashSet::new();
-            let mut pending_grasps: HashSet<PublicKey> = HashSet::new();
-            let mut pending_repos: Vec<Update> = Vec::new();
+            let mut pending = PendingUpdates::default();
             let mut seen: HashSet<EventId> = HashSet::new();
 
-            'outer: loop {
-                match UpdateEvent::next(&mut notifications, &mut seen).await {
-                    Some(UpdateEvent::Profile(author)) => {
-                        pending_profiles.insert(author);
-                    }
-                    Some(UpdateEvent::Grasp(author)) => {
-                        pending_grasps.insert(author);
-                    }
-                    Some(UpdateEvent::Repo(update)) => pending_repos.push(update),
-                    None => break,
-                }
-
+            while pending.push(UpdateEvent::next(&mut notifications, &mut seen).await) {
                 let deadline = Instant::now() + PUMP_DEBOUNCE;
 
                 loop {
@@ -159,23 +173,18 @@ impl Backend {
                     futures::pin_mut!(next);
 
                     match futures::future::select(next, timer).await {
-                        futures::future::Either::Left((Some(UpdateEvent::Profile(author)), _)) => {
-                            pending_profiles.insert(author);
+                        futures::future::Either::Left((next, _)) => {
+                            if !pending.push(next) {
+                                return Ok(());
+                            }
                         }
-                        futures::future::Either::Left((Some(UpdateEvent::Grasp(author)), _)) => {
-                            pending_grasps.insert(author);
-                        }
-                        futures::future::Either::Left((Some(UpdateEvent::Repo(update)), _)) => {
-                            pending_repos.push(update);
-                        }
-                        futures::future::Either::Left((None, _)) => break 'outer,
                         futures::future::Either::Right(_) => break,
                     }
                 }
 
-                let profiles: Vec<PublicKey> = pending_profiles.drain().collect();
-                let grasps: Vec<PublicKey> = pending_grasps.drain().collect();
-                let repos = std::mem::take(&mut pending_repos);
+                let profiles: Vec<PublicKey> = pending.profiles.drain().collect();
+                let grasps: Vec<PublicKey> = pending.grasps.drain().collect();
+                let repos = std::mem::take(&mut pending.repos);
 
                 this.update(cx, |this, cx| {
                     if !profiles.is_empty() {
@@ -211,7 +220,7 @@ impl Backend {
             current_user: None,
             inbox: cx.new(|_| Inbox::default()),
             passphrase_required: false,
-            pushing_repos: cx.new(|_| HashSet::new()),
+            pushing_repos: HashSet::new(),
             session: 0,
             _pump: pump,
         }
@@ -542,20 +551,7 @@ impl Backend {
                     let client = this.client.clone();
                     let signer = this.signer.clone();
                     cx.background_spawn(async move {
-                        let event = builder.finalize_async(&signer).await?;
-                        let output = client.send_event(&event).broadcast().await?;
-
-                        if output.success.is_empty() {
-                            let reasons = output
-                                .failed
-                                .values()
-                                .cloned()
-                                .collect::<Vec<String>>()
-                                .join(", ");
-                            bail!("event not accepted by any relay: {reasons}");
-                        }
-
-                        Ok::<(), anyhow::Error>(())
+                        Backend::publish_builder(&client, &signer, builder).await
                     })
                 })
                 .collect::<Vec<_>>();
@@ -578,6 +574,42 @@ impl Backend {
         })
     }
 
+    /// Validates the name and servers of a repository action, returning its address and owner npub.
+    fn new_repo_addr(
+        &self,
+        name: &str,
+        grasp_servers: &[RelayUrl],
+        action: &str,
+    ) -> Result<(RepoAddr, String), Error> {
+        if name.is_empty() {
+            return Err(anyhow!("Repository name is required"));
+        }
+
+        if grasp_servers.is_empty() {
+            return Err(anyhow!("Add at least one grasp server"));
+        }
+
+        let Some(public_key) = self.current_user else {
+            return Err(anyhow!("Sign in to {action} a repository"));
+        };
+
+        let repo_id = RepoAddr::identifier_from_name(name);
+
+        if repo_id.is_empty() || repo_id.len() > 100 {
+            return Err(anyhow!(
+                "Repository name must produce an identifier of 1-100 characters"
+            ));
+        }
+
+        if !repo_id.chars().any(|c| c.is_ascii_alphanumeric()) {
+            return Err(anyhow!(
+                "Repository name must contain at least one alphanumeric character"
+            ));
+        }
+
+        Ok((RepoAddr::new(public_key, repo_id), public_key.to_bech32()?))
+    }
+
     pub fn create_repository(
         &mut self,
         name: &str,
@@ -589,51 +621,21 @@ impl Backend {
         let name = name.trim().to_owned();
         let description = description.trim().to_owned();
 
-        if name.is_empty() {
-            return Task::ready(Err(anyhow!("Repository name is required")));
-        }
-
-        if grasp_servers.is_empty() {
-            return Task::ready(Err(anyhow!("Add at least one grasp server")));
-        }
+        let (addr, owner) = match self.new_repo_addr(&name, &grasp_servers, "create") {
+            Ok(value) => value,
+            Err(error) => return Task::ready(Err(error)),
+        };
 
         if !folder.is_dir() {
             return Task::ready(Err(anyhow!("Choose a folder for the repository")));
         }
 
-        let Some(public_key) = self.current_user else {
-            return Task::ready(Err(anyhow!("Sign in to create a repository")));
-        };
-
-        let repo_id = RepoAddr::identifier_from_name(&name);
-
-        if repo_id.is_empty() || repo_id.len() > 100 {
-            return Task::ready(Err(anyhow!(
-                "Repository name must produce an identifier of 1-100 characters"
-            )));
-        }
-
-        if !repo_id.chars().any(|c| c.is_ascii_alphanumeric()) {
-            return Task::ready(Err(anyhow!(
-                "Repository name must contain at least one alphanumeric character"
-            )));
-        }
-
-        let owner = public_key.to_bech32().unwrap();
-        let addr = RepoAddr::new(public_key, repo_id.clone());
+        let repo_id = addr.identifier().to_owned();
         let servers = grasp_servers.clone();
+
         let client = self.client.clone();
         let signer = self.signer.clone();
-
-        let destination = {
-            let dir_name = GitCache::sanitize_path_component(&name);
-            let dir_name = if dir_name.is_empty() {
-                "repository".to_owned()
-            } else {
-                dir_name
-            };
-            folder.join(dir_name)
-        };
+        let destination = folder.join(GitCache::checkout_name(&name));
 
         cx.spawn(async move |this, cx| {
             let work = cx.background_spawn({
@@ -683,28 +685,10 @@ impl Backend {
                 policy: GitPushPolicy::default(),
             };
 
-            let on_step = &mut |status: PushStepStatus, cx: &mut AsyncApp| {
-                this.update(cx, |_, cx| {
-                    cx.emit(BackendEvent::PushProgress {
-                        addr: addr.clone(),
-                        status,
-                    });
-                })?;
-                Ok::<(), Error>(())
-            };
-
-            let event = Self::announce_and_push_or_retract(
-                &client,
-                &signer,
-                &state,
-                announcement,
-                cx,
-                on_step,
-            )
-            .await?;
-
-            let announcement = Announcement::from_event(&event)
-                .ok_or_else(|| anyhow!("failed to parse announcement"))?;
+            let on_step = &mut Self::push_progress(this.clone(), addr.clone());
+            let event =
+                Self::try_announce(&client, &signer, &state, announcement, cx, on_step).await?;
+            let announcement = Announcement::from_event(&event)?;
 
             Ok((announcement, destination))
         })
@@ -722,34 +706,12 @@ impl Backend {
         let name = name.trim().to_owned();
         let description = description.trim().to_owned();
 
-        if name.is_empty() {
-            return Task::ready(Err(anyhow!("Repository name is required")));
-        }
-
-        if grasp_servers.is_empty() {
-            return Task::ready(Err(anyhow!("Add at least one grasp server")));
-        }
-
-        let Some(public_key) = self.current_user else {
-            return Task::ready(Err(anyhow!("Sign in to publish a repository")));
+        let (addr, owner) = match self.new_repo_addr(&name, &grasp_servers, "publish") {
+            Ok(value) => value,
+            Err(error) => return Task::ready(Err(error)),
         };
 
-        let repo_id = RepoAddr::identifier_from_name(&name);
-
-        if repo_id.is_empty() || repo_id.len() > 100 {
-            return Task::ready(Err(anyhow!(
-                "Repository name must produce an identifier of 1-100 characters"
-            )));
-        }
-
-        if !repo_id.chars().any(|c| c.is_ascii_alphanumeric()) {
-            return Task::ready(Err(anyhow!(
-                "Repository name must contain at least one alphanumeric character"
-            )));
-        }
-
-        let owner = public_key.to_bech32().unwrap();
-        let addr = RepoAddr::new(public_key, repo_id.clone());
+        let repo_id = addr.identifier().to_owned();
         let servers = grasp_servers.clone();
 
         let client = self.client.clone();
@@ -784,66 +746,45 @@ impl Backend {
             let ann =
                 Self::build_announcement(&repo_id, &name, &description, &owner, &servers, euc);
 
-            let on_step = &mut |status: PushStepStatus, cx: &mut AsyncApp| {
-                this.update(cx, |_, cx| {
-                    cx.emit(BackendEvent::PushProgress {
-                        addr: addr.clone(),
-                        status,
-                    });
-                })?;
-                Ok::<(), Error>(())
-            };
+            let on_step = &mut Self::push_progress(this.clone(), addr.clone());
+            let event = Self::try_announce(&client, &signer, &state, ann, cx, on_step).await?;
 
-            let event =
-                Self::announce_and_push_or_retract(&client, &signer, &state, ann, cx, on_step)
-                    .await?;
+            let announcement = Announcement::from_event(&event)?;
+            let metadata = Nip34Metadata::from_announcement(&announcement)?;
 
-            if let Some(base) = servers.first().and_then(grasp_base_url) {
-                let url = format!("{base}/{owner}/{repo_id}.git");
-                let path = path.clone();
-                cx.background_spawn(async move {
-                    if let Err(e) = Repo::open(&path).and_then(|r| r.ensure_origin(&url)) {
+            cx.background_spawn(async move {
+                let repo = match Repo::open(&path) {
+                    Ok(repo) => repo,
+                    Err(error) => {
+                        log::warn!("failed to open the repository: {error:#}");
+                        return;
+                    }
+                };
+
+                if let Some(base) = servers.first().and_then(grasp_base_url) {
+                    let url = format!("{base}/{owner}/{repo_id}.git");
+                    if let Err(e) = repo.ensure_origin(&url) {
                         log::warn!("failed to ensure origin: {e}");
                     }
-                })
-                .await;
-            }
+                }
 
-            let coordinate = RepoAddr::new(event.pubkey, repo_id.clone());
-            match Nip19Coordinate::new(coordinate.into(), servers.clone()).to_bech32() {
-                Ok(naddr) => {
-                    let path = path.clone();
-                    cx.background_spawn(async move {
-                        if let Err(e) = Repo::open(&path).and_then(|r| r.set_nostr_repo(&naddr)) {
+                let coordinate = RepoAddr::new(event.pubkey, repo_id.clone());
+                match Nip19Coordinate::new(coordinate.into(), servers.clone()).to_bech32() {
+                    Ok(naddr) => {
+                        if let Err(e) = repo.set_nostr_repo(&naddr) {
                             log::warn!("failed to record the NIP-34 marker: {e}");
                         }
-                    })
-                    .await;
+                    }
+                    Err(error) => log::warn!("failed to encode the repository coordinate: {error}"),
                 }
-                Err(error) => log::warn!("failed to encode the repository coordinate: {error}"),
-            }
 
-            let announcement = Announcement::from_event(&event)
-                .ok_or_else(|| anyhow!("failed to parse announcement"))?;
-
-            Self::write_nip34_json(&path, &announcement, cx).await;
+                if let Err(error) = repo.write_nip34_json(&metadata) {
+                    log::warn!("failed to write nip34.json: {error:#}");
+                }
+            })
+            .await;
 
             Ok(announcement)
-        })
-    }
-
-    /// Records the announcement in `nak`'s `nip34.json`, which keeps itself out of the repository.
-    fn write_nip34_json(path: &Path, announcement: &Announcement, cx: &mut AsyncApp) -> Task<()> {
-        let metadata = Nip34Metadata::from_announcement(announcement);
-        let path = path.to_path_buf();
-
-        cx.background_spawn(async move {
-            let written =
-                metadata.and_then(|metadata| Repo::open(&path)?.write_nip34_json(&metadata));
-
-            if let Err(error) = written {
-                log::warn!("failed to write nip34.json: {error:#}");
-            }
         })
     }
 
@@ -853,7 +794,7 @@ impl Backend {
         announcement: Announcement,
         cx: &mut Context<Self>,
     ) -> Task<Result<PushOutcome, Error>> {
-        let path = Mirrors::path(&announcement.addr());
+        let path = GitCache::global().repo_path(&announcement.addr());
         self.push_repo_from(announcement, path, None, GitPushPolicy::Reconcile, None, cx)
     }
 
@@ -863,7 +804,7 @@ impl Backend {
         announcement: Announcement,
         cx: &mut Context<Self>,
     ) -> Task<Result<PushOutcome, Error>> {
-        let path = Mirrors::path(&announcement.addr());
+        let path = GitCache::global().repo_path(&announcement.addr());
         self.push_repo_from(
             announcement,
             path,
@@ -892,6 +833,22 @@ impl Backend {
         )
     }
 
+    /// Reports push steps for `addr` as `BackendEvent::PushProgress`.
+    fn push_progress(
+        this: WeakEntity<Self>,
+        addr: RepoAddr,
+    ) -> impl FnMut(PushStepStatus, &mut AsyncApp) -> Result<(), Error> {
+        move |status, cx| {
+            this.update(cx, |_, cx| {
+                cx.emit(BackendEvent::PushProgress {
+                    addr: addr.clone(),
+                    status,
+                });
+            })?;
+            Ok(())
+        }
+    }
+
     fn push_repo_from(
         &mut self,
         announcement: Announcement,
@@ -903,16 +860,11 @@ impl Backend {
     ) -> Task<Result<PushOutcome, Error>> {
         let addr = announcement.addr();
 
-        if self.pushing_repos.read(cx).contains(&addr) {
+        if !self.pushing_repos.insert(addr.clone()) {
             return Task::ready(Err(anyhow!(
                 "A push to this repository is already in progress"
             )));
         }
-
-        self.pushing_repos.update(cx, |pushing, cx| {
-            pushing.insert(addr.clone());
-            cx.notify();
-        });
 
         let client = self.client.clone();
         let signer = self.signer.clone();
@@ -920,11 +872,8 @@ impl Backend {
         cx.spawn(async move |this, cx| {
             let _guard = cx.on_drop(&this, {
                 let addr = addr.clone();
-                move |backend, cx| {
-                    backend.pushing_repos.update(cx, |pushing, cx| {
-                        pushing.remove(&addr);
-                        cx.notify();
-                    });
+                move |backend, _cx| {
+                    backend.pushing_repos.remove(&addr);
                 }
             });
 
@@ -1044,15 +993,7 @@ impl Backend {
                 let builder = state.state_event(&announcement.id);
                 let event = builder.finalize_async(&signer).await?;
 
-                let on_step = &mut |status: PushStepStatus, cx: &mut AsyncApp| {
-                    this.update(cx, |_, cx| {
-                        cx.emit(BackendEvent::PushProgress {
-                            addr: addr.clone(),
-                            status,
-                        });
-                    })?;
-                    Ok::<(), Error>(())
-                };
+                let on_step = &mut Self::push_progress(this.clone(), addr.clone());
 
                 state
                     .push_to_grasps(&client, event, &announcement, cx, on_step)
@@ -1078,32 +1019,39 @@ impl Backend {
         let Some(public_key) = self.current_user else {
             return Task::ready(Err(anyhow!("Sign in to delete a repository")));
         };
+
         if public_key != addr.public_key() {
             return Task::ready(Err(anyhow!("Only the repository owner can delete it")));
         }
 
         let client = self.client.clone();
+        let signer = self.signer.clone();
+
         let addr = addr.clone();
 
-        cx.spawn(async move |this, cx| {
-            let events = cx.background_spawn(async move {
-                let db = client.database();
-                let mut events = Vec::new();
-                for filter in [
-                    addr.announcement_filter(),
-                    addr.state_filter(),
-                    addr.activity_filter(),
-                ] {
-                    events.extend(db.query(filter).await?);
-                }
-                Ok::<_, Error>(events)
-            });
-            let events = events.await?;
+        cx.spawn(async move |_this, cx| {
+            let ids = cx
+                .background_spawn({
+                    let client = client.clone();
 
-            let deletions = this.update(cx, |this, cx| this.retract_events(&events, cx))?;
-            futures::future::try_join_all(deletions).await?;
+                    async move {
+                        let db = client.database();
+                        let mut ids = Vec::new();
 
-            Ok(())
+                        for filter in [
+                            addr.announcement_filter(),
+                            addr.state_filter(),
+                            addr.activity_filter(),
+                        ] {
+                            ids.extend(db.query(filter).await?.into_iter().map(|event| event.id));
+                        }
+
+                        Ok::<_, Error>(ids)
+                    }
+                })
+                .await?;
+
+            Backend::retract(&client, &signer, &ids).await
         })
     }
 
@@ -1133,7 +1081,8 @@ impl Backend {
             .into_iter()
             .filter(|event| !deletions.is_deleted(event))
             .max_by_key(|event| event.created_at)
-            .and_then(|event| Announcement::from_event(&event));
+            .map(|event| Announcement::from_event(&event))
+            .transpose()?;
 
         let head = db
             .query(addr.state_filter())
@@ -1259,8 +1208,9 @@ impl Backend {
         let me = self.current_user;
 
         if let Some(me) = me {
-            self.subscribe_bootstrap(Filters::notifications(me), cx);
-            self.subscribe_bootstrap(vec![Filters::authored_activity(me)], cx);
+            let mut filters = Filters::notifications(me);
+            filters.push(Filters::authored_activity(me));
+            self.subscribe_bootstrap(filters.clone(), cx);
 
             let relays: HashSet<RelayUrl> = repo_store
                 .read(cx)
@@ -1271,8 +1221,7 @@ impl Backend {
 
             if !relays.is_empty() {
                 let relays: Vec<RelayUrl> = relays.into_iter().collect();
-                self.connect_repo_relays(relays.clone(), Filters::notifications(me), cx);
-                self.connect_repo_relays(relays, vec![Filters::authored_activity(me)], cx);
+                self.connect_repo_relays(relays, filters, cx);
             }
         }
 
@@ -1428,32 +1377,57 @@ impl Backend {
         .detach();
     }
 
-    // Each target gets its own deletion event.
-    fn retract_events(
-        &mut self,
-        events: &[Event],
-        cx: &mut Context<Self>,
-    ) -> Vec<Task<Result<(), Error>>> {
-        events
-            .iter()
-            .cloned()
-            .map(|event| {
-                let client = self.client.clone();
-                let signer = self.signer.clone();
+    /// Publishes a signed event, failing when no relay accepts it.
+    pub(crate) async fn publish(client: &Client, event: &Event) -> Result<(), Error> {
+        let output = client.send_event(event).broadcast().await?;
 
-                cx.background_spawn(async move {
-                    let builder = EventDeletionRequest::new().id(event.id);
-                    let deletion = builder.finalize_async(&signer).await?;
-                    let output = client.send_event(&deletion).broadcast().await?;
+        if output.success.is_empty() {
+            bail!(
+                "event not accepted by any relay: {}",
+                output
+                    .failed
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
 
-                    if output.success.is_empty() {
-                        bail!("deletion event not accepted by any relay");
-                    }
+        Ok(())
+    }
 
-                    Ok::<(), Error>(())
-                })
-            })
-            .collect()
+    /// Signs and publishes `builder`, returning the event.
+    pub(crate) async fn publish_builder<S>(
+        client: &Client,
+        signer: &S,
+        builder: EventBuilder,
+    ) -> Result<Event, Error>
+    where
+        S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
+    {
+        let event = builder.finalize_async(signer).await?;
+        Self::publish(client, &event).await?;
+        Ok(event)
+    }
+
+    /// Publishes one deletion request for `ids`.
+    pub(crate) async fn retract<S>(
+        client: &Client,
+        signer: &S,
+        ids: &[EventId],
+    ) -> Result<(), Error>
+    where
+        S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
+    {
+        Self::publish_builder(
+            client,
+            signer,
+            EventDeletionRequest::new()
+                .ids(ids.iter().copied())
+                .into_event_builder(),
+        )
+        .await
+        .map(|_| ())
     }
 
     fn build_announcement(
@@ -1479,8 +1453,11 @@ impl Backend {
         }
     }
 
-    /// Announces a repository and pushes its state to grasp, retracting the announcement on failure.
-    async fn announce_and_push_or_retract<S, P>(
+    /// Announces the repository and pushes its refs to the grasp servers,
+    /// retracting the announcement on failure.
+    ///
+    /// The error says whether the retraction succeeded.
+    async fn try_announce<S, P>(
         client: &Client,
         signer: &S,
         state: &SyncState,
@@ -1504,12 +1481,11 @@ impl Backend {
         {
             Ok(event) => Ok(event),
             Err(e) => {
-                let retracted =
-                    SyncState::retract_announcement(client, signer, announcement_event.id).await;
+                let retracted = Backend::retract(client, signer, &[announcement_event.id]).await;
                 let retraction = match retracted {
                     Ok(()) => "The announcement has been retracted".to_owned(),
                     Err(error) => format!(
-                        "Retracting the announcement failed: {error}; delete the repository to clean it up"
+                        "Retracting the announcement failed: {error}, delete the repository to clean it up"
                     ),
                 };
 
@@ -1532,5 +1508,34 @@ impl Backend {
         let separator = if uri.contains('?') { '&' } else { '?' };
         let nsec = keys.secret_key().to_bech32().expect("infallible");
         format!("{uri}{separator}master={nsec}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_builder_fails_without_relays() {
+        let client = ClientBuilder::default().build();
+        let keys = Keys::generate();
+
+        let result: Result<Event, Error> = futures::executor::block_on(async {
+            client.add_relay("ws://127.0.0.1:9").await?;
+
+            Backend::publish_builder(
+                &client,
+                &keys,
+                EventBuilder::new(Kind::Metadata).content("{}"),
+            )
+            .await
+        });
+
+        let error = result.expect_err("no relay accepted the event");
+        assert!(
+            error
+                .to_string()
+                .contains("event not accepted by any relay")
+        );
     }
 }

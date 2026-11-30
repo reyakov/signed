@@ -12,14 +12,13 @@ const SCAN_MAX_DEPTH: usize = 12;
 pub struct LocalRepo {
     pub path: PathBuf,
     pub nip34: Option<Nip34Binding>,
+    /// The `origin` fetch URL, when the repository has one.
+    pub origin: Option<String>,
+    /// The first commit of the history, the announcement's `euc`.
+    pub root_commit: Option<String>,
 }
 
 impl LocalRepo {
-    /// Creates a local repository entry from its path and optional NIP-34 binding.
-    pub fn new(path: PathBuf, nip34: Option<Nip34Binding>) -> Self {
-        Self { path, nip34 }
-    }
-
     /// Finds git repositories under `root` up to `SCAN_MAX_DEPTH` deep, without descending into them.
     pub fn find_all(root: &Path) -> Vec<Self> {
         let Ok(root) = root.canonicalize() else {
@@ -47,23 +46,16 @@ impl LocalRepo {
                     }
 
                     let dir = entry.path();
-                    let Ok(repo) = gix::discover(dir) else {
-                        return true;
-                    };
 
-                    let Some(workdir) = repo.workdir() else {
+                    if dir.join(".git").exists() {
+                        match found.lock() {
+                            Ok(mut repos) => repos.push(dir.to_path_buf()),
+                            Err(poisoned) => poisoned.into_inner().push(dir.to_path_buf()),
+                        }
                         return false;
-                    };
-
-                    if workdir != dir {
-                        return true;
                     }
 
-                    match found.lock() {
-                        Ok(mut repos) => repos.push(dir.to_path_buf()),
-                        Err(poisoned) => poisoned.into_inner().push(dir.to_path_buf()),
-                    }
-                    false
+                    true
                 }
             })
             .build();
@@ -79,8 +71,17 @@ impl LocalRepo {
         repos
             .into_iter()
             .map(|path| {
-                let nip34 = Repo::open(&path).ok().and_then(|repo| repo.nip34_binding());
-                LocalRepo::new(path, nip34)
+                let repo = Repo::open(&path).ok();
+                LocalRepo {
+                    nip34: repo.as_ref().and_then(|repo| repo.nip34_binding()),
+                    origin: repo
+                        .as_ref()
+                        .and_then(|repo| repo.origin_url().ok().flatten()),
+                    root_commit: repo
+                        .as_ref()
+                        .and_then(|repo| repo.root_commit().ok().flatten()),
+                    path,
+                }
             })
             .collect()
     }

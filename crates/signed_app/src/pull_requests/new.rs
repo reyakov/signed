@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
@@ -12,7 +13,7 @@ use gpui::{
 use nostr::prelude::{PublicKey, Url};
 use signed_core::Announcement;
 use signed_git::{GitCache, Repo};
-use signed_state::{Backend, BackendEvent, CheckoutsStore, Mirrors, RepoListStore, RepoStore};
+use signed_state::{Backend, BackendEvent, CheckoutsStore, RepoListStore, RepoStore};
 use ui::button::{Button, ButtonVariant};
 use ui::combobox::{Combobox, ComboboxState};
 use ui::common::{StyledExt as _, h_flex, v_flex};
@@ -599,14 +600,13 @@ impl NewPullRequestView {
                     .background_spawn({
                         let path = path.clone();
                         async move {
-                            let repo = Repo::try_open(&path)?;
-                            match repo.branches() {
-                                Ok(branches) => Some((branches, repo.current_branch())),
-                                Err(error) => {
-                                    log::warn!("failed to list branches: {error}");
-                                    None
-                                }
-                            }
+                            let repo = Repo::open(&path)
+                                .context("The chosen folder is not a git repository")?;
+                            let branches = repo
+                                .branches()
+                                .context("The repository's branches could not be listed")?;
+
+                            Ok((branches, repo.current_branch()))
                         }
                     })
                     .await;
@@ -625,32 +625,23 @@ impl NewPullRequestView {
     fn apply_checkout(
         &mut self,
         path: String,
-        info: Option<(Vec<String>, Option<String>)>,
+        info: anyhow::Result<(Vec<String>, Option<String>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.compare_generation = self.compare_generation.wrapping_add(1);
         self.fork = None;
 
-        let Some((branches, current)) = info else {
-            self.error = Some("The chosen folder is not a git repository".into());
-            self.repo_path = None;
-            self.branches.clear();
-            self.merge_base = None;
-            self.commits = None;
-            self.pane.update(cx, |pane, cx| pane.clear(cx));
-            cx.notify();
-            return;
+        let (branches, current) = match info {
+            Ok(info) => info,
+            Err(error) => {
+                self.fail(format!("{error:#}"), cx);
+                return;
+            }
         };
 
         if branches.is_empty() {
-            self.error = Some("The repository has no branches yet".into());
-            self.repo_path = None;
-            self.branches.clear();
-            self.merge_base = None;
-            self.commits = None;
-            self.pane.update(cx, |pane, cx| pane.clear(cx));
-            cx.notify();
+            self.fail("The repository has no branches yet", cx);
             return;
         }
 
@@ -675,6 +666,17 @@ impl NewPullRequestView {
         self.compare = SharedString::from(compare);
         self.sync_selectors(window, cx);
         self.reload_compare(cx);
+    }
+
+    /// Clears the checkout and shows `error`.
+    fn fail(&mut self, error: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.error = Some(error.into());
+        self.repo_path = None;
+        self.branches.clear();
+        self.merge_base = None;
+        self.commits = None;
+        self.pane.update(cx, |pane, cx| pane.clear(cx));
+        cx.notify();
     }
 
     fn sync_selectors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -757,7 +759,7 @@ impl NewPullRequestView {
             return;
         };
 
-        let mirror_path = Mirrors::path(&base);
+        let mirror_path = GitCache::global().repo_path(&base);
         let namespace = GitCache::fork_namespace(&announcement);
         let clone_urls: Vec<Url> = announcement.clone.clone();
 
@@ -782,8 +784,9 @@ impl NewPullRequestView {
                 .background_spawn({
                     let namespace = namespace.clone();
                     let mirror_path = mirror_path.clone();
+
                     async move {
-                        Mirrors::ensure(&base, &base_clone_urls)?;
+                        GitCache::global().ensure_clone(&base, &base_clone_urls)?;
 
                         let repo = Repo::open(&mirror_path)?;
                         repo.delete_refs_with_prefix("refs/fork")?;

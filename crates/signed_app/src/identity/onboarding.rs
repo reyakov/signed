@@ -64,22 +64,21 @@ impl OnboardingDialog {
         let handle = self.handle.clone();
 
         self.task = Some(cx.spawn(async move |this, cx| {
-            match task.await {
-                Ok(_) => {
-                    cx.update(|cx| handle.close(cx));
-                    log_dropped(this.update(cx, |this, cx| {
-                        this.busy = false;
-                        cx.notify();
-                    }));
+            let result = task.await;
+
+            if result.is_ok() {
+                cx.update(|cx| handle.close(cx));
+            }
+
+            log_dropped(this.update(cx, |this, cx| {
+                this.busy = false;
+
+                if let Err(error) = result {
+                    this.error = Some(error.to_string().into());
                 }
-                Err(error) => {
-                    log_dropped(this.update(cx, |this, cx| {
-                        this.busy = false;
-                        this.error = Some(error.to_string().into());
-                        cx.notify();
-                    }));
-                }
-            };
+
+                cx.notify();
+            }));
         }));
     }
 }

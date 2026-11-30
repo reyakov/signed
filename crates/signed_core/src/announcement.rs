@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt;
 
 use nostr::prelude::*;
 
@@ -21,6 +22,26 @@ pub struct Announcement {
     pub upstream: Option<Upstream>,
     pub hashtags: Vec<String>,
 }
+
+/// Why an event is not a repository announcement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnouncementError {
+    /// The event is not of kind 30617.
+    UnexpectedKind(Kind),
+    /// The event has no `d` tag.
+    MissingIdentifier,
+}
+
+impl fmt::Display for AnnouncementError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedKind(kind) => write!(f, "expected kind 30617, found {kind}"),
+            Self::MissingIdentifier => write!(f, "repository announcement has no `d` tag"),
+        }
+    }
+}
+
+impl std::error::Error for AnnouncementError {}
 
 impl Announcement {
     /// Lists forks of the base, the user's own first.
@@ -45,12 +66,15 @@ impl Announcement {
     }
 
     /// Parses a kind 30617 event, rejecting other kinds and missing `d` tags.
-    pub fn from_event(event: &Event) -> Option<Self> {
+    pub fn from_event(event: &Event) -> Result<Self, AnnouncementError> {
         if event.kind != Kind::GitRepoAnnouncement {
-            return None;
+            return Err(AnnouncementError::UnexpectedKind(event.kind));
         }
 
-        let id = event.tags.identifier()?;
+        let id = event
+            .tags
+            .identifier()
+            .ok_or(AnnouncementError::MissingIdentifier)?;
 
         let mut hashtags: Vec<String> = Vec::new();
         hashtags.extend(event.tags.hashtags().map(|t| t.to_string()));
@@ -85,7 +109,7 @@ impl Announcement {
             }
         }
 
-        Some(Self {
+        Ok(Self {
             event_id: event.id,
             owner: event.pubkey,
             created_at: event.created_at,

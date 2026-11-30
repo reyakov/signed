@@ -1,8 +1,7 @@
 use nostr::prelude::*;
-use signed_core::{GitEvent, RepoStatus};
+use signed_core::RepoStatus;
 
 const ROOT_ID_HEX: &str = "1111111111111111111111111111111111111111111111111111111111111111";
-const OTHER_ID_HEX: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 fn keys_from_hex(hex: &str) -> Keys {
     Keys::new(SecretKey::from_hex(hex).expect("valid secret key"))
@@ -18,20 +17,6 @@ fn status_event(author: &Keys, kind: Kind, root: EventId, created_at: u64) -> Ev
         .custom_created_at(Timestamp::from(created_at))
         .finalize(author)
         .expect("signed event")
-}
-
-#[test]
-fn references_root_matches_e_tag() {
-    let root = root_event_id();
-    let event = EventBuilder::new(Kind::GitStatusOpen)
-        .tags([Tag::event(root)])
-        .finalize(&keys_from_hex(
-            "0000000000000000000000000000000000000000000000000000000000000001",
-        ))
-        .expect("signed event");
-
-    assert!(event.references_root(&root));
-    assert!(!event.references_root(&EventId::from_hex(OTHER_ID_HEX).expect("valid id")));
 }
 
 #[test]

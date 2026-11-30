@@ -149,26 +149,25 @@ impl Render for ResetRemoteDialog {
                             let handle = window.window_handle();
                             let task_this = this.clone();
 
-                            let spawned = cx.spawn(async move |cx| match task.await {
-                                Ok(()) => {
+                            let spawned = cx.spawn(async move |cx| {
+                                let result = task.await;
+
+                                if result.is_ok() {
                                     cx.update_window(handle, |_, _, cx| close.close(cx))
                                         .log_err();
-                                    task_this
-                                        .update(cx, |this, cx| {
-                                            this.busy = false;
-                                            cx.notify();
-                                        })
-                                        .log_err();
                                 }
-                                Err(error) => {
-                                    task_this
-                                        .update(cx, |this, cx| {
-                                            this.busy = false;
+
+                                task_this
+                                    .update(cx, |this, cx| {
+                                        this.busy = false;
+
+                                        if let Err(error) = result {
                                             this.error = Some(error.to_string().into());
-                                            cx.notify();
-                                        })
-                                        .log_err();
-                                }
+                                        }
+
+                                        cx.notify();
+                                    })
+                                    .log_err();
                             });
                             *confirm_task.borrow_mut() = Some(spawned);
                         }

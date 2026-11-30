@@ -5,16 +5,26 @@ pub struct Update {
     pub kind: Kind,
     pub coordinate: Option<Coordinate>,
     pub author: PublicKey,
+    /// Ids of the `e` and `E` tags.
+    pub references: Vec<EventId>,
 }
 
 impl Update {
     pub fn from_event(event: &Event) -> Self {
-        let coordinate = event.tags.coordinates().nth(0);
-
         Self {
             kind: event.kind,
-            coordinate,
+            coordinate: event.tags.coordinates().nth(0),
             author: event.pubkey,
+            references: Self::references(event),
         }
+    }
+
+    fn references(event: &Event) -> Vec<EventId> {
+        event
+            .tags
+            .iter()
+            .filter(|tag| matches!(tag.kind(), "e" | "E"))
+            .filter_map(|tag| tag.content().and_then(|hex| EventId::from_hex(hex).ok()))
+            .collect()
     }
 }

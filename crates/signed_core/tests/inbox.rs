@@ -82,7 +82,10 @@ fn group_merges_own_events_into_the_matching_thread() {
         items[0].root_event.as_ref().map(|event| event.id),
         Some(issue.id)
     );
-    assert_eq!(items[0].kind(), Some(Kind::GitIssue));
+    assert_eq!(
+        items[0].root_event.as_ref().map(|event| event.kind),
+        Some(Kind::GitIssue)
+    );
     assert_eq!(items[0].title(), "Add retry logic");
     assert_eq!(items[0].events, vec![reply.clone()]);
     assert_eq!(items[0].own_events, vec![mine.clone(), issue.clone()]);
