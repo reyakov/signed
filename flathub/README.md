@@ -19,14 +19,14 @@ Run the preparation script from the repo root:
 This will:
 1. Vendor all Rust dependencies (crates.io + git)
 2. Generate the metainfo.xml with proper release info
-3. Create `info.reya.signed.yml` - the Flatpak manifest for Flathub
+3. Create `build.signed.signed.yml` - the Flatpak manifest for Flathub
 
 ## Files Generated
 
 | File | Purpose |
 |------|---------|
-| `info.reya.signed.yml` | Main Flatpak manifest (submit this to Flathub) |
-| `info.reya.signed.metainfo.xml` | AppStream metadata with release info |
+| `build.signed.signed.yml` | Main Flatpak manifest (submit this to Flathub) |
+| `build.signed.signed.metainfo.xml` | AppStream metadata with release info |
 | `vendor.tar.gz` | Vendored Rust dependencies |
 | `cargo-config.toml` | Cargo configuration for offline builds |
 | `release-info.xml` | Release info snippet for metainfo |
@@ -39,13 +39,13 @@ Before submitting to Flathub, test the build:
 cd flathub
 
 # Build and install locally
-flatpak-builder --user --install --force-clean build info.reya.signed.yml
+flatpak-builder --user --install --force-clean build build.signed.signed.yml
 
 # Test the app
-flatpak run info.reya.signed
+flatpak run build.signed.signed
 
 # Run the Flathub linter (must pass!)
-flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest info.reya.signed.yml
+flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest build.signed.signed.yml
 flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo
 ```
 
@@ -69,15 +69,15 @@ git clone --branch=new-pr git@github.com:YOUR_USERNAME/flathub.git
 cd flathub
 
 # Create a new branch
-git checkout -b info.reya.signed
+git checkout -b build.signed.signed
 
 # Copy ONLY the manifest file from your project
-cp /path/to/signed/flathub/info.reya.signed.yml .
+cp /path/to/signed/flathub/build.signed.signed.yml .
 
 # Commit and push
-git add info.reya.signed.yml
-git commit -m "Add info.reya.signed"
-git push origin info.reya.signed
+git add build.signed.signed.yml
+git commit -m "Add build.signed.signed"
+git push origin build.signed.signed
 ```
 
 ### 3. Open Pull Request
@@ -92,9 +92,9 @@ git push origin info.reya.signed
 
 1. Flathub's automated CI will build your app
 2. A maintainer will review your submission
-3. Once approved, a new repo `flathub/info.reya.signed` will be created
+3. Once approved, a new repo `flathub/build.signed.signed` will be created
 4. You'll get write access to maintain the app
-5. Future updates: Push new commits to `flathub/info.reya.signed`
+5. Future updates: Push new commits to `flathub/build.signed.signed`
 
 ## Updating the App
 
@@ -104,9 +104,9 @@ To release a new version:
 2. Tag the new release: `git tag -a v0.1.0 -m "Release v0.1.0"`
 3. Push the tag: `git push origin v0.1.0`
 4. Run `./script/prepare-flathub` to regenerate
-5. Clone the flathub repo: `git clone https://github.com/flathub/info.reya.signed.git`
+5. Clone the flathub repo: `git clone https://github.com/flathub/build.signed.signed.git`
 6. Update the manifest with new commit/tag and hashes
-7. Submit PR to `flathub/info.reya.signed`
+7. Submit PR to `flathub/build.signed.signed`
 
 ## Troubleshooting
 
@@ -115,7 +115,7 @@ To release a new version:
 - Ensure `vendor.tar.gz` is properly extracted before building
 
 ### Linter complains about metainfo
-- Ensure `info.reya.signed.metainfo.xml` has at least one `<release>` entry
+- Ensure `build.signed.signed.metainfo.xml` has at least one `<release>` entry
 - Add accessible screenshot URLs if required
 
 ### Missing dependencies
