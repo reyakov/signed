@@ -13,9 +13,7 @@
 //! let confirm = Dialog::new("delete-project")
 //!     .title("Delete project")
 //!     .content(|_window, _cx| {
-//!         div()
-//!             .child(SharedString::from("This cannot be undone."))
-//!             .into_any_element()
+//!         div().child(SharedString::from("This cannot be undone."))
 //!     })
 //!     .open(true)
 //!     .on_change(|open, _window, _cx| println!("dialog open: {open}"));
@@ -200,20 +198,29 @@ impl Dialog {
     }
 
     /// Sets the body content between the title and the actions.
-    pub fn content<F>(mut self, content: F) -> Self
+    pub fn content<F, E>(mut self, content: F) -> Self
     where
-        F: Fn(&mut Window, &mut App) -> AnyElement + 'static,
+        F: Fn(&mut Window, &mut App) -> E + 'static,
+        E: IntoElement,
     {
-        self.content = Some(Box::new(content));
+        self.content = Some(Box::new(move |window, cx| {
+            content(window, cx).into_any_element()
+        }));
         self
     }
 
     /// Sets the footer actions, laid out right-aligned in the given order.
-    pub fn actions<F>(mut self, actions: F) -> Self
+    pub fn actions<F, E>(mut self, actions: F) -> Self
     where
-        F: Fn(&mut Window, &mut App) -> Vec<AnyElement> + 'static,
+        F: Fn(&mut Window, &mut App) -> Vec<E> + 'static,
+        E: IntoElement,
     {
-        self.actions = Some(Box::new(actions));
+        self.actions = Some(Box::new(move |window, cx| {
+            actions(window, cx)
+                .into_iter()
+                .map(IntoElement::into_any_element)
+                .collect()
+        }));
         self
     }
 

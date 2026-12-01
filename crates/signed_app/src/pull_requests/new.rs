@@ -361,7 +361,6 @@ impl NewPullRequestView {
                                 Button::new("compare-source")
                                     .label(source_label.clone())
                                     .variant(ButtonVariant::Secondary)
-                                    .into_any_element()
                             })
                             .items(move |_, _| {
                                 super::helpers::source_menu_items(

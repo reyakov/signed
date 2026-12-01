@@ -224,7 +224,6 @@ impl Render for SettingsDialog {
                         cli_description(&cli),
                         install_cli_button(&this, &cli),
                     ))
-                    .into_any_element()
             })
     }
 }

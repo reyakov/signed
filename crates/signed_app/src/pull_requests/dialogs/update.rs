@@ -78,7 +78,6 @@ impl Render for UpdatePrDialog {
                         Field::new("update-patch", "Patch")
                             .child(Input::new("update-patch-input", patch.clone()).rows(6)),
                     )
-                    .into_any_element()
             })
             .actions(move |_, _cx| {
                 let this = this.clone();
@@ -89,8 +88,7 @@ impl Render for UpdatePrDialog {
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
                             log_dropped(this.update(cx, |this, cx| this.submit(cx)));
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

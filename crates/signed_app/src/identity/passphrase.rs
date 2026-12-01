@@ -117,7 +117,6 @@ impl Render for PassphraseDialog {
                                 .child(error),
                         )
                     })
-                    .into_any_element()
             })
             .actions(move |_, _cx| {
                 let this = this.clone();
@@ -132,8 +131,7 @@ impl Render for PassphraseDialog {
                             log_dropped(this.update(cx, |this, cx| {
                                 this.unlock(cx);
                             }));
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

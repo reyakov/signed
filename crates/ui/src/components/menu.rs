@@ -9,7 +9,7 @@
 //!
 //! let menu = Menu::new("file-menu")
 //!     .trigger(|_window, _cx| {
-//!         div().child(SharedString::from("File")).into_any_element()
+//!         div().child(SharedString::from("File"))
 //!     })
 //!     .items(|_window, _cx| {
 //!         vec![
@@ -564,11 +564,14 @@ impl Menu {
     }
 
     /// Sets the element the panel anchors below.
-    pub fn trigger<F>(mut self, trigger: F) -> Self
+    pub fn trigger<F, E>(mut self, trigger: F) -> Self
     where
-        F: Fn(&mut Window, &mut App) -> AnyElement + 'static,
+        F: Fn(&mut Window, &mut App) -> E + 'static,
+        E: IntoElement,
     {
-        self.trigger = Some(Box::new(trigger));
+        self.trigger = Some(Box::new(move |window, cx| {
+            trigger(window, cx).into_any_element()
+        }));
         self
     }
 

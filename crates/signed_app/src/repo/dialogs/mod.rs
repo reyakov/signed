@@ -43,7 +43,6 @@ impl Render for SyncErrorDialog {
                     .text_sm()
                     .text_color(cx.theme().colors.muted_foreground)
                     .child(message.clone())
-                    .into_any_element()
             })
             .actions(move |_, _| {
                 let close = close.clone();
@@ -51,8 +50,7 @@ impl Render for SyncErrorDialog {
                     Button::new("close-sync-error")
                         .label("Close")
                         .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _, cx| close.close(cx))
-                        .into_any_element(),
+                        .on_click(move |_, _, cx| close.close(cx)),
                 ]
             })
     }
@@ -90,7 +88,6 @@ impl Render for DeleteRepositoryDialog {
                     .text_sm()
                     .text_color(cx.theme().colors.muted_foreground)
                     .child(WARNING)
-                    .into_any_element()
             })
             .actions(move |_, _| {
                 let cancel_close = cancel_close.clone();
@@ -100,8 +97,7 @@ impl Render for DeleteRepositoryDialog {
                     Button::new("cancel-delete")
                         .label("Cancel")
                         .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _, cx| cancel_close.close(cx))
-                        .into_any_element(),
+                        .on_click(move |_, _, cx| cancel_close.close(cx)),
                     Button::new("confirm-delete")
                         .label("Delete")
                         .variant(ButtonVariant::Destructive)
@@ -111,8 +107,7 @@ impl Render for DeleteRepositoryDialog {
                                 confirm_close.close(cx);
                                 log_dropped(view.update(cx, |this, cx| this.delete_repository(cx)));
                             }
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

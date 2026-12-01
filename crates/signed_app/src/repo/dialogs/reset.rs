@@ -117,7 +117,6 @@ impl Render for ResetRemoteDialog {
                                 .child(error),
                         )
                     })
-                    .into_any_element()
             })
             .actions(move |_, _cx| {
                 let store = store.clone();
@@ -171,16 +170,14 @@ impl Render for ResetRemoteDialog {
                             });
                             *confirm_task.borrow_mut() = Some(spawned);
                         }
-                    })
-                    .into_any_element();
+                    });
 
                 vec![
                     Button::new("cancel-reset-remote")
                         .label("Cancel")
                         .variant(ButtonVariant::Secondary)
                         .disabled(busy)
-                        .on_click(move |_, _, cx| cancel_close.close(cx))
-                        .into_any_element(),
+                        .on_click(move |_, _, cx| cancel_close.close(cx)),
                     confirm,
                 ]
             })

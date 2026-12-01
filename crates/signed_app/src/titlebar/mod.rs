@@ -457,7 +457,6 @@ impl TitlebarView {
                                 .picture(picture.clone())
                                 .fully_rounded(true),
                         )
-                        .into_any_element()
                 }
             })
             .items(move |_, _| {

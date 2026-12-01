@@ -425,7 +425,6 @@ impl RepoFilesView {
         }
 
         div()
-            .p_4()
             .size_full()
             .overflow_hidden()
             .child(

@@ -279,7 +279,6 @@ impl Render for InitRepoDialog {
                                 .child(error),
                         )
                     })
-                    .into_any_element()
             })
             .actions(move |_, _cx| {
                 let this = this.clone();
@@ -294,8 +293,7 @@ impl Render for InitRepoDialog {
                             log_dropped(this.update(cx, |this, cx| {
                                 this.init_repository(window, cx);
                             }));
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

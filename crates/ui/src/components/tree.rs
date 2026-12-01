@@ -245,7 +245,6 @@ impl TreeItem {
                     .color(glyph_color),
                 )
             })
-            .into_any_element()
     }
 }
 

@@ -315,7 +315,7 @@ impl ExploreView {
             .h(px(CARD_HEIGHT))
             .gap_3()
             .px_4()
-            .pt_4()
+            .pt_2()
             .children(rendered)
             .into_any_element()
     }

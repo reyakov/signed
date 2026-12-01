@@ -9,12 +9,10 @@
 //!
 //! let popover = Popover::new("options")
 //!     .trigger(|_window, _cx| {
-//!         div().child(SharedString::from("Options")).into_any_element()
+//!         div().child(SharedString::from("Options"))
 //!     })
 //!     .content(|_window, _cx| {
-//!         div()
-//!             .child(SharedString::from("Panel body"))
-//!             .into_any_element()
+//!         div().child(SharedString::from("Panel body"))
 //!     })
 //!     .on_change(|open, _window, _cx| println!("open: {open}"));
 //! ```
@@ -91,20 +89,26 @@ impl Popover {
     }
 
     /// Sets the element the panel anchors below, rendered in place.
-    pub fn trigger<F>(mut self, trigger: F) -> Self
+    pub fn trigger<F, E>(mut self, trigger: F) -> Self
     where
-        F: FnOnce(&mut Window, &mut App) -> AnyElement + 'static,
+        F: FnOnce(&mut Window, &mut App) -> E + 'static,
+        E: IntoElement,
     {
-        self.trigger = Some(Box::new(trigger));
+        self.trigger = Some(Box::new(move |window, cx| {
+            trigger(window, cx).into_any_element()
+        }));
         self
     }
 
     /// Sets the panel's contents.
-    pub fn content<F>(mut self, content: F) -> Self
+    pub fn content<F, E>(mut self, content: F) -> Self
     where
-        F: FnOnce(&mut Window, &mut App) -> AnyElement + 'static,
+        F: FnOnce(&mut Window, &mut App) -> E + 'static,
+        E: IntoElement,
     {
-        self.content = Some(Box::new(content));
+        self.content = Some(Box::new(move |window, cx| {
+            content(window, cx).into_any_element()
+        }));
         self
     }
 

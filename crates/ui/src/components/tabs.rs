@@ -883,7 +883,6 @@ impl Tabs {
                                 on_overflow_open(!open, window, cx);
                             }
                         })
-                        .into_any_element()
                 }
             })
             .on_change(move |next, window, cx| {
@@ -912,7 +911,6 @@ impl Tabs {
                                 }
                             })),
                     )
-                    .into_any_element()
             })
     }
 
@@ -1088,7 +1086,6 @@ impl Tabs {
                                 .map(|(index, tab)| tab.render_tab(&row_ctx, cx, index)),
                         ),
                     )
-                    .into_any_element()
             })
             .into_any_element()
     }

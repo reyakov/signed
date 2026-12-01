@@ -1,5 +1,5 @@
 //! Shared helpers for the editor's views: gutter cells, role colors and run
-//! styles, code line text and language mapping.
+//! styles, code line text, selection tinting and language mapping.
 
 use std::ops::Range;
 
@@ -76,7 +76,12 @@ where
 }
 
 /// One highlighted code line as styled text, roles resolved from the theme.
-pub(crate) fn code_line(line: &Line, colors: ColorTokens, ramps: Ramps) -> StyledText {
+pub(crate) fn code_line(
+    line: &Line,
+    colors: ColorTokens,
+    ramps: Ramps,
+    selected: Option<Range<usize>>,
+) -> StyledText {
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut offset = 0usize;
 
@@ -94,5 +99,58 @@ pub(crate) fn code_line(line: &Line, colors: ColorTokens, ramps: Ramps) -> Style
         offset = end;
     }
 
+    tint_selection(&mut highlights, selected, colors.selection);
     StyledText::new(line.text()).with_highlights(highlights)
+}
+
+pub(crate) fn tint_selection(
+    highlights: &mut Vec<(Range<usize>, HighlightStyle)>,
+    selected: Option<Range<usize>>,
+    selection: Hsla,
+) {
+    let Some(selected) = selected else {
+        return;
+    };
+
+    let tint = HighlightStyle {
+        background_color: Some(selection),
+        ..Default::default()
+    };
+
+    let mut tinted = Vec::with_capacity(highlights.len());
+    // The unstyled gap in front of the run being read starts here.
+    let mut gap_start = 0;
+
+    for (range, style) in highlights.drain(..) {
+        let end = range.end;
+
+        // The gap takes the tint where the selection covers it.
+        let covered = gap_start.max(selected.start)..range.start.min(selected.end);
+        if !covered.is_empty() {
+            tinted.push((covered, tint));
+        }
+
+        let covered = range.start.max(selected.start)..end.min(selected.end);
+        if covered.is_empty() {
+            tinted.push((range, style));
+        } else {
+            if range.start < covered.start {
+                tinted.push((range.start..covered.start, style));
+            }
+            let covered_end = covered.end;
+            tinted.push((covered, style.highlight(tint)));
+            if covered_end < end {
+                tinted.push((covered_end..end, style));
+            }
+        }
+
+        gap_start = end;
+    }
+
+    let covered = gap_start.max(selected.start)..selected.end;
+    if !covered.is_empty() {
+        tinted.push((covered, tint));
+    }
+
+    *highlights = tinted;
 }

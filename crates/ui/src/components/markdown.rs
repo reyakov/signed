@@ -38,9 +38,11 @@ use crate::components::checkbox::Checkbox;
 use crate::components::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use crate::components::highlight::{HighlightedCode, Language, highlight, plain};
 use crate::components::scrollbar::{Scrollbar, ScrollbarVisibility};
-use crate::components::utils::code_line;
+use crate::components::utils::{code_line, tint_selection};
 use crate::theme::{ActiveTheme as _, BORDER_WIDTH, CODE_LINE_HEIGHT, CODE_OVERSCROLL_MAX, Size};
 
+/// The body font size, in rems.
+const BODY_FONT_SIZE: f32 = 0.875;
 /// The body line height.
 const BODY_LINE_HEIGHT: f32 = 1.6;
 /// The key context the text view declares while it holds focus.
@@ -534,7 +536,8 @@ impl Render for MarkdownViewState {
                 }
             }
         })
-        .size_full();
+        .size_full()
+        .p_4();
 
         view_container(&frame)
             .id((id.clone(), "view"))
@@ -1302,7 +1305,7 @@ fn block_frame(quote: bool, top: Rems, bottom: Rems, id: &ElementId, cx: &App) -
         })
         .w_full()
         .font_family(theme.ui_font())
-        .text_xs()
+        .text_size(rems(BODY_FONT_SIZE))
         .line_height(relative(BODY_LINE_HEIGHT))
         .text_color(theme.colors.foreground)
         .pt(top)
@@ -1340,11 +1343,11 @@ fn heading_row(
         indent,
         block_frame(quote, top, rems(0.75), ctx.block_id, cx)
             .map(|frame| match level {
-                MarkdownHeading::H1 => frame.text_xl().font_semibold(),
-                MarkdownHeading::H2 => frame.text_lg().font_semibold(),
-                MarkdownHeading::H3 => frame.text_sm().font_semibold(),
+                MarkdownHeading::H1 => frame.text_2xl().font_semibold(),
+                MarkdownHeading::H2 => frame.text_xl().font_semibold(),
+                MarkdownHeading::H3 => frame.text_base().font_semibold(),
                 MarkdownHeading::H4 | MarkdownHeading::H5 | MarkdownHeading::H6 => {
-                    frame.text_sm().font_semibold()
+                    frame.text_base().font_semibold()
                 }
             })
             .child(text_child(prepared, ctx.block_id, ctx.piece_context(0), cx)),
@@ -1367,7 +1370,7 @@ fn text_row(
         indent,
         block_frame(quote, Rems::ZERO, bottom, ctx.block_id, cx).map(|frame| match marker {
             Some(marker) => {
-                let line_height = rems(1.2);
+                let line_height = rems(BODY_FONT_SIZE * BODY_LINE_HEIGHT);
 
                 frame.child(
                     div()
@@ -1540,7 +1543,7 @@ fn code_row(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let text_size = rems(0.75).to_pixels(theme.root_font_size);
+    let text_size = rems(BODY_FONT_SIZE).to_pixels(theme.root_font_size);
     let line_height = text_size * CODE_LINE_HEIGHT;
     let plain = text.clone();
 
@@ -1553,7 +1556,7 @@ fn code_row(
                 .bg(theme.colors.muted)
                 .p_2()
                 .font_family(theme.mono_font)
-                .text_xs()
+                .text_size(rems(BODY_FONT_SIZE))
                 .line_height(relative(CODE_LINE_HEIGHT))
                 .overflow_hidden()
                 .child(
@@ -1581,7 +1584,13 @@ fn code_row(
                         ),
                 )
                 .children(lines.lines.iter().enumerate().map(|(line_ix, line)| {
-                    let styled = code_line(line, theme.colors, theme.ramps);
+                    let piece = ctx.piece_context(line_ix);
+                    let styled = code_line(
+                        line,
+                        theme.colors,
+                        theme.ramps,
+                        piece.as_ref().and_then(|piece| piece.selected.clone()),
+                    );
                     let layout = styled.layout().clone();
 
                     with_selection_handlers(
@@ -1590,7 +1599,7 @@ fn code_row(
                             .whitespace_nowrap()
                             .overflow_hidden()
                             .child(styled),
-                        ctx.piece_context(line_ix),
+                        piece,
                         layout,
                     )
                 })),
@@ -1771,7 +1780,7 @@ fn text_child(
 ) -> AnyElement {
     let theme = cx.theme();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> =
-        Vec::with_capacity(prepared.runs.len() + 1);
+        Vec::with_capacity(prepared.runs.len());
 
     let mut family_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
     let mut link_ranges: Vec<Range<usize>> = Vec::new();
@@ -1842,14 +1851,12 @@ fn text_child(
         }
     }
 
-    if let Some(local) = piece.as_ref().and_then(|piece| piece.selected.clone()) {
-        highlights.push((
-            local,
-            HighlightStyle {
-                background_color: Some(theme.colors.selection),
-                ..Default::default()
-            },
-        ));
+    if let Some(piece) = &piece {
+        tint_selection(
+            &mut highlights,
+            piece.selected.clone(),
+            theme.colors.selection,
+        );
     }
 
     let styled = StyledText::new(prepared.text.clone())

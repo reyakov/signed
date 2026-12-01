@@ -32,14 +32,12 @@ impl Render for ExitDialog {
             .width(px(420.))
             .title("Exit Signed?")
             .content(|_, cx| {
-                v_flex()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().colors.muted_foreground)
-                            .child(WARNING),
-                    )
-                    .into_any_element()
+                v_flex().child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().colors.muted_foreground)
+                        .child(WARNING),
+                )
             })
             .actions(move |_, cx| {
                 let backend = Backend::global(cx);
@@ -52,16 +50,14 @@ impl Render for ExitDialog {
                         .variant(ButtonVariant::Secondary)
                         .on_click(move |_, _, cx| {
                             cancel_close.close(cx);
-                        })
-                        .into_any_element(),
+                        }),
                     Button::new("confirm-exit")
                         .label("Exit")
                         .variant(ButtonVariant::Destructive)
                         .on_click(move |_, _, cx| {
                             backend.update(cx, |backend, cx| backend.sign_out(cx));
                             confirm_close.close(cx);
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

@@ -1261,8 +1261,7 @@ impl RepoDetailView {
                 entries.push(SidebarEntry::custom(
                     files
                         .clone()
-                        .cached(StyleRefinement::default().flex_1().min_h_0().w_full())
-                        .into_any_element(),
+                        .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
                 ));
 
                 entries
@@ -1498,7 +1497,6 @@ impl RepoDetailView {
                                     .tooltip(Tooltip::text("Clone repository"))
                                     .loading(cloning)
                                     .disabled(cloning)
-                                    .into_any_element()
                             })
                             .content(move |_, cx| {
                                 v_flex()
@@ -1561,7 +1559,6 @@ impl RepoDetailView {
                                                 }),
                                         ),
                                     )
-                                    .into_any_element()
                             }),
                     )
                     .child(

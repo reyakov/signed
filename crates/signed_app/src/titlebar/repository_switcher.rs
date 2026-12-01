@@ -139,7 +139,6 @@ impl Render for RepositorySwitcher {
                     .fully_rounded(true)
                     .tooltip(Tooltip::text("Repositories"))
                     .accessibility_label("Repositories")
-                    .into_any_element()
             })
             .content(move |window: &mut Window, cx: &mut App| {
                 let focus = content_search.read(cx).focus_handle();
@@ -168,6 +167,7 @@ impl Render for RepositorySwitcher {
                 let list_muted = colors.muted;
                 let list_on_open = on_open.clone();
                 let list_scroll_handle = scroll_handle.clone();
+
                 v_flex()
                     .w(px(380.))
                     .p_2()
@@ -291,7 +291,6 @@ impl Render for RepositorySwitcher {
                                 on_rescan(cx);
                             }),
                     )
-                    .into_any_element()
             })
     }
 }

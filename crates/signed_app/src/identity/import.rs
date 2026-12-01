@@ -175,7 +175,6 @@ impl Render for ImportDialog {
                                 .child(error),
                         )
                     })
-                    .into_any_element()
             })
             .actions(move |_, cx| {
                 let state = action_state.read(cx);
@@ -200,8 +199,7 @@ impl Render for ImportDialog {
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
                             submit(&secret, &pass, &repass, &state, &handle, cx);
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

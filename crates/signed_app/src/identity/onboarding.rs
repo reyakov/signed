@@ -131,7 +131,6 @@ impl Render for OnboardingDialog {
                                 .child(error),
                         )
                     })
-                    .into_any_element()
             })
             .actions(move |_, _cx| {
                 let this = this.clone();
@@ -143,8 +142,7 @@ impl Render for OnboardingDialog {
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
                             log_dropped(this.update(cx, |this, cx| this.create_identity(cx)));
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

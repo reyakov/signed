@@ -284,7 +284,6 @@ impl IssuesView {
             .gap_3()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.muted)
             .child(
                 Segmented::new("issue-filter", self.filter)
                     .options(vec![
@@ -307,7 +306,8 @@ impl IssuesView {
             .child(
                 Button::new("new-issue")
                     .label("New issue")
-                    .icon(Icon::named(IconRole::CirclePlus))
+                    .icon(Icon::named(IconRole::Plus))
+                    .variant(ui::button::ButtonVariant::Secondary)
                     .small()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.open_new_issue(window, cx);
@@ -334,33 +334,30 @@ impl Render for IssuesView {
             IssueFilter::Closed => "No closed issues",
         };
 
-        v_flex()
-            .size_full()
-            .child(
-                v_flex()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .child(self.render_header(cx))
-                    .when(count > 0, |this| {
-                        this.child(
-                            uniform_list(
-                                "issues",
-                                count,
-                                cx.processor(|this, range: Range<usize>, _, cx| {
-                                    range.map(|ix| this.render_issue(ix, cx)).collect()
-                                }),
-                            )
-                            .track_scroll(&scroll_handle)
-                            .size_full(),
+        v_flex().size_full().child(
+            v_flex()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .child(self.render_header(cx))
+                .when(count > 0, |this| {
+                    this.child(
+                        uniform_list(
+                            "issues",
+                            count,
+                            cx.processor(|this, range: Range<usize>, _, cx| {
+                                range.map(|ix| this.render_issue(ix, cx)).collect()
+                            }),
                         )
-                        .child(Scrollbar::vertical("issues-scroll", scroll_handle.clone()))
-                    })
-                    .when(count == 0, |this| {
-                        this.child(EmptyState::centered(empty_message))
-                    }),
-            )
-            .into_any_element()
+                        .track_scroll(&scroll_handle)
+                        .size_full(),
+                    )
+                    .child(Scrollbar::vertical("issues-scroll", scroll_handle.clone()))
+                })
+                .when(count == 0, |this| {
+                    this.child(EmptyState::centered(empty_message))
+                }),
+        )
     }
 }

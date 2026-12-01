@@ -221,7 +221,6 @@ impl Render for CreateRepoDialog {
                                     .child(error),
                             )
                         })
-                        .into_any_element()
                 }
             })
             .actions(move |_, _cx| {
@@ -237,8 +236,7 @@ impl Render for CreateRepoDialog {
                             log_dropped(this.update(cx, |this, cx| {
                                 this.create(window, cx);
                             }));
-                        })
-                        .into_any_element(),
+                        }),
                 ]
             })
     }

@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Axis, Context, Entity, EventEmitter, InteractiveElement as _,
-    IntoElement, ListAlignment, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
-    list, px, rems,
+    AnyElement, App, AppContext as _, Axis, Context, Entity, EventEmitter, Hsla,
+    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
+    Window, div, list, px, rems,
 };
 use signed_git::{CommitDiff, DiffLineKind, FileCommit, FileDiff, Repo};
 use ui::avatar::Avatar;
@@ -862,19 +862,18 @@ impl CommitDiffView {
         self.tasks.push(task);
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let commit = &self.commit;
         let muted = cx.theme().colors.muted_foreground;
 
-        let row = |label: &'static str, value: AnyElement| -> AnyElement {
+        fn row(label: &'static str, value: impl IntoElement, muted: Hsla) -> impl IntoElement {
             h_flex()
                 .h_6()
                 .gap_2()
                 .text_xs()
                 .child(div().w_20().flex_none().text_color(muted).child(label))
                 .child(div().flex_1().min_w_0().child(value))
-                .into_any_element()
-        };
+        }
 
         v_flex()
             .flex_none()
@@ -915,8 +914,8 @@ impl CommitDiffView {
                         div()
                             .truncate()
                             .child(SharedString::from(commit.author.clone())),
-                    )
-                    .into_any_element(),
+                    ),
+                muted,
             ))
             .children(
                 self.header
@@ -929,25 +928,25 @@ impl CommitDiffView {
                             h_flex()
                                 .gap_2()
                                 .child(Avatar::new(name.clone()).name(name.clone()).small())
-                                .child(div().min_w_0().truncate().child(name))
-                                .into_any_element(),
+                                .child(div().min_w_0().truncate().child(name)),
+                            muted,
                         )
                     })
                     .collect::<Vec<_>>(),
             )
             .child(row(
                 "Date",
-                h_flex()
-                    .gap_2()
-                    .child(self.header.relative.clone())
-                    .when(!self.header.date_label.is_empty(), |this| {
+                h_flex().gap_2().child(self.header.relative.clone()).when(
+                    !self.header.date_label.is_empty(),
+                    |this| {
                         this.child(
                             div()
                                 .text_color(muted)
                                 .child(self.header.date_label.clone()),
                         )
-                    })
-                    .into_any_element(),
+                    },
+                ),
+                muted,
             ))
             .child(row(
                 "Commit",
@@ -959,8 +958,8 @@ impl CommitDiffView {
                             .truncate()
                             .child(SharedString::from(commit.id.clone())),
                     )
-                    .child(ClipboardButton::new("commit-id", &commit.id).xsmall())
-                    .into_any_element(),
+                    .child(ClipboardButton::new("commit-id", &commit.id).xsmall()),
+                muted,
             ))
             .children(commit.parents.iter().enumerate().map(|(ix, parent)| {
                 row(
@@ -973,11 +972,10 @@ impl CommitDiffView {
                                 .truncate()
                                 .child(SharedString::from(parent.clone())),
                         )
-                        .child(ClipboardButton::new(("commit-parent", ix), parent).xsmall())
-                        .into_any_element(),
+                        .child(ClipboardButton::new(("commit-parent", ix), parent).xsmall()),
+                    muted,
                 )
             }))
-            .into_any_element()
     }
 }
 

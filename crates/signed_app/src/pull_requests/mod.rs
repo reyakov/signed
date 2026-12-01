@@ -335,7 +335,6 @@ impl PullRequestsView {
             .gap_3()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.muted)
             .child(
                 Segmented::new("pr-filter", self.filter)
                     .options(vec![
@@ -365,9 +364,12 @@ impl PullRequestsView {
                 DropdownMenu::new("new-pr-actions")
                     .label("New")
                     .icon(Icon::named(IconRole::GitPullRequest))
+                    .variant(ui::button::ButtonVariant::Secondary)
                     .small()
                     .open(self.new_pr_menu_open)
-                    .on_click(cx.listener(|this, _, window, cx| this.open_new(window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new(window, cx);
+                    }))
                     .on_open_change(cx.processor(|this, open: bool, _, cx| {
                         this.new_pr_menu_open = open;
                         cx.notify();
@@ -461,9 +463,7 @@ impl Render for PullRequestsView {
                     })
                     .when(count == 0, |this| {
                         this.child(EmptyState::centered(filter.empty_message()))
-                    })
-                    .into_any_element(),
+                    }),
             )
-            .into_any_element()
     }
 }
