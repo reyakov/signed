@@ -5,7 +5,9 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
 use gix::bstr::ByteSlice;
+use gix::diff::blob::UnifiedDiff;
 use gix::interrupt::IS_INTERRUPTED;
+use gix::path::from_bstr;
 use gix::progress::Discard;
 use nostr::prelude::*;
 
@@ -111,7 +113,7 @@ impl Repo {
 
         let mut index = repo.index_from_tree(&tree)?;
         index
-            .write(gix::index::write::Options::default())
+            .write(gix::index::write::Options::default(), Default::default())
             .into_anyhow()?;
 
         Ok(commit.to_string())
@@ -176,6 +178,16 @@ impl Repo {
         let b = self.inner.rev_parse_single(b.as_bytes())?;
         let bases = self.inner.merge_bases_many(a.detach(), &[b.detach()])?;
         Ok(bases.first().map(|id| id.to_string()))
+    }
+
+    /// Whether `ancestor` is reachable from `descendant`, like `git merge-base --is-ancestor`.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let ancestor = self.inner.rev_parse_single(ancestor.as_bytes())?;
+        let descendant = self.inner.rev_parse_single(descendant.as_bytes())?;
+
+        Ok(self
+            .inner
+            .is_ancestor(ancestor.detach(), descendant.detach())?)
     }
 
     /// Lists commit ids reachable from HEAD but not `base`, oldest first.
@@ -381,11 +393,15 @@ impl Repo {
                 continue;
             }
 
-            let Ok(base) = self.inner.merge_base(local_oid, remote_oid) else {
-                continue;
+            let fast_forward = match self.inner.is_ancestor(local_oid, remote_oid) {
+                Ok(fast_forward) => fast_forward,
+                Err(error) => {
+                    log::warn!("could not compare {branch} with origin: {error:#}");
+                    continue;
+                }
             };
 
-            if base != local_oid {
+            if !fast_forward {
                 continue;
             }
 
@@ -562,19 +578,23 @@ impl Repo {
             let outcome = platform.resource_cache.prepare_diff().into_anyhow()?;
 
             let (binary, hunks, insertions, deletions) = match outcome.operation {
-                Operation::InternalDiff { algorithm } => {
-                    let input = outcome.interned_input();
+                Operation::InternalDiff { algorithm, change } => {
+                    let input = change.patch_input();
                     let diff = gix::diff::blob::diff_with_slider_heuristics(algorithm, &input);
 
                     let mut hunks = Vec::new();
                     let mut insertions = 0usize;
                     let mut deletions = 0usize;
+
                     let collector = HunkCollector::new(&mut hunks, &mut insertions, &mut deletions);
-                    gix::diff::blob::UnifiedDiff::new(&diff, &input, collector, Default::default())
-                        .consume()?;
+                    UnifiedDiff::new(&diff, &input, collector, Default::default()).consume()?;
+
                     (false, hunks, insertions, deletions)
                 }
                 Operation::SourceOrDestinationIsBinary => (true, Vec::new(), 0, 0),
+                Operation::NeitherExists => {
+                    bail!("tried to diff resources that are both considered removed")
+                }
                 Operation::ExternalCommand { .. } => {
                     unreachable!("external diff drivers are disabled")
                 }
@@ -806,22 +826,30 @@ impl Repo {
             return ahead;
         };
 
-        // None of the ahead commits can extend a tip HEAD no longer descends from.
-        let fast_forward = self
-            .merge_base(&head.to_string(), published)
-            .ok()
-            .flatten()
-            .is_some_and(|base| base == *published);
+        let Ok(published) = self.inner.rev_parse_single(published.as_bytes()) else {
+            return Vec::new();
+        };
 
-        if !fast_forward {
+        let cache = self.inner.commit_graph_if_enabled().unwrap_or(None);
+        let mut graph = self.inner.revision_graph(cache.as_ref());
+        let mut is_descendant = |commit: gix::ObjectId| {
+            self.inner
+                .is_ancestor_with_graph(published.detach(), commit, &mut graph)
+                .unwrap_or(false)
+        };
+
+        // None of the ahead commits can extend a tip HEAD no longer descends from.
+        if !is_descendant(head.detach()) {
             return Vec::new();
         }
 
         ahead
             .into_iter()
             .filter(|commit| {
-                self.merge_base(published, commit)
-                    .is_ok_and(|base| base.as_deref() == Some(published.as_str()))
+                self.inner
+                    .rev_parse_single(commit.as_bytes())
+                    .ok()
+                    .is_some_and(|commit| is_descendant(commit.detach()))
             })
             .collect()
     }
@@ -852,12 +880,12 @@ impl Repo {
         let tree = commit_id.object()?.into_commit().tree()?;
 
         let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+
         for entry in tree.traverse().breadthfirst.files()? {
             if !entry.mode.is_blob() {
                 continue;
             }
-
-            let path = gix::path::from_bstring(entry.filepath);
+            let path = gix::path::from_bstring(entry.filepath)?;
             for dir in path
                 .ancestors()
                 .skip(1)
@@ -919,6 +947,7 @@ impl Repo {
             let ext = path
                 .extension()
                 .map(|e| e.to_string_lossy().to_ascii_lowercase());
+
             match ext.as_deref() {
                 Some("md") => 0,
                 Some("markdown") => 1,
@@ -1035,7 +1064,8 @@ impl Repo {
             .iter()
             .map(|entry| entry.path(&index))
             .find(|path| {
-                !tracked.contains(path) && workdir.join(gix::path::from_bstr(*path)).exists()
+                !tracked.contains(path)
+                    && from_bstr(*path).is_ok_and(|path| workdir.join(path).exists())
             })
         {
             bail!(
@@ -1090,7 +1120,7 @@ impl Repo {
         .into_anyhow()?;
 
         index
-            .write(gix::index::write::Options::default())
+            .write(gix::index::write::Options::default(), Default::default())
             .into_anyhow()?;
 
         Ok(())
@@ -1419,6 +1449,7 @@ impl Repo {
             &config_path,
             gix::lock::acquire::Fail::Immediately,
             None,
+            Default::default(),
         )
         .into_anyhow()
         .context("failed to lock repository config")?;

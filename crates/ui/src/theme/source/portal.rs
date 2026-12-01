@@ -74,8 +74,8 @@ pub(crate) mod io {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
-    use zbus::blocking::{Connection, Proxy};
-    use zbus::zvariant::OwnedValue;
+    use futures::StreamExt as _;
+    use zbus::{Connection, OwnedVariant, Proxy};
 
     use super::{Appearance, AppearanceValues};
 
@@ -93,9 +93,14 @@ pub(crate) mod io {
     impl PortalClient {
         /// Reads the appearance once.
         pub(crate) fn connect() -> Option<Self> {
-            let proxy = settings_proxy(Connection::session().ok()?)?;
-            let appearance = Arc::new(Mutex::new(read_appearance(&proxy)?));
-            Some(Self { appearance })
+            let appearance = zbus::block_on(async {
+                let connection = Connection::session().await.ok()?;
+                let proxy = settings_proxy(&connection).await?;
+                read_appearance(&proxy).await
+            })?;
+            Some(Self {
+                appearance: Arc::new(Mutex::new(appearance)),
+            })
         }
 
         /// The most recently read appearance.
@@ -110,54 +115,58 @@ pub(crate) mod io {
             let appearance = self.appearance.clone();
 
             std::thread::spawn(move || {
-                let Some(connection) = Connection::session().ok() else {
-                    log::warn!("theme: portal watch skipped, no session bus");
-                    return;
-                };
-
-                let Some(proxy) = settings_proxy(connection) else {
-                    log::warn!("theme: portal watch skipped, settings proxy unavailable");
-                    return;
-                };
-
-                let Ok(signals) = proxy.receive_signal("SettingChanged") else {
-                    log::warn!("theme: portal watch skipped, signal subscription failed");
-                    return;
-                };
-
-                for message in signals {
-                    let Ok((namespace, _key, _value)) =
-                        message.body().deserialize::<(String, String, OwnedValue)>()
-                    else {
-                        continue;
+                zbus::block_on(async {
+                    let Ok(connection) = Connection::session().await else {
+                        log::warn!("theme: portal watch skipped, no session bus");
+                        return;
                     };
 
-                    if namespace != NAMESPACE {
-                        continue;
-                    }
+                    let Some(proxy) = settings_proxy(&connection).await else {
+                        log::warn!("theme: portal watch skipped, settings proxy unavailable");
+                        return;
+                    };
 
-                    match read_appearance(&proxy) {
-                        Some(latest) => {
-                            let mut cache = appearance
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            *cache = latest;
-                            super::super::signal::ReapplySignal::poke(&reapply_signal);
+                    let Ok(mut signals) = proxy.receive_signal("SettingChanged").await else {
+                        log::warn!("theme: portal watch skipped, signal subscription failed");
+                        return;
+                    };
+
+                    while let Some(message) = signals.next().await {
+                        let Ok((namespace, _key, _value)) =
+                            message
+                                .body()
+                                .deserialize::<(String, String, OwnedVariant)>()
+                        else {
+                            continue;
+                        };
+
+                        if namespace != NAMESPACE {
+                            continue;
                         }
-                        None => log::warn!("theme: portal read failed on SettingChanged"),
+
+                        match read_appearance(&proxy).await {
+                            Some(latest) => {
+                                let mut cache = appearance
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                *cache = latest;
+                                super::super::signal::ReapplySignal::poke(&reapply_signal);
+                            }
+                            None => log::warn!("theme: portal read failed on SettingChanged"),
+                        }
                     }
-                }
+                });
             });
         }
     }
 
-    fn settings_proxy(connection: Connection) -> Option<Proxy<'static>> {
-        Proxy::new(&connection, SERVICE, PATH, INTERFACE).ok()
+    async fn settings_proxy(connection: &Connection) -> Option<Proxy<'static>> {
+        Proxy::new(connection, SERVICE, PATH, INTERFACE).await.ok()
     }
 
-    fn read_appearance(proxy: &Proxy<'static>) -> Option<Appearance> {
-        let values: HashMap<String, HashMap<String, OwnedValue>> =
-            proxy.call("ReadAll", &([NAMESPACE],)).ok()?;
+    async fn read_appearance(proxy: &Proxy<'static>) -> Option<Appearance> {
+        let values: HashMap<String, HashMap<String, OwnedVariant>> =
+            proxy.call("ReadAll", &([NAMESPACE],)).await.ok()?;
 
         let namespace = values.get(NAMESPACE)?;
         let field = |key: &str| namespace.get(key);

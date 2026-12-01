@@ -132,11 +132,12 @@ impl ThemeSource for LinuxSource {
                     return;
                 };
 
-                let watcher = notify::recommended_watcher(
+                let watcher = notify::RecommendedWatcher::new(
                     move |event: std::result::Result<notify::Event, notify::Error>| match event {
                         Ok(_) => ReapplySignal::poke(&file_signal),
                         Err(error) => log::warn!("theme: omarchy watch error: {error}"),
                     },
+                    watch_config(),
                 );
 
                 match watcher {
@@ -155,7 +156,7 @@ impl ThemeSource for LinuxSource {
                     return;
                 };
 
-                let watcher = notify::recommended_watcher(
+                let watcher = notify::RecommendedWatcher::new(
                     move |event: std::result::Result<notify::Event, notify::Error>| match event {
                         Ok(event) => {
                             if event.paths.iter().any(|path| {
@@ -166,6 +167,7 @@ impl ThemeSource for LinuxSource {
                         }
                         Err(error) => log::warn!("theme: kde watch error: {error}"),
                     },
+                    watch_config(),
                 );
                 match watcher {
                     Ok(mut watcher) => {
@@ -262,6 +264,11 @@ fn read_gsettings() -> Option<GSettingsSnapshot> {
         return None;
     }
     Some(GSettingsSnapshot { variant, accent })
+}
+
+/// Content changes only; access events would re-poke the theme on every read of a watched file.
+fn watch_config() -> notify::Config {
+    notify::Config::default().with_event_kinds(notify::EventKindMask::CORE)
 }
 
 pub(crate) fn platform_source() -> Box<dyn ThemeSource> {

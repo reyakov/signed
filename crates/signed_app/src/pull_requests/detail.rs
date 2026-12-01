@@ -335,11 +335,15 @@ impl PullRequestDetailView {
                         let base = match base {
                             Some(base) => base,
                             None => {
-                                let head = gix_repo
-                                    .head_id()
-                                    .map_err(|_| anyhow::anyhow!("repository has no HEAD"))?;
+                                let head = gix_repo.head_id()?;
                                 let tip_id = gix_repo.rev_parse_single(tip.as_bytes())?;
-                                gix_repo.merge_base(tip_id, head)?.to_string()
+
+                                gix_repo
+                                    .merge_base(tip_id, head)?
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!("Tip and HEAD share no merge base")
+                                    })?
+                                    .to_string()
                             }
                         };
 

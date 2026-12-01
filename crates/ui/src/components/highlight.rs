@@ -161,7 +161,7 @@ pub fn highlight(source: &str, language: Language) -> HighlightedCode {
         let mut matches = cursor.matches(&highlighter.query, tree.root_node(), source.as_bytes());
 
         while let Some(matched) = matches.next() {
-            for capture in matched.captures {
+            for capture in matched.captures() {
                 let Some(role) = highlighter
                     .roles
                     .get(capture.index as usize)

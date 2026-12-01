@@ -879,9 +879,9 @@ impl Backend {
 
             let mut state = match tip {
                 Some(commit) => {
-                    let owner = announcement.owner.to_bech32().map_err(|error| {
-                        anyhow!("could not encode the repository owner: {error}")
-                    })?;
+                    let owner = announcement.owner.to_bech32()?;
+                    let ls_path = path.clone();
+                    let target = commit.clone();
 
                     let urls: Vec<String> = announcement
                         .relays
@@ -889,9 +889,6 @@ impl Backend {
                         .filter_map(grasp_base_url)
                         .map(|base| format!("{base}/{owner}/{}.git", announcement.id))
                         .collect();
-
-                    let ls_path = path.clone();
-                    let target = commit.clone();
 
                     let (branch, published) = cx
                         .background_spawn(async move {
@@ -905,41 +902,38 @@ impl Backend {
                                 bail!("the checkout has no commits");
                             };
 
-                            if repo.merge_base(&tip, &target)? != Some(target.clone()) {
+                            if !repo.is_ancestor(&target, &tip)? {
                                 bail!("commit {target} is not on {branch}");
                             }
 
                             for url in &urls {
                                 if let Ok(refs) = repo.ls_remote(url) {
                                     let name = format!("refs/heads/{branch}");
+
                                     if let Some((_, published)) =
                                         refs.iter().find(|(refname, _)| refname == &name)
                                     {
-                                        let base = repo.merge_base(published, &target).map_err(
-                                            |error| {
-                                                anyhow!(
-                                                    "could not compare {target} with the \
-                                                     published {branch}: {error}"
-                                                )
-                                            },
-                                        )?;
-                                        if base.as_deref() != Some(published.as_str()) {
+                                        let published_is_ancestor =
+                                            repo.is_ancestor(published, &target)?;
+
+                                        if !published_is_ancestor {
                                             bail!(
                                                 "commit {target} would rewind {branch} on the \
                                                  grasp servers"
                                             );
                                         }
                                     }
+
                                     return Ok::<_, Error>((branch, refs));
                                 }
                             }
+
                             bail!("could not read the published refs from any grasp server")
                         })
                         .await?;
 
                     let name = format!("refs/heads/{branch}");
-                    let commit = Sha1Hash::from_str(&commit)
-                        .map_err(|_| anyhow!("invalid commit: {commit}"))?;
+                    let commit = Sha1Hash::from_str(&commit)?;
 
                     let mut refs = published
                         .into_iter()

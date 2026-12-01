@@ -14,8 +14,8 @@ log.workspace = true
 anyhow.workspace = true
 jiff.workspace = true
 gix = { workspace = true, features = ["revision", "blob-diff"] }
-gix-worktree = "0.57"
-gix-worktree-state = "0.35"
+gix-worktree = "0.60"
+gix-worktree-state = "0.38"
 diffy = "0.5"
 ignore = "0.4"
 

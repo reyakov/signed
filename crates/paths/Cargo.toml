@@ -5,7 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-dirs = "6"
+dirs = "7"
 log.workspace = true
 
 [lints]

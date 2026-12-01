@@ -19,8 +19,14 @@ pub use sync::RepoSyncStatus;
 pub use worktree::WorktreeSnapshot;
 
 pub(crate) trait GixResultExt<T> {
-    /// Converts a gix exception result into an `anyhow` result.
+    /// Converts a gix result into an `anyhow` result.
     fn into_anyhow(self) -> anyhow::Result<T>;
+}
+
+impl<T> GixResultExt<T> for Result<T, gix::Error> {
+    fn into_anyhow(self) -> anyhow::Result<T> {
+        self.map_err(anyhow::Error::new)
+    }
 }
 
 impl<T, E> GixResultExt<T> for Result<T, gix::Exn<E>>
