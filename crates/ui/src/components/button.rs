@@ -11,8 +11,6 @@
 //!     .on_click(|_event, _window, _cx| println!("saved"));
 //! ```
 
-use std::rc::Rc;
-
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyView, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
@@ -131,7 +129,7 @@ pub struct Button {
     full_width: bool,
     side: ButtonSide,
     tab_stop: bool,
-    debug_selector: Option<Rc<dyn Fn() -> String>>,
+    debug_selector: Option<Box<dyn Fn() -> String>>,
     a11y_label: Option<SharedString>,
     tooltip: Option<TooltipBuilder>,
     on_click: Option<ClickHandler>,
@@ -189,7 +187,7 @@ impl Button {
     where
         F: Fn(&mut Window, &mut App) -> AnyView + 'static,
     {
-        self.tooltip = Some(Rc::new(tooltip));
+        self.tooltip = Some(Box::new(tooltip));
         self
     }
 
@@ -211,7 +209,7 @@ impl Button {
     where
         F: Fn() -> String + 'static,
     {
-        self.debug_selector = Some(Rc::new(selector));
+        self.debug_selector = Some(Box::new(selector));
         self
     }
 
@@ -324,7 +322,7 @@ impl RenderOnce for Button {
             .refine_style(&self.style)
             .flex_shrink_0()
             .when_some(self.debug_selector, |button, selector| {
-                button.debug_selector(move || selector())
+                button.debug_selector(selector)
             })
             .role(Role::Button)
             .map(|button| match self.side {
@@ -382,9 +380,7 @@ impl RenderOnce for Button {
                 )
             })
             .when(self.disabled, |button| button.opacity(DISABLED_OPACITY))
-            .when_some(self.tooltip, |button, tooltip| {
-                button.tooltip(move |window, cx| tooltip(window, cx))
-            })
+            .when_some(self.tooltip, |button, tooltip| button.tooltip(tooltip))
             .when(!self.disabled && !self.loading, |button| {
                 button
                     .cursor_pointer()

@@ -8,8 +8,6 @@
 //! let unread = Badge::new("unread", "12").variant(BadgeVariant::Accent);
 //! ```
 
-use std::rc::Rc;
-
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyView, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -127,7 +125,7 @@ impl Badge {
     where
         F: Fn(&mut Window, &mut App) -> AnyView + 'static,
     {
-        self.tooltip = Some(Rc::new(tooltip));
+        self.tooltip = Some(Box::new(tooltip));
         self
     }
 }
@@ -172,9 +170,7 @@ impl RenderOnce for Badge {
             })
             .child(self.label)
             .refine_style(&self.style)
-            .when_some(self.tooltip, |badge, tooltip| {
-                badge.tooltip(move |window, cx| tooltip(window, cx))
-            })
+            .when_some(self.tooltip, |badge, tooltip| badge.tooltip(tooltip))
     }
 }
 

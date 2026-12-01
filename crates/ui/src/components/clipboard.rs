@@ -10,7 +10,6 @@
 //!     .on_copied(|_cx| println!("copied"));
 //! ```
 
-use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -76,7 +75,7 @@ impl ClipboardButton {
     where
         F: Fn(&mut Window, &mut App) -> AnyView + 'static,
     {
-        self.tooltip = Some(Rc::new(tooltip));
+        self.tooltip = Some(Box::new(tooltip));
         self
     }
 
@@ -145,9 +144,7 @@ impl RenderOnce for ClipboardButton {
             .refine_style(&self.style)
             .debug_selector(move || selector.to_string())
             .accessibility_label(self.a11y_label.unwrap_or_else(|| "Copy".into()))
-            .when_some(self.tooltip, |button, tooltip| {
-                button.tooltip(move |window, cx| tooltip(window, cx))
-            })
+            .when_some(self.tooltip, |button, tooltip| button.tooltip(tooltip))
             .on_click({
                 let weak = copied.downgrade();
                 let value = self.value;

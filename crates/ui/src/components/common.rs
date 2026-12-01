@@ -30,7 +30,7 @@ pub const TOAST_LAYER: usize = 3;
 /// A handler told to clean up after a dismissed surface.
 pub type DismissHandler = Rc<dyn Fn(&mut App)>;
 /// Builds a tooltip's view once its hover delay elapses.
-pub type TooltipBuilder = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
+pub type TooltipBuilder = Box<dyn Fn(&mut Window, &mut App) -> AnyView>;
 
 /// Logs the error and yields the success value, if any.
 pub trait ResultLogErr<T> {

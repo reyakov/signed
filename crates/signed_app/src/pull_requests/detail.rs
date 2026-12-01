@@ -953,7 +953,7 @@ impl Render for PullRequestDetailView {
                     .child(self.render_header(cx))
                     .child(self.render_body(cx))
                     .child(self.render_commits(cx))
-                    .child(self.pane.read(cx).render_flow(self.pane.downgrade(), cx)),
+                    .child(self.pane.update(cx, |pane, cx| pane.render_flow(cx))),
             )
             .into_any_element()
     }

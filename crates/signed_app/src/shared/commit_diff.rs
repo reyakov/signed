@@ -361,8 +361,6 @@ impl DiffPane {
     fn render_tree_column(&self, cx: &mut Context<Self>) -> AnyElement {
         let rows = Arc::clone(&self.rows);
         let selected = self.selected_index;
-        let view = cx.weak_entity();
-        let change_view = view.clone();
 
         v_flex()
             .h_full()
@@ -372,28 +370,17 @@ impl DiffPane {
                 Tree::new("commit-diff-tree")
                     .selected(selected)
                     .items(move |_, _| Arc::clone(&rows))
-                    .on_change(move |index, window, cx| {
-                        if let Some(index) = index
-                            && let Err(error) = change_view.update(cx, |this, cx| {
-                                this.activate_row(index, window, cx);
-                            })
-                        {
-                            log::warn!("failed to activate diff tree row: {error}");
+                    .on_change(cx.processor(|this, index: Option<usize>, window, cx| {
+                        if let Some(index) = index {
+                            this.activate_row(index, window, cx);
                         }
-                    })
-                    .on_disclosure({
-                        let view = view;
-                        move |index, _, cx| {
-                            if let Err(error) = view.update(cx, |this, cx| {
-                                let id = this.rows.get(index).map(|row| row.key().to_string());
-                                if let Some(id) = id {
-                                    this.toggle_folder(&id, cx);
-                                }
-                            }) {
-                                log::warn!("failed to toggle diff folder: {error}");
-                            }
+                    }))
+                    .on_disclosure(cx.processor(|this, index: usize, _, cx| {
+                        let id = this.rows.get(index).map(|row| row.key().to_string());
+                        if let Some(id) = id {
+                            this.toggle_folder(&id, cx);
                         }
-                    }),
+                    })),
             )
             .into_any_element()
     }
@@ -414,12 +401,7 @@ impl DiffPane {
         }
     }
 
-    fn render_toolbar(
-        &self,
-        show_tree_toggle: bool,
-        view: WeakEntity<Self>,
-        cx: &App,
-    ) -> AnyElement {
+    fn render_toolbar(&self, show_tree_toggle: bool, cx: &mut Context<Self>) -> AnyElement {
         let (insertions, deletions) = self.diff().map_or((0, 0), |diff| {
             (
                 diff.files.iter().map(|file| file.insertions).sum(),
@@ -443,16 +425,9 @@ impl DiffPane {
                         .icon(Icon::named(IconRole::PanelLeft))
                         .pressed(self.tree_visible)
                         .accessibility_label("Toggle file tree")
-                        .on_change({
-                            let view = view.clone();
-                            move |pressed, _, cx| {
-                                if let Err(error) =
-                                    view.update(cx, |this, cx| this.set_tree_visible(pressed, cx))
-                                {
-                                    log::warn!("failed to toggle file tree: {error}");
-                                }
-                            }
-                        }),
+                        .on_change(cx.processor(|this, pressed: bool, _, cx| {
+                            this.set_tree_visible(pressed, cx)
+                        })),
                 )
             })
             .when(insertions > 0 || deletions > 0, |this| {
@@ -474,18 +449,11 @@ impl DiffPane {
                     .label("Wrap")
                     .checked(self.wrap)
                     .small()
-                    .on_change({
-                        let view = view.clone();
-                        move |checked, _, cx| {
-                            if let Err(error) = view.update(cx, |this, cx| {
-                                if checked != this.wrap {
-                                    this.toggle_wrap(cx);
-                                }
-                            }) {
-                                log::warn!("failed to toggle wrap: {error}");
-                            }
+                    .on_change(cx.processor(|this, checked: bool, _, cx| {
+                        if checked != this.wrap {
+                            this.toggle_wrap(cx);
                         }
-                    }),
+                    })),
             )
             .child(
                 Button::new("expand-all")
@@ -493,16 +461,7 @@ impl DiffPane {
                     .icon(Icon::named(IconRole::UnfoldVertical))
                     .variant(ButtonVariant::Ghost)
                     .small()
-                    .on_click({
-                        let view = view.clone();
-                        move |_, _, cx| {
-                            if let Err(error) =
-                                view.update(cx, |this, cx| this.toggle_all_files(cx))
-                            {
-                                log::warn!("failed to toggle all diff files: {error}");
-                            }
-                        }
-                    }),
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_all_files(cx))),
             )
             .when(self.downloadable, |this| {
                 this.child(
@@ -512,13 +471,9 @@ impl DiffPane {
                         .variant(ButtonVariant::Ghost)
                         .tooltip(Tooltip::text("Download commit"))
                         .small()
-                        .on_click(move |_, _, cx| {
-                            if let Err(error) = view.update(cx, |_, cx| {
-                                cx.emit(DiffPaneEvent::DownloadCommit);
-                            }) {
-                                log::warn!("failed to download commit patch: {error}");
-                            }
-                        }),
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.emit(DiffPaneEvent::DownloadCommit);
+                        })),
                 )
             })
             .into_any_element()
@@ -558,7 +513,7 @@ impl DiffPane {
     }
 
     /// Renders every diff row inline, for embedding in a page that scrolls as a whole.
-    pub fn render_flow(&self, view: WeakEntity<Self>, cx: &App) -> AnyElement {
+    pub fn render_flow(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(diff) = self.diff.as_ref() else {
             return div()
                 .p_4()
@@ -580,10 +535,11 @@ impl DiffPane {
         let wrap = self.wrap;
         let rows = Arc::clone(&self.pane_rows);
         let files = Arc::clone(&self.files);
+        let view = cx.weak_entity();
 
         v_flex()
             .w_full()
-            .child(self.render_toolbar(false, view.clone(), cx))
+            .child(self.render_toolbar(false, cx))
             .child(
                 v_flex()
                     .w_full()
@@ -719,7 +675,7 @@ impl Render for DiffPane {
             return EmptyState::centered("No files changed").into_any_element();
         }
 
-        let toolbar = self.render_toolbar(true, cx.weak_entity(), cx);
+        let toolbar = self.render_toolbar(true, cx);
         let file_list = self.render_file_list(cx);
 
         let content = if self.tree_visible {

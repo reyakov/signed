@@ -359,24 +359,14 @@ impl gpui::Styled for Sidebar {
 
 impl RenderOnce for Sidebar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self {
-            id,
-            selected,
-            transparent: material,
-            grain,
-            border_right,
-            padded,
-            width,
-            a11y_label,
-            on_change,
-            entries,
-            style,
-        } = self;
+        let debug_id = self.id.clone();
+        let focus = self.id.focus_handle(window, cx);
 
-        let label = a11y_label.unwrap_or_else(|| SharedString::from(id.to_string()));
-        let debug_id = id.clone();
+        let label = self
+            .a11y_label
+            .unwrap_or_else(|| SharedString::from(self.id.to_string()));
 
-        let entries = match entries {
+        let entries = match self.entries {
             Some(build) => build(window, cx),
             None => Vec::new(),
         };
@@ -391,8 +381,6 @@ impl RenderOnce for Sidebar {
             })
             .map(|(index, _)| index)
             .collect();
-
-        let focus = id.focus_handle(window, cx);
 
         let row_count = entries
             .iter()
@@ -422,9 +410,9 @@ impl RenderOnce for Sidebar {
                 index,
                 position_in_set,
                 size_of_set,
-                selected == Some(index),
-                material,
-                &on_change,
+                self.selected == Some(index),
+                self.transparent,
+                &self.on_change,
                 &focus,
             );
 
@@ -438,20 +426,20 @@ impl RenderOnce for Sidebar {
         let theme = cx.theme();
 
         v_flex()
-            .id(id.clone())
-            .refine_style(&style)
+            .id(self.id.clone())
+            .refine_style(&self.style)
             .debug_selector(move || format!("sidebar-{debug_id}"))
             .h_full()
-            .w(width)
+            .w(self.width)
             .text_sm()
-            .when(border_right, |sidebar| {
+            .when(self.border_right, |sidebar| {
                 sidebar
                     .border_r(BORDER_WIDTH)
                     .border_color(theme.colors.border)
             })
             .child(
                 div()
-                    .id((id.clone(), "list"))
+                    .id((self.id.clone(), "list"))
                     .flex_none()
                     .track_focus(&focus)
                     .focusable()
@@ -459,9 +447,9 @@ impl RenderOnce for Sidebar {
                     .role(Role::List)
                     .aria_label(label)
                     .on_key_down({
-                        let on_change = on_change.clone();
+                        let on_change = self.on_change.clone();
                         move |event: &KeyDownEvent, window, cx| {
-                            if selectable.nav_key(selected, &event.keystroke.key, |next| {
+                            if selectable.nav_key(self.selected, &event.keystroke.key, |next| {
                                 if let Some(on_change) = &on_change {
                                     on_change(next, window, cx);
                                 }
@@ -473,7 +461,7 @@ impl RenderOnce for Sidebar {
                     .child(
                         v_flex()
                             .gap_0p5()
-                            .when(padded, |content| content.p_2())
+                            .when(self.padded, |content| content.p_2())
                             .children(list_children),
                     ),
             )
@@ -482,10 +470,12 @@ impl RenderOnce for Sidebar {
                     v_flex()
                         .flex_1()
                         .min_h_0()
-                        .when(padded, |content| content.pl_2())
+                        .when(self.padded, |content| content.pl_2())
                         .children(custom_children),
                 )
             })
-            .when(material && grain, |sidebar| sidebar.child(grain_overlay()))
+            .when(self.transparent && self.grain, |sidebar| {
+                sidebar.child(grain_overlay())
+            })
     }
 }

@@ -118,6 +118,9 @@ If some attributes or children of an element tree are conditional, `.when(condit
 * Use `uniform_list` for scrollable, uniform-height rows. Size it to `rows * row_height` capped by the maximum viewport; do not build a `ScrollArea` plus `v_flex` children list for the same data.
 * Reuse semantic theme tokens. Do not add component-specific color tokens when an existing `surface`, `material`, or semantic role fits.
 * Apply conditional children inline with `FluentBuilder` (`.when`, `.when_some`, `.map`) instead of binding them to locals first: write `.when(!text.is_empty(), |this| this.child(...))`, not `let text = (!text.is_empty()).then(|| ...)` followed by `.children(text)`.
+* Build view helpers as `&self` methods taking `cx: &mut Context<Self>` and read fields directly, instead of associated functions that take field clones or a `WeakEntity`. Create handlers inline with `cx.listener` for event handlers (`Fn(&Event, &mut Window, &mut App)`) and `cx.processor` for owned payloads (`Fn(T, &mut Window, &mut App)`); `weak.update` stays only inside closures that receive bare `&mut App`, such as `Dialog::content`, `Popover::content`, `uniform_list`, and `MenuItem::handler`. Return `AnyElement` when the result crosses an `Entity::update` closure.
+* Pass a handler value itself instead of a closure that only forwards to it. Store handlers as `Box<dyn Fn(..)>` so they implement `Fn`; `Rc<dyn Fn(..)>` does not.
+* In `RenderOnce::render(self, ..)`, read `self.field` directly instead of destructuring `let Self { .. } = self;`.
 
 ## Input events
 

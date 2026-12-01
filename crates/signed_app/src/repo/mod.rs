@@ -5,10 +5,10 @@ use std::sync::Arc;
 use anyhow::Error;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Stateful,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    SystemNotification, Task, WeakEntity, Window, div, px,
+    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
+    Subscription, SystemNotification, Task, WeakEntity, Window, div, px,
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::{PublicKey, Url};
@@ -49,7 +49,9 @@ use history::RepoHistoryView;
 use refs::RefSwitcher;
 use utils::relative_time_secs;
 
-use crate::app::{AppRoot, RepoTabs};
+use crate::app::AppRoot;
+use crate::issues::IssuesView;
+use crate::pull_requests::PullRequestsView;
 use crate::repo::dialogs::DeleteRepositoryDialog;
 use crate::repo::dialogs::init::InitRepoDialog;
 use crate::shared::labels::{
@@ -119,6 +121,14 @@ impl AboutModel {
             }
         });
     }
+}
+
+/// The issue and pull-request tab views a repository panel embeds.
+pub struct RepoTabs {
+    pub issues: AnyView,
+    pub pulls: AnyView,
+    /// Keep the tab totals flowing into the repository panel.
+    pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 pub struct RepoDetailView {
@@ -195,6 +205,31 @@ impl RepoDetailView {
         Self::new_common(workspace, store, window, cx)
     }
 
+    /// Builds the tab views for the repository served by `store`, observing their totals into `this`.
+    fn repo_tabs(
+        store: &Entity<RepoStore>,
+        workspace: &WeakEntity<AppRoot>,
+        cx: &mut Context<Self>,
+    ) -> RepoTabs {
+        let issues = cx.new(|cx| IssuesView::new(workspace.clone(), store.clone(), cx));
+        let pulls = cx.new(|cx| PullRequestsView::new(workspace.clone(), store.clone(), cx));
+
+        let subscriptions = vec![
+            cx.observe(&issues, |this, view, cx| {
+                this.issue_count = view.read(cx).total_count()
+            }),
+            cx.observe(&pulls, |this, view, cx| {
+                this.pull_count = view.read(cx).total_count()
+            }),
+        ];
+
+        RepoTabs {
+            issues: issues.into(),
+            pulls: pulls.into(),
+            _subscriptions: subscriptions,
+        }
+    }
+
     fn new_common(
         workspace: WeakEntity<AppRoot>,
         store: Entity<RepoStore>,
@@ -206,7 +241,7 @@ impl RepoDetailView {
 
         let files = cx.new(RepoFilesView::new);
 
-        let tabs = AppRoot::repo_tabs(&store, &workspace, cx);
+        let tabs = Self::repo_tabs(&store, &workspace, cx);
         let refs = RefSwitcher::new(weak.clone(), window, cx);
 
         let history =
@@ -1402,9 +1437,7 @@ impl RepoDetailView {
         let description = header.description.clone();
 
         let announcement_for_menu = Arc::clone(&header.announcement);
-        let weak_menu_open = cx.weak_entity();
         let weak_menu_items = cx.weak_entity();
-        let weak_clone = cx.weak_entity();
         let weak_download = cx.weak_entity();
         let ngit_for_popover = ngit_command.clone();
         let nak_for_popover = nak_command.clone();
@@ -1455,14 +1488,10 @@ impl RepoDetailView {
                     .child(
                         Popover::new("code-popover")
                             .open(self.clone_open)
-                            .on_change(move |open, _, cx| {
-                                if let Err(error) = weak_clone.update(cx, |this, cx| {
-                                    this.clone_open = open;
-                                    cx.notify();
-                                }) {
-                                    log::warn!("failed to update clone popover: {error}");
-                                }
-                            })
+                            .on_change(cx.processor(|this, open: bool, _, cx| {
+                                this.clone_open = open;
+                                cx.notify();
+                            }))
                             .trigger(move |_, _| {
                                 Button::new("code")
                                     .label("Code")
@@ -1542,14 +1571,10 @@ impl RepoDetailView {
                             .variant(ButtonVariant::Ghost)
                             .disabled(pushing)
                             .open(self.repo_menu_open)
-                            .on_open_change(move |open, _, cx| {
-                                if let Err(error) = weak_menu_open.update(cx, |this, cx| {
-                                    this.repo_menu_open = open;
-                                    cx.notify();
-                                }) {
-                                    log::warn!("failed to update repo menu: {error}");
-                                }
-                            })
+                            .on_open_change(cx.processor(|this, open: bool, _, cx| {
+                                this.repo_menu_open = open;
+                                cx.notify();
+                            }))
                             .items(move |_, cx| {
                                 let current_user = backend.read(cx).current_user();
                                 let owner = current_user == Some(announcement_for_menu.owner);

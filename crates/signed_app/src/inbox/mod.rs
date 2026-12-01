@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Error;
@@ -28,9 +27,6 @@ use crate::shared::labels::AnnouncementExt;
 use crate::shared::log_dropped;
 
 const MAX_SUB_ACTIVITIES: usize = 5;
-
-/// Opens a thread's root event in its repository.
-type OpenHandler = Rc<dyn Fn(EventId, Option<Kind>, Option<RepoAddr>, &mut Window, &mut App)>;
 
 #[derive(Clone, Copy)]
 enum InboxRow {
@@ -421,7 +417,7 @@ impl InboxView {
         log_dropped(result);
     }
 
-    fn render_entry(&self, ix: usize, on_open: &OpenHandler, cx: &App) -> AnyElement {
+    fn render_entry(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.rows.get(ix) else {
             return div().into_any_element();
         };
@@ -440,14 +436,14 @@ impl InboxView {
                 };
                 let me = Backend::global(cx).read(cx).current_user();
 
+                let root = row.root;
+                let kind = row.kind;
+                let address = row.address.clone();
+
                 self.thread(row, me, cx)
-                    .on_click({
-                        let on_open = on_open.clone();
-                        let root = row.root;
-                        let kind = row.kind;
-                        let address = row.address.clone();
-                        move |_, window, cx| on_open(root, kind, address.clone(), window, cx)
-                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open(root, kind, address.clone(), window, cx);
+                    }))
                     .into_any_element()
             }
         }
@@ -474,7 +470,6 @@ impl Render for InboxView {
         if self.rows_scroll.item_count() != count {
             self.rows_scroll.reset(count);
         }
-        let weak = cx.weak_entity();
 
         v_flex()
             .size_full()
@@ -525,31 +520,12 @@ impl Render for InboxView {
                             this.child(EmptyState::centered("You're all caught up."))
                         })
                         .when(count > 0, |this| {
-                            this.child(list(self.rows_scroll.clone(), {
-                                let weak = weak.clone();
-                                let open = cx.processor(
-                                    |this,
-                                     (root, kind, address): (
-                                        EventId,
-                                        Option<Kind>,
-                                        Option<RepoAddr>,
-                                    ),
-                                     window,
-                                     cx| {
-                                        this.open(root, kind, address, window, cx);
-                                    },
-                                );
-                                let on_open: OpenHandler =
-                                    Rc::new(move |root, kind, address, window, cx| {
-                                        open((root, kind, address), window, cx);
-                                    });
-                                move |ix, _window, cx| {
-                                    weak.read_with(cx, |view, cx| {
-                                        view.render_entry(ix, &on_open, cx)
-                                    })
-                                    .unwrap_or_else(|_| div().into_any_element())
-                                }
-                            }))
+                            this.child(list(
+                                self.rows_scroll.clone(),
+                                cx.processor(|this, ix: usize, _window, cx| {
+                                    this.render_entry(ix, cx)
+                                }),
+                            ))
                         }),
                 ),
             )

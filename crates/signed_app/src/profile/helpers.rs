@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
 };
 use nostr::prelude::{Event, Kind, PublicKey, Timestamp};
 use signed_core::{Announcement, Deletions, GitEvent};
@@ -72,8 +72,7 @@ impl RepositoryRow {
 
 impl RenderOnce for RepositoryRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { item, workspace } = self;
-        let announcement = item.announcement;
+        let announcement = self.item.announcement;
 
         v_flex()
             .id((
@@ -100,9 +99,9 @@ impl RenderOnce for RepositoryRow {
                             .font_semibold()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(item.name),
+                            .child(self.item.name),
                     )
-                    .when_some(item.activity, |this, activity| {
+                    .when_some(self.item.activity, |this, activity| {
                         this.child(
                             div()
                                 .flex_shrink_0()
@@ -112,7 +111,7 @@ impl RenderOnce for RepositoryRow {
                         )
                     }),
             )
-            .when_some(item.description, |this, description| {
+            .when_some(self.item.description, |this, description| {
                 this.child(
                     div()
                         .min_w_0()
@@ -123,7 +122,7 @@ impl RenderOnce for RepositoryRow {
                 )
             })
             .on_click(move |_, window, cx| {
-                let result = workspace.update(cx, |root, cx| {
+                let result = self.workspace.update(cx, |root, cx| {
                     root.open_repo_panel(&announcement.addr(), Some(&announcement), window, cx);
                 });
                 log_dropped(result);
@@ -177,10 +176,8 @@ impl ActivityRow {
 
 impl RenderOnce for ActivityRow {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { item } = self;
-
         h_flex()
-            .id((gpui::ElementId::from("profile-activity"), item.id))
+            .id((gpui::ElementId::from("profile-activity"), self.item.id))
             .w_full()
             .p_4()
             .gap_3()
@@ -189,9 +186,9 @@ impl RenderOnce for ActivityRow {
             .border_1()
             .border_color(cx.theme().colors.border)
             .child(
-                Icon::named(activity_icon(item.kind))
-                    .size(px(12.))
-                    .color(cx.theme().colors.muted_foreground),
+                Icon::named(activity_icon(self.item.kind))
+                    .color(cx.theme().colors.muted_foreground)
+                    .small(),
             )
             .child(
                 v_flex()
@@ -203,16 +200,16 @@ impl RenderOnce for ActivityRow {
                             .text_sm()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(item.subject),
+                            .child(self.item.subject),
                     )
                     .child(
                         h_flex()
                             .gap_1()
                             .text_xs()
                             .text_color(cx.theme().colors.muted_foreground)
-                            .child(SharedString::from(activity_phrase(item.kind)))
+                            .child(SharedString::from(activity_phrase(self.item.kind)))
                             .child(SharedString::from("·"))
-                            .child(SharedString::from(relative_time(item.created_at))),
+                            .child(SharedString::from(relative_time(self.item.created_at))),
                     ),
             )
     }

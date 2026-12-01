@@ -122,18 +122,8 @@ impl RenderOnce for Card {
         let colors = theme.colors;
         let muted_foreground = colors.muted_foreground;
 
-        let Self {
-            id,
-            name,
-            suffix,
-            description,
-            footer,
-            on_click,
-            style,
-        } = self;
-
         v_flex()
-            .id(id)
+            .id(self.id)
             .min_w_0()
             .px_3()
             .rounded(theme.radius.control)
@@ -152,11 +142,11 @@ impl RenderOnce for Card {
                             .font_semibold()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(name),
+                            .child(self.name),
                     )
-                    .when_some(suffix, |row, suffix| row.child(suffix)),
+                    .when_some(self.suffix, |row, suffix| row.child(suffix)),
             )
-            .when(!description.is_empty(), |card| {
+            .when(!self.description.is_empty(), |card| {
                 card.child(
                     div()
                         .h_16()
@@ -164,13 +154,19 @@ impl RenderOnce for Card {
                         .text_xs()
                         .text_color(muted_foreground)
                         .line_clamp(2)
-                        .child(description),
+                        .child(self.description),
                 )
             })
-            .when(!footer.is_empty(), |card| {
-                card.child(h_flex().h_12().gap_2().overflow_hidden().children(footer))
+            .when(!self.footer.is_empty(), |card| {
+                card.child(
+                    h_flex()
+                        .h_12()
+                        .gap_2()
+                        .overflow_hidden()
+                        .children(self.footer),
+                )
             })
-            .when_some(on_click, |card, on_click| card.on_click(on_click))
-            .refine_style(&style)
+            .when_some(self.on_click, |card, on_click| card.on_click(on_click))
+            .refine_style(&self.style)
     }
 }

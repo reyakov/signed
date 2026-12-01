@@ -2,8 +2,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, KeyBinding, KeyBindingContextPredicate,
-    ParentElement as _, SharedString, Subscription, WeakEntity, Window,
+    AnyElement, App, AppContext as _, Context, Entity, IntoElement, KeyBinding,
+    KeyBindingContextPredicate, ParentElement as _, SharedString, Subscription, WeakEntity, Window,
 };
 use metadata::{Profile, ProfileDirectory};
 use nostr::prelude::PublicKey;
@@ -78,7 +78,7 @@ impl TitlebarView {
         let directory = ProfileDirectory::new(cx);
         let weak = cx.weak_entity();
 
-        let palette = Self::new_palette(weak.clone(), window, cx);
+        let palette = Self::new_palette(window, cx);
         cx.open_palette(palette);
 
         let mut subscriptions = Vec::new();
@@ -156,11 +156,9 @@ impl TitlebarView {
         }
     }
 
-    fn new_palette(
-        weak: WeakEntity<Self>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<CommandPaletteState> {
+    fn new_palette(window: &mut Window, cx: &mut Context<Self>) -> Entity<CommandPaletteState> {
+        let weak = cx.weak_entity();
+
         cx.new(|cx| {
             let matcher = |query: &str, commands: &[Command]| {
                 let needle = query.to_lowercase();
@@ -421,7 +419,7 @@ impl TitlebarView {
         }));
     }
 
-    pub fn render_user_menu(&self, cx: &App) -> Option<impl IntoElement> {
+    pub fn render_user_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let profile = Backend::global(cx)
             .read(cx)
             .current_user()
@@ -430,24 +428,20 @@ impl TitlebarView {
         Some(self.render_user(&profile, cx).into_any_element())
     }
 
-    fn render_user(&self, profile: &Profile, _cx: &App) -> impl IntoElement {
+    fn render_user(&self, profile: &Profile, cx: &mut Context<Self>) -> impl IntoElement {
         let name = profile.name();
         let picture = profile.picture();
         let public_key = profile.public_key();
+
         let weak = self.weak.clone();
         let app = self.app.clone();
 
         Menu::new("user-menu")
             .open(self.user_menu_open)
-            .on_change({
-                let weak = weak.clone();
-                move |open, _, cx| {
-                    log_dropped(weak.update(cx, |this, cx| {
-                        this.user_menu_open = open;
-                        cx.notify();
-                    }));
-                }
-            })
+            .on_change(cx.processor(|this, open: bool, _, cx| {
+                this.user_menu_open = open;
+                cx.notify();
+            }))
             .trigger({
                 let name = name.clone();
                 let picture = picture.clone();

@@ -2,8 +2,8 @@ mod placeholder;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, WeakEntity, Window, div,
+    App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
 };
 use nostr::prelude::{EventId, PublicKey};
 use settings::{AppearanceMode, SettingsStore};
@@ -25,10 +25,9 @@ use crate::identity::import::ImportDialog;
 use crate::identity::onboarding::OnboardingDialog;
 use crate::identity::passphrase::PassphraseDialog;
 use crate::inbox::InboxView;
-use crate::issues::IssuesView;
 use crate::issues::detail::IssueDetailView;
 use crate::profile::ProfileView;
-use crate::pull_requests::{PullRequestDetailView, PullRequestsView};
+use crate::pull_requests::PullRequestDetailView;
 use crate::repo::RepoDetailView;
 use crate::shared::log_dropped;
 use crate::titlebar::{CreateRepository, REPOSITORY_KEY_CONTEXT, SwitchRepository, TitlebarView};
@@ -38,14 +37,6 @@ pub enum RepoItem {
     Issue(EventId),
     PullRequest(EventId),
     Patch,
-}
-
-/// The issue and pull-request tab views a repository panel embeds.
-pub struct RepoTabs {
-    pub issues: AnyView,
-    pub pulls: AnyView,
-    /// Keep the tab totals flowing into the repository panel.
-    pub(crate) _subscriptions: Vec<Subscription>,
 }
 
 pub struct AppRoot {
@@ -155,31 +146,6 @@ impl AppRoot {
         ExploreView::open(&self.panels, cx.weak_entity(), window, cx);
     }
 
-    /// Builds the tab views for the repository served by `store`, observing their totals into `this`.
-    pub(crate) fn repo_tabs(
-        store: &Entity<RepoStore>,
-        workspace: &WeakEntity<Self>,
-        cx: &mut Context<RepoDetailView>,
-    ) -> RepoTabs {
-        let issues = cx.new(|cx| IssuesView::new(workspace.clone(), store.clone(), cx));
-        let pulls = cx.new(|cx| PullRequestsView::new(workspace.clone(), store.clone(), cx));
-
-        let subscriptions = vec![
-            cx.observe(&issues, |this, view, cx| {
-                this.issue_count = view.read(cx).total_count()
-            }),
-            cx.observe(&pulls, |this, view, cx| {
-                this.pull_count = view.read(cx).total_count()
-            }),
-        ];
-
-        RepoTabs {
-            issues: issues.into(),
-            pulls: pulls.into(),
-            _subscriptions: subscriptions,
-        }
-    }
-
     /// Opens a repository as the main panel, keyed by its address.
     pub(crate) fn open_repo_panel(
         &mut self,
@@ -282,7 +248,9 @@ impl Render for AppRoot {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repo_tabs = PanelStack::main_tabs(self.panels.clone(), cx);
         let repository_switcher = self.titlebar.read(cx).repository_switcher();
-        let user_menu = self.titlebar.read(cx).render_user_menu(cx);
+        let user_menu = self
+            .titlebar
+            .update(cx, |titlebar, cx| titlebar.render_user_menu(cx));
 
         div()
             .relative()
