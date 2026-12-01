@@ -110,7 +110,7 @@ impl DiffRow {
                 old,
                 new,
                 text,
-            } => render_diff_line(*kind, old, new, text, wrap, cx),
+            } => render_diff_line(*kind, old, new, text, wrap, cx).into_any_element(),
         }
     }
 }
@@ -358,31 +358,26 @@ impl DiffPane {
         cx.notify();
     }
 
-    fn render_tree_column(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tree_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let rows = Arc::clone(&self.rows);
         let selected = self.selected_index;
 
-        v_flex()
-            .h_full()
-            .min_h_0()
-            .p_2()
-            .child(
-                Tree::new("commit-diff-tree")
-                    .selected(selected)
-                    .items(move |_, _| Arc::clone(&rows))
-                    .on_change(cx.processor(|this, index: Option<usize>, window, cx| {
-                        if let Some(index) = index {
-                            this.activate_row(index, window, cx);
-                        }
-                    }))
-                    .on_disclosure(cx.processor(|this, index: usize, _, cx| {
-                        let id = this.rows.get(index).map(|row| row.key().to_string());
-                        if let Some(id) = id {
-                            this.toggle_folder(&id, cx);
-                        }
-                    })),
-            )
-            .into_any_element()
+        v_flex().h_full().min_h_0().p_2().child(
+            Tree::new("commit-diff-tree")
+                .selected(selected)
+                .items(move |_, _| Arc::clone(&rows))
+                .on_change(cx.processor(|this, index: Option<usize>, window, cx| {
+                    if let Some(index) = index {
+                        this.activate_row(index, window, cx);
+                    }
+                }))
+                .on_disclosure(cx.processor(|this, index: usize, _, cx| {
+                    let id = this.rows.get(index).map(|row| row.key().to_string());
+                    if let Some(id) = id {
+                        this.toggle_folder(&id, cx);
+                    }
+                })),
+        )
     }
 
     fn activate_row(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
@@ -401,7 +396,7 @@ impl DiffPane {
         }
     }
 
-    fn render_toolbar(&self, show_tree_toggle: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&self, show_tree_toggle: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (insertions, deletions) = self.diff().map_or((0, 0), |diff| {
             (
                 diff.files.iter().map(|file| file.insertions).sum(),
@@ -476,7 +471,6 @@ impl DiffPane {
                         })),
                 )
             })
-            .into_any_element()
     }
 
     fn render_file_list(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -675,11 +669,11 @@ impl Render for DiffPane {
             return EmptyState::centered("No files changed").into_any_element();
         }
 
-        let toolbar = self.render_toolbar(true, cx);
+        let toolbar = self.render_toolbar(true, cx).into_any_element();
         let file_list = self.render_file_list(cx);
 
         let content = if self.tree_visible {
-            let tree = self.render_tree_column(cx);
+            let tree = self.render_tree_column(cx).into_any_element();
             h_flex()
                 .flex_1()
                 .min_h_0()
@@ -1060,7 +1054,7 @@ fn render_diff_line(
     text: &SharedString,
     wrap: bool,
     cx: &App,
-) -> AnyElement {
+) -> impl IntoElement {
     let bg = match kind {
         DiffLineKind::Addition => Some(cx.theme().ramps.success.base.opacity(0.2)),
         DiffLineKind::Deletion => Some(cx.theme().ramps.destructive.base.opacity(0.2)),
@@ -1103,5 +1097,4 @@ fn render_diff_line(
                 })
                 .child(text.clone()),
         )
-        .into_any_element()
 }

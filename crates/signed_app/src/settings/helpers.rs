@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Div, ElementId, Entity, IntoElement, ParentElement as _,
+    App, AppContext as _, Div, ElementId, Entity, IntoElement, ParentElement as _,
     PathPromptOptions, SharedString, Styled as _, WeakEntity, Window, div, px,
 };
 use settings::{AppearanceMode, EventFetchingStrategy, SettingsStore};
@@ -47,14 +47,13 @@ pub fn setting_row(
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     control: impl IntoElement,
-) -> AnyElement {
+) -> impl IntoElement {
     h_flex()
         .w_full()
         .justify_between()
         .gap_4()
         .child(setting_header(cx, title, description).flex_1().min_w_0())
         .child(div().w(px(200.)).flex_shrink_0().child(control))
-        .into_any_element()
 }
 
 /// A full-width settings block with title and subtitle in one header.
@@ -63,16 +62,15 @@ pub fn setting_block(
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     control: impl IntoElement,
-) -> AnyElement {
+) -> impl IntoElement {
     v_flex()
         .w_full()
         .gap_3()
         .child(setting_header(cx, title, description))
         .child(control)
-        .into_any_element()
 }
 
-pub fn appearance_select(cx: &App) -> Select<AppearanceMode> {
+pub fn appearance_select(cx: &App) -> impl IntoElement {
     let current = SettingsStore::global(cx).read(cx).settings().appearance;
     Select::new("settings-appearance")
         .options(vec![
@@ -91,7 +89,7 @@ pub fn appearance_select(cx: &App) -> Select<AppearanceMode> {
         })
 }
 
-pub fn event_fetching_select(cx: &App) -> Select<EventFetchingStrategy> {
+pub fn event_fetching_select(cx: &App) -> impl IntoElement {
     let store = SettingsStore::global(cx);
     let current = store.read(cx).settings().event_fetching;
 
@@ -123,7 +121,7 @@ fn editor_value_row(
     text: SharedString,
     on_remove: impl Fn(&mut App) + 'static,
     cx: &App,
-) -> Div {
+) -> impl IntoElement {
     h_flex()
         .gap_1()
         .child(
@@ -152,7 +150,7 @@ pub fn grasp_servers_editor(
     input: &Entity<InputState>,
     servers: &[ServerRow],
     cx: &App,
-) -> AnyElement {
+) -> impl IntoElement {
     v_flex()
         .gap_2()
         .children(servers.iter().map(|server| {
@@ -199,14 +197,13 @@ pub fn grasp_servers_editor(
                         }),
                 ),
         )
-        .into_any_element()
 }
 
 pub fn scan_paths_editor(
     this: &WeakEntity<SettingsDialog>,
     scan_paths: &[PathRow],
     cx: &App,
-) -> AnyElement {
+) -> impl IntoElement {
     v_flex()
         .gap_2()
         .children(scan_paths.iter().map(|row| {
@@ -244,13 +241,12 @@ pub fn scan_paths_editor(
                     }),
             ),
         )
-        .into_any_element()
 }
 
 pub fn default_folder_selector(
     default_folder: &Entity<InputState>,
     this: &WeakEntity<SettingsDialog>,
-) -> AnyElement {
+) -> impl IntoElement {
     let folder = default_folder.clone();
     h_flex()
         .gap_1()
@@ -269,7 +265,6 @@ pub fn default_folder_selector(
                     move |_, window, cx| choose_default_folder(&folder, &this, window, cx)
                 }),
         )
-        .into_any_element()
 }
 
 fn add_server(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
@@ -525,7 +520,10 @@ pub(crate) fn cli_description(cli: &CliInstall) -> SharedString {
 }
 
 /// The button of the command line tool row.
-pub(crate) fn install_cli_button(this: &WeakEntity<SettingsDialog>, cli: &CliInstall) -> Button {
+pub(crate) fn install_cli_button(
+    this: &WeakEntity<SettingsDialog>,
+    cli: &CliInstall,
+) -> impl IntoElement {
     let label = match cli {
         CliInstall::Installed(_) => "Reinstall",
         _ => "Install",

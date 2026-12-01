@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Entity, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Task, Window, div,
+    App, AppContext as _, Entity, IntoElement, ParentElement as _, SharedString, Styled as _, Task,
+    Window, div,
 };
 use nostr::prelude::RelayUrl;
 use settings::GraspServersSettings;
@@ -48,7 +48,7 @@ pub fn grasp_servers_field(
     state: &Entity<GraspServersState>,
     relay_input: &Entity<InputState>,
     cx: &App,
-) -> AnyElement {
+) -> impl IntoElement {
     let state = state.clone();
     let relay_input = relay_input.clone();
 
@@ -141,10 +141,13 @@ pub fn grasp_servers_field(
                     )
                 })
         })
-        .into_any_element()
 }
 
-fn render_server_row(relay: &RelayUrl, state: Entity<GraspServersState>, cx: &App) -> AnyElement {
+fn render_server_row(
+    relay: &RelayUrl,
+    state: Entity<GraspServersState>,
+    cx: &App,
+) -> impl IntoElement {
     let relay = relay.clone();
     h_flex()
         .w_full()
@@ -174,7 +177,6 @@ fn render_server_row(relay: &RelayUrl, state: Entity<GraspServersState>, cx: &Ap
                     });
                 }),
         )
-        .into_any_element()
 }
 
 /// Accepts a bare host as well as a full URL.

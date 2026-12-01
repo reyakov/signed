@@ -1,3 +1,4 @@
+use gpui::IntoElement;
 use nostr::prelude::Event;
 use signed_core::RepoStatus;
 use ui::badge::{Badge, BadgeVariant};
@@ -49,7 +50,7 @@ impl StatusCounts {
 }
 
 /// The status pill shown on issue and pull-request rows.
-pub fn status_badge(status: RepoStatus) -> Badge {
+pub fn status_badge(status: RepoStatus) -> impl IntoElement {
     let (label, variant, icon) = match status {
         RepoStatus::Open => ("Open", BadgeVariant::Neutral, IconRole::GitIssueOngoing),
         RepoStatus::Closed => ("Closed", BadgeVariant::Danger, IconRole::GitIssueClosed),

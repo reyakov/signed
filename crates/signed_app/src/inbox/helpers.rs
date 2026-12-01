@@ -18,7 +18,7 @@ use super::{EntryRow, InboxSection};
 
 impl InboxSection {
     /// The section's header row: its repository name and unread count.
-    pub(super) fn header(&self, _cx: &App) -> Stateful<Div> {
+    pub(super) fn header(&self, _cx: &App) -> impl IntoElement {
         h_flex()
             .id((
                 gpui::ElementId::from(self.badge_id.clone()),
@@ -41,7 +41,7 @@ impl InboxSection {
     }
 
     /// The placeholder shown when the section has no threads.
-    pub(super) fn empty_row(cx: &App) -> Stateful<Div> {
+    pub(super) fn empty_row(cx: &App) -> impl IntoElement {
         h_flex()
             .id("inbox-empty")
             .h_12()

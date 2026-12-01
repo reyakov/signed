@@ -311,7 +311,7 @@ impl NewPullRequestView {
             && !self.subject.read(cx).value().is_empty()
     }
 
-    fn render_compare_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_compare_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let source_view = cx.weak_entity();
         let associated = Arc::clone(&self.checkouts);
 
@@ -395,10 +395,9 @@ impl NewPullRequestView {
                         this.submit(window, cx);
                     })),
             )
-            .into_any_element()
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let files = self.pane.read(cx).diff().map_or(0, |diff| diff.files.len());
         let commits = self.commits.as_ref().map_or(0, |commits| commits.len());
 
@@ -415,7 +414,6 @@ impl NewPullRequestView {
                 this.active_tab = index;
                 cx.notify();
             }))
-            .into_any_element()
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {

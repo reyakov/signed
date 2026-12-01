@@ -5,10 +5,10 @@ use std::sync::Arc;
 use anyhow::Error;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _,
-    Subscription, SystemNotification, Task, WeakEntity, Window, div, px,
+    AnyElement, AnyView, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    SystemNotification, Task, WeakEntity, Window, div, px,
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::{PublicKey, Url};
@@ -1202,7 +1202,7 @@ impl RepoDetailView {
         self.files.read(cx).render_content(cx)
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let files = self.files.clone();
         let commit_count = self.history.read(cx).commit_count();
         let include_issues = self.store.read(cx).addr().is_some();
@@ -1267,7 +1267,6 @@ impl RepoDetailView {
 
                 entries
             })
-            .into_any_element()
     }
 
     fn render_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1284,7 +1283,7 @@ impl RepoDetailView {
         &self,
         announcement: &Announcement,
         cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    ) -> Option<impl IntoElement> {
         let upstream = announcement.upstream.as_ref()?;
 
         let (label, clickable) = match &upstream.addr {
@@ -1322,7 +1321,7 @@ impl RepoDetailView {
     }
 
     /// The owner and identifier a local repository is already bound to.
-    fn bound_repo_label(&self, binding: &Nip34Binding, cx: &App) -> Div {
+    fn bound_repo_label(&self, binding: &Nip34Binding, cx: &App) -> impl IntoElement {
         let profile = binding
             .owner
             .map(|pk| self.directory.read(cx).profile(&pk, cx));
@@ -1415,7 +1414,7 @@ impl RepoDetailView {
 
     pub(super) fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.store.read(cx).addr().is_none() {
-            return self.render_init_banner(cx);
+            return self.render_init_banner(cx).into_any_element();
         }
 
         self.sync_header(cx);
@@ -1637,7 +1636,7 @@ impl RepoDetailView {
             .into_any_element()
     }
 
-    fn render_init_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_init_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let binding = self
             .store
             .read(cx)
@@ -1685,10 +1684,9 @@ impl RepoDetailView {
                     .text_color(cx.theme().colors.muted_foreground)
                     .child(path),
             )
-            .into_any_element()
     }
 
-    pub(super) fn render_metadata(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_metadata(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .px_6()
             .h_12()
@@ -1698,10 +1696,9 @@ impl RepoDetailView {
             .justify_between()
             .child(self.render_maintainers(cx))
             .child(self.render_ref_controls(cx))
-            .into_any_element()
     }
 
-    fn render_ref_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_ref_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         h_flex()
             .justify_end()
             .flex_none()
@@ -1711,7 +1708,6 @@ impl RepoDetailView {
             })
             .child(self.refs.branch_select.clone())
             .child(self.refs.tag_select.clone())
-            .into_any_element()
     }
 
     fn render_last_commit(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {

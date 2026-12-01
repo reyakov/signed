@@ -403,6 +403,7 @@ impl Tab {
 
         let titlebar = ctx.variant == TabsVariant::Titlebar;
         let group = SharedString::from(format!("{}-tab-{}", ctx.id, self.key));
+        let lead = self.lead.take();
         let close = ctx
             .on_close
             .as_ref()
@@ -410,7 +411,7 @@ impl Tab {
             .map(|on_close| self.render_tab_close(&ctx.id, index, on_close));
 
         div()
-            .when_some(self.lead.take(), |strip_tab, lead| strip_tab.child(lead))
+            .when_some(lead, |strip_tab, lead| strip_tab.child(lead))
             .child(
                 div()
                     .flex_grow(1.0)
@@ -659,7 +660,7 @@ impl Tab {
         tabs_id: &ElementId,
         index: usize,
         on_close: &CloseHandler,
-    ) -> Button {
+    ) -> impl IntoElement {
         Button::new((self.key.clone(), "tab-close"))
             .icon(IconRole::Close)
             .variant(ButtonVariant::Ghost)
@@ -843,7 +844,7 @@ impl Tabs {
         overflow_items: Vec<StripItem>,
         open: bool,
         on_overflow_open: Option<OpenHandler>,
-    ) -> Popover {
+    ) -> impl IntoElement {
         let id = ctx.id.clone();
         let trigger_id = id.clone();
         let on_change = ctx.on_change.clone();

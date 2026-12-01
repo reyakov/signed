@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyView, App, Axis, Context, Div, ElementId, Entity, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, StyleRefinement, Styled as _, Window, div,
+    AnyElement, AnyView, App, Axis, Context, ElementId, Entity, IntoElement, ParentElement as _,
+    Pixels, Render, SharedString, StyleRefinement, Styled as _, Window, div,
 };
 
 use crate::components::button::{Button, ButtonVariant};
@@ -659,7 +659,12 @@ impl PanelStack {
     }
 
     /// The island around a pane's content, with its toolbar over the top right corner.
-    fn pane(&self, content: impl IntoElement, toolbar: Option<impl IntoElement>, cx: &App) -> Div {
+    fn pane(
+        &self,
+        content: impl IntoElement,
+        toolbar: Option<impl IntoElement>,
+        cx: &App,
+    ) -> impl IntoElement {
         let theme = cx.theme();
         let colors = theme.colors;
 

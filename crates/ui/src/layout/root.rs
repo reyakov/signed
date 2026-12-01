@@ -8,8 +8,8 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyView, App, AppContext as _, Bounds, BoxShadow, Context, CursorStyle, Decorations, Div,
-    Entity, Global, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, MouseButton,
+    AnyView, App, AppContext as _, Bounds, BoxShadow, Context, CursorStyle, Decorations, Entity,
+    Global, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, Point, Render, ResizeEdge, Size, StyleRefinement, Styled, Tiling,
     WeakEntity, Window, canvas, div, point, px, size,
 };
@@ -156,7 +156,7 @@ impl Root {
     }
 
     /// Wraps a window's content in the frame it owes.
-    fn frame(&self, child: impl IntoElement, window: &mut Window, cx: &App) -> Div {
+    fn frame(&self, child: impl IntoElement, window: &mut Window, cx: &App) -> impl IntoElement {
         let Decorations::Client { tiling } = window.window_decorations() else {
             return div().size_full().child(child);
         };

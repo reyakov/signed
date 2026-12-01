@@ -35,7 +35,7 @@ impl RepoAboutView {
         }
     }
 
-    fn render_announcement(&self, announcement: &Announcement, cx: &App) -> AnyElement {
+    fn render_announcement(&self, announcement: &Announcement, cx: &App) -> impl IntoElement {
         let mut rows: Vec<AnyElement> = Vec::new();
 
         rows.push(row(
@@ -125,7 +125,7 @@ impl RepoAboutView {
             ));
         }
 
-        v_flex().gap_3().w_full().children(rows).into_any_element()
+        v_flex().gap_3().w_full().children(rows)
     }
 
     fn maintainers(&self, maintainers: &[PublicKey], cx: &App) -> impl IntoElement {
@@ -218,7 +218,7 @@ where
         .into_any_element()
 }
 
-fn copy_value(id: &'static str, value: String, cx: &App) -> AnyElement {
+fn copy_value(id: &'static str, value: String, cx: &App) -> impl IntoElement {
     h_flex()
         .gap_2()
         .items_center()
@@ -231,10 +231,9 @@ fn copy_value(id: &'static str, value: String, cx: &App) -> AnyElement {
                 .child(SharedString::from(value.clone())),
         )
         .child(ClipboardButton::new(id, value))
-        .into_any_element()
 }
 
-fn list(id: &'static str, items: impl IntoIterator<Item = String>, cx: &App) -> AnyElement {
+fn list(id: &'static str, items: impl IntoIterator<Item = String>, cx: &App) -> impl IntoElement {
     v_flex()
         .gap_2()
         .min_w_0()
@@ -260,7 +259,5 @@ fn list(id: &'static str, items: impl IntoIterator<Item = String>, cx: &App) -> 
                     SharedString::from(format!("{id}-{ix}")),
                     item,
                 ))
-                .into_any_element()
         }))
-        .into_any_element()
 }

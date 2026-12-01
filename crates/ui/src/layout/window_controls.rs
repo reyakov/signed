@@ -59,7 +59,7 @@ impl WindowControls {
         area: WindowControlArea,
         enabled: bool,
         close: bool,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let theme = cx.theme();
 
         let hover = if close {
@@ -117,7 +117,7 @@ impl WindowControls {
         role: IconRole,
         enabled: bool,
         action: impl Fn(&mut Window, &mut App) + 'static,
-    ) -> Stateful<Div> {
+    ) -> impl IntoElement {
         let theme = cx.theme();
 
         div()

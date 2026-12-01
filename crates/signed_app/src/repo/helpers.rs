@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Error;
-use gpui::{Div, ParentElement as _, SharedString, Styled as _, div};
+use gpui::{IntoElement, ParentElement as _, SharedString, Styled as _, div};
 use signed_git::{FileCommit, Repo, WorktreeSnapshot};
 use ui::clipboard::CopyRow;
 use ui::common::{StyledExt as _, v_flex};
@@ -89,7 +89,11 @@ impl CommitTree {
     }
 }
 
-pub(super) fn clone_group(label: &str, id: SharedString, command: &SharedString) -> Div {
+pub(super) fn clone_group(
+    label: &str,
+    id: SharedString,
+    command: &SharedString,
+) -> impl IntoElement {
     v_flex()
         .gap_1()
         .min_w_0()

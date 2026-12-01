@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, SharedString, Styled as _, Task, WeakEntity, Window, div,
+    App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, Task, WeakEntity, Window, div,
 };
 use signed_state::RepoStore;
 use ui::button::Button;
@@ -86,7 +86,7 @@ impl NewIssueView {
         }));
     }
 
-    fn render_footer(&self, cx: &Context<Self>) -> AnyElement {
+    fn render_footer(&self, cx: &Context<Self>) -> impl IntoElement {
         h_flex()
             .px_4()
             .py_2()
@@ -101,7 +101,6 @@ impl NewIssueView {
                     .disabled(self.submitting)
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
             )
-            .into_any_element()
     }
 }
 
