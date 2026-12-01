@@ -7,8 +7,7 @@ use serde::Deserialize;
 
 use crate::theme::ThemeVariant;
 
-/// The bundled presets: `(name, TOML source)`. Enumeration and lookup both
-/// read this one table.
+/// The bundled presets: `(name, TOML source)`.
 const PRESETS: &[(&str, &str)] = &[("tokyo-night", include_str!("presets/tokyo-night.toml"))];
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

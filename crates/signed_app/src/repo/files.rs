@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Error;
@@ -9,20 +10,27 @@ use gpui::{
     ParentElement as _, Render, SharedString, StyleRefinement, Styled as _, Task, Window, div, px,
 };
 use signed_git::{FileCommit, Repo, WorktreeSnapshot};
+use ui::avatar::Avatar;
+use ui::button::{Button, ButtonVariant};
 use ui::code::CodeViewState;
-use ui::common::{StyledExt as _, h_flex, v_flex};
+use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::empty_state::EmptyState;
 use ui::highlight::Language;
 use ui::markdown::MarkdownViewState;
 use ui::spinner::Spinner;
 use ui::theme::ActiveTheme as _;
+use ui::tooltip::Tooltip;
 use ui::tree::{Tree, TreeItem, TreeItemSeed};
+use utils::relative_time_secs;
 
 use crate::shared::labels::{ShortIdExt as _, StrExt as _};
 
 const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 const MAX_PREVIEWED_FILES: usize = 32;
 const MAX_PREVIEW_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Opens a commit's diff; the preview header's commit button fires it.
+pub type OpenCommitHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
 
 /// The tree picked a folder or file, so the repository panel should show Files.
 #[derive(Clone, Copy, Debug)]
@@ -279,8 +287,8 @@ impl RepoFilesView {
         cx.notify();
     }
 
-    pub fn render_content(&self, cx: &App) -> AnyElement {
-        const BINARY: &str = "Binary file - preview not supported";
+    pub fn render_content(&self, cx: &App, open_commit: &OpenCommitHandler) -> AnyElement {
+        const BINARY: &str = "Binary file. Preview not supported";
         const TOO_LARGE: &str = "File is too large to preview";
         const NO_README: &str = "No README found";
 
@@ -300,39 +308,79 @@ impl RepoFilesView {
             .h_full()
             .child(
                 h_flex()
-                    .px_3()
-                    .h_9()
+                    .px_4()
+                    .h_12()
+                    .w_full()
                     .gap_2()
-                    .bg(cx.theme().colors.muted)
-                    .border_b_1()
-                    .border_color(cx.theme().colors.border)
-                    .text_color(cx.theme().colors.muted_foreground)
                     .child(
                         div()
-                            .min_w_0()
+                            .flex_none()
+                            .max_w(px(240.))
                             .text_xs()
                             .font_medium()
+                            .text_color(cx.theme().colors.muted_foreground)
                             .truncate()
                             .child(pane_title),
                     )
                     .when_some(commit, |this, commit| {
                         this.child(
-                            h_flex()
+                            Button::new("repo-preview-commit")
+                                .variant(ButtonVariant::Ghost)
+                                .small()
                                 .flex_1()
-                                .gap_1()
+                                .min_w_0()
+                                .full_width(true)
+                                .tooltip(Tooltip::text("View commit"))
+                                .on_click({
+                                    let open_commit = open_commit.clone();
+                                    let commit_id = commit.id.clone();
+                                    move |_, window, cx| {
+                                        open_commit(commit_id.clone(), window, cx);
+                                    }
+                                })
                                 .child(
-                                    div()
+                                    h_flex()
+                                        .px_2()
+                                        .w_full()
+                                        .gap_3()
                                         .text_xs()
-                                        .font_family(cx.theme().mono_font)
-                                        .child(commit.id.short_id()),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(250.))
-                                        .min_w_0()
-                                        .text_xs()
-                                        .truncate()
-                                        .child(commit.summary.clone()),
+                                        .child(
+                                            h_flex()
+                                                .flex_none()
+                                                .gap_2()
+                                                .child(
+                                                    Avatar::new(commit.author.clone())
+                                                        .name(commit.author.clone())
+                                                        .xsmall(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_none()
+                                                        .max_w(px(160.))
+                                                        .font_medium()
+                                                        .truncate()
+                                                        .child(commit.author.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(commit.summary.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(cx.theme().colors.muted_foreground)
+                                                .child(relative_time_secs(commit.time)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(cx.theme().colors.muted_foreground)
+                                                .child(commit.id.short_id()),
+                                        ),
                                 ),
                         )
                     }),

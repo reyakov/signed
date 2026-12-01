@@ -26,7 +26,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     App, ElementId, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, UniformListScrollHandle, Window, div, rems, uniform_list,
+    StyleRefinement, Styled, UniformListScrollHandle, Window, div, relative, rems, uniform_list,
 };
 
 use crate::common::h_flex;
@@ -148,7 +148,11 @@ impl TreeItem {
         focus: &FocusHandle,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let label_color = theme.selectable_label_color(selected, self.disabled);
+        let label_color = if self.disabled {
+            theme.colors.muted_foreground
+        } else {
+            theme.colors.foreground
+        };
         let disabled = self.disabled;
 
         let depth = self.depth.min(TREE_MAX_DEPTH) as f32;
@@ -156,21 +160,29 @@ impl TreeItem {
 
         h_flex()
             .id((self.key.clone(), "tree-item"))
-            .relative()
             .gap_2()
             .pl(indent)
             .pr_2()
             .py_1()
             .w_full()
-            .min_h_8()
-            .rounded(theme.radius.sm)
+            .min_h_7()
+            .line_height(relative(1.0))
+            .rounded(theme.radius.full)
             .role(Role::TreeItem)
             .aria_selected(selected)
             .aria_level(self.depth + 1)
             .aria_position_in_set(position_in_set)
             .aria_size_of_set(size_of_set)
             .when(self.expandable, |row| row.aria_expanded(self.expanded))
-            .map(|row| row.selectable_row(cx, selected, disabled))
+            .map(|row| {
+                if disabled {
+                    row
+                } else if selected {
+                    row.bg(theme.colors.muted_hover)
+                } else {
+                    row.hover(|row| row.bg(theme.colors.muted))
+                }
+            })
             .when(!disabled, |row| {
                 row.cursor_pointer().on_click({
                     let on_change = on_change.clone();
@@ -190,16 +202,6 @@ impl TreeItem {
                     }
                 })
             })
-            .children((0..self.depth.min(TREE_MAX_DEPTH)).map(|level| {
-                let step = level as f32;
-                div()
-                    .absolute()
-                    .left(rems(0.75 * (step + 0.5)))
-                    .top_0()
-                    .bottom_0()
-                    .border_l_1()
-                    .border_color(theme.colors.border)
-            }))
             .child(self.render_disclosure(cx, selected))
             .when_some(
                 self.icon
@@ -224,7 +226,7 @@ impl TreeItem {
         let glyph_color = if self.disabled || !selected {
             theme.colors.muted_foreground
         } else {
-            theme.colors.primary_foreground
+            theme.colors.foreground
         };
 
         // Only expandable rows draw a chevron; the empty cell keeps labels aligned with folders.
@@ -579,12 +581,13 @@ impl RenderOnce for Tree {
                     range
                         .map(|index| {
                             let Some(item) = items_for_rows.get(index) else {
-                                return div().into_any_element();
+                                return div();
                             };
+
                             let position_in_set = item.position_in_set;
                             let size_of_set = item.size_of_set;
 
-                            item.render_row(
+                            v_flex().w_full().pb_0p5().child(item.render_row(
                                 cx,
                                 index,
                                 position_in_set,
@@ -593,8 +596,7 @@ impl RenderOnce for Tree {
                                 &on_change_for_rows,
                                 &on_disclosure_for_rows,
                                 &focus_for_rows,
-                            )
-                            .into_any_element()
+                            ))
                         })
                         .collect()
                 })

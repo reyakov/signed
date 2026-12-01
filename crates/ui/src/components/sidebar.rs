@@ -21,7 +21,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, ElementId, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, Window, div,
+    StyleRefinement, Styled as _, Window, div, relative,
 };
 
 use crate::components::common::{ElementIdExt as _, SelectableRows as _, StyledExt as _, v_flex};
@@ -204,8 +204,9 @@ impl SidebarEntry {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .min_h_8()
-                    .rounded(theme.radius.sm)
+                    .min_h_7()
+                    .line_height(relative(1.0))
+                    .rounded(theme.radius.full)
                     .text_color(label_color)
                     .role(Role::ListItem)
                     .aria_selected(selected)

@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Error;
@@ -43,7 +44,7 @@ pub mod history;
 pub mod refs;
 
 use about::RepoAboutView;
-use files::RepoFilesView;
+use files::{OpenCommitHandler, RepoFilesView};
 use helpers::{CommitTree, RepoData, clone_group};
 use history::RepoHistoryView;
 use refs::RefSwitcher;
@@ -1199,7 +1200,16 @@ impl RepoDetailView {
                 .into_any_element();
         }
 
-        self.files.read(cx).render_content(cx)
+        let history = self.history.clone();
+        let open_commit: OpenCommitHandler = Rc::new(
+            move |commit_id: String, window: &mut Window, cx: &mut App| {
+                history.update(cx, |history, cx| {
+                    history.open_commit_diff(&commit_id, window, cx);
+                });
+            },
+        );
+
+        self.files.read(cx).render_content(cx, &open_commit)
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {

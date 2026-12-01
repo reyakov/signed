@@ -17,11 +17,13 @@ struct MenuHarness {
     open: bool,
     activated: Vec<usize>,
     changes: Vec<bool>,
+    separator_after: Option<usize>,
 }
 
 impl Render for MenuHarness {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
+        let separator_after = self.separator_after;
 
         v_flex().size_full().p_4().child(
             Menu::new("m")
@@ -39,9 +41,10 @@ impl Render for MenuHarness {
                         .into_any_element()
                 })
                 .items(move |_, _| {
-                    (0..ROWS)
-                        .map(|index| {
-                            let activated = weak.clone();
+                    let mut items = Vec::new();
+                    for index in 0..ROWS {
+                        let activated = weak.clone();
+                        items.push(
                             MenuItem::new(format!("Item {index}")).handler(move |_, cx| {
                                 activated
                                     .update(cx, |harness, cx| {
@@ -49,9 +52,13 @@ impl Render for MenuHarness {
                                         cx.notify();
                                     })
                                     .log_err();
-                            })
-                        })
-                        .collect()
+                            }),
+                        );
+                        if separator_after == Some(index) {
+                            items.push(MenuItem::separator());
+                        }
+                    }
+                    items
                 }),
         )
     }
@@ -87,6 +94,7 @@ fn menu_rows_are_virtualized(cx: &mut TestAppContext) {
             open: false,
             activated: Vec::new(),
             changes: Vec::new(),
+            separator_after: None,
         }
     });
     let mut cx = VisualTestContext::from_window(window.into(), cx);
@@ -102,5 +110,41 @@ fn menu_rows_are_virtualized(cx: &mut TestAppContext) {
     assert!(
         cx.debug_bounds("menu-item-299").is_none(),
         "rows beyond the panel's height are never laid out"
+    );
+}
+
+#[gpui::test]
+fn menu_rows_clear_separators(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        Theme::init_with(cx, Theme::fallback_source());
+        Menu::bind_keys(cx);
+    });
+    let window = cx.open_window(size(px(WINDOW_WIDTH), px(WINDOW_HEIGHT)), |_, _| {
+        MenuHarness {
+            open: false,
+            activated: Vec::new(),
+            changes: Vec::new(),
+            separator_after: Some(0),
+        }
+    });
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let harness = window.root(&mut cx).expect("harness view");
+
+    open(&mut cx, &harness);
+
+    let rule = cx
+        .debug_bounds("menu-separator-1")
+        .expect("separator on screen");
+    let next_row = cx
+        .debug_bounds("menu-item-2")
+        .expect("row after the separator");
+    assert!(
+        next_row.top() >= rule.bottom(),
+        "the row after a separator starts below it: {rule:?} {next_row:?}"
+    );
+    assert!(
+        rule.size.width > px(0.),
+        "the separator rule is not collapsed: {rule:?}"
     );
 }

@@ -38,6 +38,7 @@ use gpui::{
 use crate::components::common::{
     ElementIdExt as _, OVERLAY_LAYER, SelectableRows as _, StyledExt as _, v_flex,
 };
+use crate::components::separator::Separator;
 use crate::icons::{Icon, IconRole};
 use crate::theme::{ActiveTheme as _, MENU_MIN_WIDTH, POPUP_MAX_HEIGHT};
 
@@ -206,12 +207,11 @@ impl MenuItem {
         let flyout = env.flyout.as_ref();
 
         match &self.kind {
-            MenuItemKind::Separator => div()
-                .h_px()
-                .debug_selector(move || format!("{}-separator-{index}", env.debug_prefix))
-                .mx_2()
-                .my_1()
-                .bg(env.chrome.border)
+            MenuItemKind::Separator => v_flex()
+                .w_full()
+                .px_2()
+                .py_1()
+                .child(Separator::horizontal())
                 .into_any_element(),
             MenuItemKind::Action => {
                 let label_color = self.row_color(selected, false, &env.chrome);
@@ -371,7 +371,7 @@ impl MenuItem {
             .w_full()
             .items_center()
             .gap_2()
-            .h_8()
+            .h_7()
             .px_4()
             .text_sm()
             .line_height(relative(1.0))
@@ -379,15 +379,10 @@ impl MenuItem {
             .map(|row| {
                 if self.disabled {
                     row
-                } else if selected && flyout_open {
-                    row.bg(chrome.muted_hover)
+                } else if selected && self.destructive && !flyout_open {
+                    row.bg(chrome.destructive)
                 } else if selected {
-                    let highlight = if self.destructive {
-                        chrome.destructive
-                    } else {
-                        chrome.primary
-                    };
-                    row.bg(highlight)
+                    row.bg(chrome.muted_hover)
                 } else {
                     row.hover(|row| row.bg(chrome.muted_hover))
                 }
@@ -425,11 +420,7 @@ impl MenuItem {
             };
         }
 
-        if selected && !flyout_open {
-            chrome.primary_foreground
-        } else {
-            chrome.foreground
-        }
+        chrome.foreground
     }
 }
 
@@ -439,12 +430,9 @@ impl FluentBuilder for MenuItem {}
 /// Menu chrome styles.
 #[derive(Clone)]
 pub(crate) struct MenuChrome {
-    border: Hsla,
     foreground: Hsla,
     muted_foreground: Hsla,
     muted_hover: Hsla,
-    primary: Hsla,
-    primary_foreground: Hsla,
     destructive: Hsla,
     destructive_foreground: Hsla,
     radius_full: Pixels,
@@ -456,12 +444,9 @@ impl MenuChrome {
         let theme = cx.theme();
         (
             Self {
-                border: theme.colors.border,
                 foreground: theme.colors.foreground,
                 muted_foreground: theme.colors.muted_foreground,
                 muted_hover: theme.colors.muted_hover,
-                primary: theme.ramps.primary.base,
-                primary_foreground: theme.colors.primary_foreground,
                 destructive: theme.ramps.destructive.base,
                 destructive_foreground: theme.colors.destructive_foreground,
                 radius_full: theme.radius.full,
