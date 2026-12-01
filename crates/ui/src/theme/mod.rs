@@ -369,6 +369,17 @@ impl Shadow {
             color: ColorTokens::scrim(alpha),
         }
     }
+
+    /// A rim `spread` past the shape's edge, blurred by `blur`.
+    fn ring(spread: Pixels, blur: f32, alpha: f32) -> Self {
+        Self {
+            offset_x: px(0.),
+            offset_y: px(0.),
+            blur_radius: px(blur),
+            spread_radius: spread,
+            color: ColorTokens::scrim(alpha),
+        }
+    }
 }
 
 /// The drop shadow stack of a floating layer.
@@ -430,7 +441,7 @@ impl Elevation {
     }
 }
 
-/// The drop shadows of each floating layer class.
+/// The drop shadows of each surface class.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Elevations {
     /// Popovers, menus, and pushed alerts ride above content.
@@ -439,6 +450,8 @@ pub struct Elevations {
     pub dialog: Elevation,
     /// Raised plates inside controls — a selected segmented segment.
     pub control: Elevation,
+    /// The panel islands over the window backdrop, rimmed in dark.
+    pub pane: Elevation,
 }
 
 impl Elevations {
@@ -448,6 +461,7 @@ impl Elevations {
                 popover: Elevation::none(),
                 dialog: Elevation::none(),
                 control: Elevation::single(Shadow::black(0., 1., 2., 0.25)),
+                pane: Elevation::single(Shadow::ring(BORDER_WIDTH, 0.5, 0.45)),
             };
         }
 
@@ -461,6 +475,7 @@ impl Elevations {
                 Shadow::black(0., 1., 2., 0.06),
             ),
             control: Elevation::single(Shadow::black(0., 1., 2., 0.1)),
+            pane: Elevation::none(),
         }
     }
 }

@@ -17,6 +17,7 @@
 
 ### Changed
 
+- Draw a small shadow around the panel frame in dark mode
 - Replace the dockable workspace with a titlebar above one tabbed main panel. The titlebar holds the Explore button, the repository switcher, the main panel's tabs, the Create repository and Inbox buttons and the user menu. The sidebar and the other docks are gone
 - Open Explore from a button in the titlebar. Explore is the first panel at launch and after signing in or out, which closes the open tabs
 - Show the signed-out screen as a photo banner picked from three backgrounds, with a headline image and the Join now and Import identity buttons, in a 300 pixel sidebar beside the Explore list
@@ -60,6 +61,7 @@
 ### Fixed
 
 - Fix a long description in Settings pushing its control past the dialog's edge. The description now wraps inside the row
+- Fix the panel frame's border being invisible in dark mode, where it matched the window backdrop
 - Fix the status badge on issue and pull request rows sitting below the title. It now sits in a fixed-width column to the left of the title
 - Fix opening a local repository or switching its branch discarding uncommitted changes. A checkout now refuses to overwrite uncommitted edits or untracked files and leaves the branch untouched when it fails
 - Fix viewing a commit diff crashing when the repository configures an external diff driver

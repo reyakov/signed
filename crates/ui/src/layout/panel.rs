@@ -14,7 +14,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyView, App, Axis, Context, ElementId, Entity, IntoElement, ParentElement as _,
-    Pixels, Render, SharedString, StyleRefinement, Styled as _, Window, div,
+    Pixels, Render, SharedString, StyleRefinement, Styled as _, Window, div, px,
 };
 
 use crate::components::button::{Button, ButtonVariant};
@@ -668,16 +668,25 @@ impl PanelStack {
         let theme = cx.theme();
         let colors = theme.colors;
 
-        div()
-            .size_full()
-            .bg(colors.background)
-            .border_1()
-            .border_color(colors.border)
-            .rounded(theme.radius.overlay)
-            .overflow_hidden()
-            .relative()
-            .child(content)
-            .children(toolbar)
+        let frame = if colors.border == colors.muted {
+            colors.muted_hover
+        } else {
+            colors.border
+        };
+
+        div().size_full().p(theme.elevations.pane.bleed()).child(
+            div()
+                .size_full()
+                .bg(colors.background)
+                .border(px(0.5))
+                .border_color(frame)
+                .rounded(theme.radius.overlay)
+                .shadow(theme.elevations.pane.shadows().to_vec())
+                .overflow_hidden()
+                .relative()
+                .child(content)
+                .children(toolbar),
+        )
     }
 
     /// The layout the cached panel content lays out with.

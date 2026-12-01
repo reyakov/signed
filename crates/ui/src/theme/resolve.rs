@@ -195,6 +195,7 @@ impl ResolvedTheme {
             control: custom
                 .control_elevation
                 .unwrap_or(default_elevations.control),
+            pane: default_elevations.pane,
         };
 
         Self {
