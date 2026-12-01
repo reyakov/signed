@@ -1,19 +1,21 @@
 mod helpers;
 
-use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, ListAlignment, ListState,
     ObjectFit, ParentElement as _, Pixels, Render, SharedString, Styled as _, StyledImage as _,
     Subscription, WeakEntity, Window, div, img, list, px,
 };
-use helpers::{CardData, RepoCard, RepoFilter};
+use helpers::{CardData, RepoFilter};
 use metadata::ProfileDirectory;
 use nostr::prelude::PublicKey;
 use signed_state::{Backend, RepoListStore};
+use ui::avatar::Avatar;
 use ui::button::{Button, ButtonVariant};
-use ui::common::{h_flex, v_flex};
+use ui::card::Card;
+use ui::common::{Sizable as _, h_flex, v_flex};
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState, InputStateEvent};
@@ -28,9 +30,6 @@ use crate::shared::log_dropped;
 const COLUMNS: usize = 2;
 // Name row, avatar strip, meta row, and their borders and gaps, in px.
 const CARD_HEIGHT: f32 = 40. + 64. + 48. + 2. + 6.;
-
-/// Applies a new explore filter.
-type FilterHandler = Rc<dyn Fn(RepoFilter, &mut Window, &mut App)>;
 
 pub struct ExploreView {
     store: Entity<RepoListStore>,
@@ -216,13 +215,7 @@ impl ExploreView {
     /// One list row: the search header, or one strip of repository cards.
     fn render_list_item(&mut self, item: usize, cx: &mut Context<Self>) -> AnyElement {
         if item == 0 {
-            let on_filter: FilterHandler =
-                Rc::new(cx.processor(|this, filter: RepoFilter, _, cx| {
-                    this.filter = filter;
-                    this.rebuild_rows(false, cx);
-                }));
-            return Self::render_header(self.search.clone(), self.filter, on_filter, cx)
-                .into_any_element();
+            return self.render_header(cx).into_any_element();
         }
 
         if self.visible.is_empty() {
@@ -236,22 +229,85 @@ impl ExploreView {
         }
 
         let store = self.store.read(cx);
+        let directory = self.directory.read(cx);
+        let muted_foreground = cx.theme().colors.muted_foreground;
         let row = item - 1;
+
         let mut rendered = Vec::with_capacity(COLUMNS);
 
         for col in 0..COLUMNS {
             let Some(data) = self.cards.get(row * COLUMNS + col) else {
                 break;
             };
+
             let Some(announcement) = store.announcements.get(data.ix) else {
                 break;
             };
-            rendered.push(RepoCard::new(
-                data,
-                announcement,
-                &self.directory,
-                &self.workspace,
-            ));
+
+            let owner = directory.profile(&announcement.owner, cx);
+            let owner_name = owner.name();
+            let announcement = announcement.clone();
+
+            rendered.push(
+                Card::new(data.id.clone())
+                    .name(data.name.clone())
+                    .when_some(data.fork_label.clone(), |card, label| {
+                        card.suffix(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1()
+                                .text_xs()
+                                .text_color(muted_foreground)
+                                .whitespace_nowrap()
+                                .child(
+                                    Icon::named(IconRole::GitBranch)
+                                        .size(px(12.))
+                                        .color(muted_foreground),
+                                )
+                                .child(label),
+                        )
+                    })
+                    .description(data.description.clone())
+                    .footer([
+                        h_flex()
+                            .min_w_0()
+                            .gap_2()
+                            .child(
+                                Avatar::new(announcement.owner)
+                                    .name(owner_name.clone())
+                                    .picture(owner.picture())
+                                    .fully_rounded(true)
+                                    .small(),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(muted_foreground)
+                                    .child(owner_name),
+                            ),
+                        h_flex()
+                            .flex_1()
+                            .justify_end()
+                            .text_xs()
+                            .text_color(muted_foreground)
+                            .whitespace_nowrap()
+                            .child(data.activity.clone()),
+                    ])
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        log_dropped(this.workspace.update(cx, |root, cx| {
+                            root.open_repo_panel(
+                                &announcement.addr(),
+                                Some(&announcement),
+                                window,
+                                cx,
+                            );
+                        }));
+                    }))
+                    .flex_1()
+                    .h_full(),
+            );
         }
 
         h_flex()
@@ -264,49 +320,37 @@ impl ExploreView {
             .into_any_element()
     }
 
-    fn render_header(
-        search: Entity<InputState>,
-        filter: RepoFilter,
-        on_filter: FilterHandler,
-        cx: &App,
-    ) -> impl IntoElement {
+    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().colors.muted_foreground;
 
-        div()
-            .relative()
-            .h_96()
+        h_flex()
+            .h_16()
             .w_full()
+            .gap_3()
+            .px_4()
+            .justify_between()
             .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .px_4()
-                    .child(
-                        div().w_full().max_w(px(480.)).child(
-                            Input::new("explore-search", search)
-                                .placeholder("Search...")
-                                .fully_rounded(true)
-                                .prefix(Icon::named(IconRole::Search).small().color(muted)),
-                        ),
-                    ),
+                Segmented::new("explore-filter", self.filter)
+                    .options(vec![
+                        SegmentedOption::new(RepoFilter::All)
+                            .label("All")
+                            .icon(Icon::named(IconRole::Grid)),
+                        SegmentedOption::new(RepoFilter::Recent)
+                            .label("Recent")
+                            .icon(Icon::named(IconRole::Clock)),
+                    ])
+                    .on_change(cx.processor(|this, filter, _, cx| {
+                        this.filter = filter;
+                        this.rebuild_rows(false, cx);
+                    })),
             )
             .child(
-                div().absolute().left_0().bottom_0().pl_4().pb_4().child(
-                    Segmented::new("explore-filter", filter)
-                        .options(vec![
-                            SegmentedOption::new(RepoFilter::All)
-                                .label("All")
-                                .icon(Icon::named(IconRole::Grid).small().color(muted)),
-                            SegmentedOption::new(RepoFilter::Recent)
-                                .label("Recent")
-                                .icon(Icon::named(IconRole::Clock).small().color(muted)),
-                        ])
-                        .on_change(move |filter, window, cx| {
-                            on_filter(filter, window, cx);
-                        }),
+                h_flex().justify_end().max_w_96().flex_1().child(
+                    Input::new("explore-search", self.search.clone())
+                        .placeholder("Search project...")
+                        .fully_rounded(true)
+                        .small()
+                        .prefix(Icon::named(IconRole::Search).small().color(muted)),
                 ),
             )
     }

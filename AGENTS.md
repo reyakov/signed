@@ -117,6 +117,7 @@ If some attributes or children of an element tree are conditional, `.when(condit
 * Use already supported APIs instead of workarounds, such as `KeyBinding::load` with `secondary-*` and `KeyBindingContextPredicate` instead of per-OS key strings.
 * Use `uniform_list` for scrollable, uniform-height rows. Size it to `rows * row_height` capped by the maximum viewport; do not build a `ScrollArea` plus `v_flex` children list for the same data.
 * Reuse semantic theme tokens. Do not add component-specific color tokens when an existing `surface`, `material`, or semantic role fits.
+* Apply conditional children inline with `FluentBuilder` (`.when`, `.when_some`, `.map`) instead of binding them to locals first: write `.when(!text.is_empty(), |this| this.child(...))`, not `let text = (!text.is_empty()).then(|| ...)` followed by `.children(text)`.
 
 ## Input events
 
