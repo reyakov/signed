@@ -14,9 +14,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyView, App, AppContext as _, BoxShadow, Context, Div, ElementId, Entity, FocusHandle,
-    FontWeight, Global, Pixels, Refineable as _, Rems, StatefulInteractiveElement, StyleRefinement,
-    Styled, Window, div, rems,
+    AnyView, App, BoxShadow, Div, ElementId, FocusHandle, FontWeight, Pixels, Refineable as _,
+    Rems, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, rems,
 };
 
 use crate::theme::{ActiveTheme as _, Size};
@@ -48,46 +47,6 @@ impl<T, E: std::fmt::Display> ResultLogErr<T> for Result<T, E> {
                 None
             }
         }
-    }
-}
-
-struct GlobalOverlayTracker(Entity<OverlayTracker>);
-impl Global for GlobalOverlayTracker {}
-
-/// Tracks open modal/floating overlays so native child surfaces can yield above-canvas painting.
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-pub(crate) struct OverlayTracker {
-    open: Vec<FocusHandle>,
-}
-
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-impl OverlayTracker {
-    pub(crate) fn init(cx: &mut App) {
-        let tracker = cx.new(|_| Self { open: Vec::new() });
-        cx.set_global(GlobalOverlayTracker(tracker));
-    }
-
-    pub(crate) fn try_global(cx: &App) -> Option<Entity<Self>> {
-        cx.try_global::<GlobalOverlayTracker>()
-            .map(|global| global.0.clone())
-    }
-
-    pub(crate) fn has_open(&self, window: &Window) -> bool {
-        self.open.iter().any(|focus| focus.is_rendered(window))
-    }
-
-    fn mark_open(&mut self, focus: FocusHandle, window: &Window, cx: &mut Context<Self>) {
-        self.open.retain(|existing| existing.is_rendered(window));
-        if !self.open.contains(&focus) {
-            self.open.push(focus);
-        }
-        cx.notify();
-    }
-
-    fn mark_closed(&mut self, focus: &FocusHandle, window: &Window, cx: &mut Context<Self>) {
-        self.open
-            .retain(|existing| existing != focus && existing.is_rendered(window));
-        cx.notify();
     }
 }
 
@@ -205,33 +164,14 @@ impl ElementIdExt for ElementId {
             window.use_keyed_state((self.clone(), "overlay-previous-focus"), cx, |_, _| {
                 None::<FocusHandle>
             });
-
         let was_open_now = *was_open.read(cx);
 
         if open && !was_open_now {
             let focused = window.focused(cx);
             previous.update(cx, |previous, _| *previous = focused);
             was_open.update(cx, |was_open, _| *was_open = true);
-
-            let overlay_focus = overlay_focus.clone();
-            window.defer(cx, move |window, cx| {
-                if let Some(tracker) = OverlayTracker::try_global(cx) {
-                    tracker.update(cx, |tracker, cx| {
-                        tracker.mark_open(overlay_focus, window, cx);
-                    });
-                }
-            });
         } else if !open && was_open_now {
             was_open.update(cx, |was_open, _| *was_open = false);
-            let closed_focus = overlay_focus.clone();
-
-            window.defer(cx, move |window, cx| {
-                if let Some(tracker) = OverlayTracker::try_global(cx) {
-                    tracker.update(cx, |tracker, cx| {
-                        tracker.mark_closed(&closed_focus, window, cx);
-                    });
-                }
-            });
 
             let Some(restore) = previous.update(cx, |previous, _| previous.take()) else {
                 return;

@@ -97,12 +97,11 @@ impl RepoTerminalPanel {
             let visible = panels.read(cx).is_visible(PanelSlot::Split, &this.panel_id);
             if visible != this.visible {
                 this.visible = visible;
-                this.terminal.update(cx, |terminal, cx| {
-                    terminal.set_visible(visible, cx);
-                    if visible {
+                if visible {
+                    this.terminal.update(cx, |terminal, cx| {
                         terminal.focus(window, cx);
-                    }
-                });
+                    });
+                }
                 cx.notify();
             }
         });

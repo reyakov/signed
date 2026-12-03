@@ -12,6 +12,8 @@ log.workspace = true
 serde.workspace = true
 rust-embed.workspace = true
 flume.workspace = true
+ghostty-vt.workspace = true
+portable-pty.workspace = true
 unicode-segmentation = "1.12"
 image = { version = "0.25.1", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -27,9 +29,6 @@ tree-sitter = "0.27"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 async-channel = "2"
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-gpui-libghostty.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 notify = "9"
