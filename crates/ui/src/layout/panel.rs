@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AnyView, App, Axis, Context, ElementId, Entity, IntoElement, ParentElement as _,
-    Pixels, Render, SharedString, StyleRefinement, Styled as _, Window, div, px,
+    AnyElement, AnyView, App, Axis, Context, ElementId, Entity, EntityId, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, StyleRefinement, Styled as _, Window, div,
+    px,
 };
 
 use crate::components::button::{Button, ButtonVariant};
@@ -354,6 +355,54 @@ impl PanelStack {
     /// Whether the panel under `id` is the one shown in `slot`.
     pub fn is_active(&self, slot: PanelSlot, id: &SharedString) -> bool {
         self.stack(slot).active.as_ref() == Some(id)
+    }
+
+    /// Whether the panel under `id` is currently drawn on screen in `slot`.
+    pub fn is_visible(&self, slot: PanelSlot, id: &SharedString) -> bool {
+        if !self.is_active(slot, id) {
+            return false;
+        }
+        match (&self.zoomed, slot) {
+            (Some(zoomed), _) if self.is_split_shown() => zoomed == id,
+            (None, PanelSlot::Split) => self.main.active.is_some(),
+            _ => true,
+        }
+    }
+
+    /// The entity id of the currently active panel in `slot`.
+    pub fn active_view_id(&self, slot: PanelSlot) -> Option<EntityId> {
+        self.stack(slot)
+            .active()
+            .map(|panel| panel.view().entity_id())
+    }
+
+    /// Shows the panel under `id` in the split stack, building it only when not already open.
+    ///
+    /// Returns `true` when newly opened, `false` when an existing panel was activated.
+    pub fn open_split_at<I, P, F>(
+        &mut self,
+        id: I,
+        width: Pixels,
+        side: SplitSide,
+        build: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool
+    where
+        I: Into<SharedString>,
+        P: Panel + 'static,
+        F: FnOnce(&mut Window, &mut App) -> Entity<P>,
+    {
+        let id = id.into();
+
+        if self.activate(PanelSlot::Split, &id, cx) {
+            return false;
+        }
+
+        let view: Arc<dyn PanelView> = Arc::new(build(window, cx));
+        self.insert_split_at(id, width, side, view, cx);
+
+        true
     }
 
     /// Shows `view` in the split stack under `id`; a split pane not on screen yet opens at `width` on `side`.

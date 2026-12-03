@@ -28,6 +28,9 @@ tree-sitter = "0.27"
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 async-channel = "2"
 
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+gpui-libghostty.workspace = true
+
 [target.'cfg(target_os = "linux")'.dependencies]
 notify = "9"
 zbus = "6"

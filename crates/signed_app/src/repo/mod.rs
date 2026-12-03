@@ -13,11 +13,12 @@ use gpui::{
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::{PublicKey, Url};
+use settings::SettingsStore;
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{FileCommit, GitCache, Repo};
 use signed_state::{
-    Backend, BackendEvent, LocalReposStore, Nip34Binding, Nip34Kind, PushStepStatus, RefreshGate,
-    RefreshRequest, RepoListStore, RepoStore,
+    Backend, BackendEvent, CheckoutsStore, LocalReposStore, Nip34Binding, Nip34Kind,
+    PushStepStatus, RefreshGate, RefreshRequest, RepoListStore, RepoStore,
 };
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
@@ -27,7 +28,7 @@ use ui::clipboard::CopyRow;
 use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::dropdown_menu::DropdownMenu;
 use ui::icons::{Icon, IconRole};
-use ui::layout::panel::{Panel, SplitSide};
+use ui::layout::panel::{Panel, PanelSlot, SplitSide};
 use ui::layout::root::RootContext as _;
 use ui::menu::MenuItem;
 use ui::popover::Popover;
@@ -42,12 +43,14 @@ pub mod files;
 pub mod helpers;
 pub mod history;
 pub mod refs;
+mod terminal;
 
 use about::RepoAboutView;
 use files::{OpenCommitHandler, RepoFilesView};
 use helpers::{CommitTree, RepoData, clone_group};
 use history::RepoHistoryView;
 use refs::RefSwitcher;
+use terminal::{CraftingTarget, RepoTerminalPanel, resolve_crafting_target};
 use utils::relative_time_secs;
 
 use crate::app::AppRoot;
@@ -167,6 +170,7 @@ pub struct RepoDetailView {
     mirror_refresh: RefreshGate,
     pub(super) repo_menu_open: bool,
     pub(super) clone_open: bool,
+    terminal_panel: Option<WeakEntity<RepoTerminalPanel>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -307,6 +311,7 @@ impl RepoDetailView {
             mirror_refresh: RefreshGate::default(),
             repo_menu_open: false,
             clone_open: false,
+            terminal_panel: None,
             _subscriptions: subscriptions,
         }
     }
@@ -753,52 +758,116 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
-    fn clone_to_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let store = self.store.clone();
+    fn start_crafting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clone_open = false;
+        cx.notify();
 
-        let name = {
-            let Some(announcement) = self.announcement(cx) else {
-                return;
-            };
+        if self.store.read(cx).cloning {
+            return;
+        }
 
-            let addr = announcement.addr();
-            let name = announcement
-                .name
-                .as_ref()
-                .map(|name| name.to_string())
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| addr.identifier().to_owned());
-
-            GitCache::checkout_name(&name)
+        let Some(announcement) = self.announcement(cx) else {
+            return;
         };
 
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Clone".into()),
+        let addr = announcement.addr();
+        let display_name = self.store.read(cx).display_name();
+        let local_worktree = self.store.read(cx).path.clone();
+
+        let raw_name = announcement
+            .name
+            .as_ref()
+            .map(|name| name.to_string())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| addr.identifier().to_owned());
+
+        let checkout_name = GitCache::checkout_name(&raw_name);
+        let checkouts = CheckoutsStore::global(cx);
+        let settings = SettingsStore::global(cx);
+
+        let associated_checkouts = checkouts.read(cx).associations_of(&addr);
+        let settings_snapshot = settings.read(cx).settings();
+
+        let target = resolve_crafting_target(
+            &addr,
+            local_worktree.as_deref(),
+            &associated_checkouts,
+            &settings_snapshot.checkouts.records,
+            settings_snapshot.crafting.clone_folder.as_deref(),
+            &checkout_name,
+        );
+
+        match target {
+            CraftingTarget::Existing(path) => {
+                self.open_terminal_split(&addr, display_name, path, window, cx);
+            }
+            CraftingTarget::CloneTo(destination) => {
+                self.clone_and_open_terminal(addr, display_name, destination, window, cx);
+            }
+            CraftingTarget::PromptForParent => {
+                let prompt = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Choose folder".into()),
+                });
+
+                let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
+                    let picked = match prompt.await {
+                        Ok(Ok(Some(mut paths))) => paths.pop(),
+                        _ => None,
+                    };
+
+                    let Some(folder) = picked else {
+                        return Ok(());
+                    };
+
+                    let destination = folder.join(&checkout_name);
+                    this.update_in(cx, |this, window, cx| {
+                        let settings = SettingsStore::global(cx);
+                        settings.update(cx, |store, cx| {
+                            store.edit(
+                                |settings| settings.crafting.clone_folder = Some(folder.clone()),
+                                cx,
+                            );
+                        });
+                        this.clone_and_open_terminal(addr, display_name, destination, window, cx);
+                    })?;
+
+                    Ok(())
+                });
+
+                self.tasks.push(task);
+            }
+        }
+    }
+
+    fn clone_and_open_terminal(
+        &mut self,
+        addr: RepoAddr,
+        title: SharedString,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clone = self.store.update(cx, |store, cx| {
+            store.clone_to_folder(destination.clone(), cx)
         });
 
         let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
-            let picked = match prompt.await {
-                Ok(Ok(Some(mut paths))) => paths.pop(),
-                _ => None,
-            };
+            if clone.await.is_ok() {
+                this.update_in(cx, |this, window, cx| {
+                    let active_panel = this
+                        .workspace
+                        .read_with(cx, |this, cx| {
+                            this.panels().read(cx).active_view_id(PanelSlot::Main)
+                        })
+                        .ok()
+                        .flatten();
 
-            let Some(folder) = picked else {
-                return Ok(());
-            };
-
-            let destination = folder.join(&name);
-            let destination_for_open = destination.clone();
-
-            let clone = this.update_in(cx, |_this, _window, cx| {
-                store.update(cx, |store, cx| store.clone_to_folder(destination, cx))
-            })?;
-
-            if let Ok(()) = clone.await {
-                this.update_in(cx, |_this, _window, cx| {
-                    cx.open_with_system(&destination_for_open);
+                    if active_panel == Some(cx.entity_id()) {
+                        this.open_terminal_split(&addr, title, destination, window, cx);
+                    }
                 })?;
             }
 
@@ -806,6 +875,61 @@ impl RepoDetailView {
         });
 
         self.tasks.push(task);
+    }
+
+    fn open_terminal_split(
+        &mut self,
+        addr: &RepoAddr,
+        title: SharedString,
+        working_directory: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_id = SharedString::from(format!("terminal:{addr}"));
+        let mut created: Option<WeakEntity<RepoTerminalPanel>> = None;
+
+        let opened = self.workspace.update(cx, |workspace, cx| {
+            let panels = workspace.panels().clone();
+            panels.update(cx, |stack, cx| {
+                let panels_for_view = panels.clone();
+                let id_for_view = panel_id.clone();
+                stack.open_split_at(
+                    panel_id,
+                    RepoTerminalPanel::WIDTH,
+                    SplitSide::Trailing,
+                    |window, cx| {
+                        let panel = cx.new(|cx| {
+                            RepoTerminalPanel::new(
+                                id_for_view,
+                                title,
+                                working_directory,
+                                &panels_for_view,
+                                window,
+                                cx,
+                            )
+                        });
+                        created = Some(panel.downgrade());
+                        panel
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        match opened {
+            Ok(true) => {
+                self.terminal_panel = created;
+            }
+            Ok(false) => {
+                if let Some(panel) = &self.terminal_panel {
+                    log_dropped(panel.update(cx, |panel, cx| panel.focus(window, cx)));
+                }
+            }
+            Err(error) => {
+                log::warn!("failed to open terminal split: {error}");
+            }
+        }
     }
 
     fn switch_ref<T>(&mut self, kind: RefKind, name: T, window: &mut Window, cx: &mut Context<Self>)
@@ -1446,7 +1570,7 @@ impl RepoDetailView {
 
         let announcement_for_menu = Arc::clone(&header.announcement);
         let weak_menu_items = cx.weak_entity();
-        let weak_download = cx.weak_entity();
+        let weak_craft = cx.weak_entity();
         let ngit_for_popover = ngit_command.clone();
         let nak_for_popover = nak_command.clone();
         let git_for_popover = Arc::clone(&header.clone_commands);
@@ -1552,18 +1676,20 @@ impl RepoDetailView {
                                     )
                                     .child(
                                         h_flex().justify_end().child(
-                                            Button::new("download")
-                                                .icon(Icon::named(IconRole::GitClone))
-                                                .label("Download")
+                                            Button::new("start-crafting")
+                                                .icon(Icon::named(IconRole::Terminal))
+                                                .label("Start Crafting")
                                                 .on_click({
-                                                    let weak = weak_download.clone();
+                                                    let weak = weak_craft.clone();
                                                     move |_, window, cx| {
                                                         if let Err(error) =
                                                             weak.update(cx, |this, cx| {
-                                                                this.clone_to_folder(window, cx);
+                                                                this.start_crafting(window, cx);
                                                             })
                                                         {
-                                                            log::warn!("failed to clone: {error}");
+                                                            log::warn!(
+                                                                "failed to start crafting: {error}"
+                                                            );
                                                         }
                                                     }
                                                 }),

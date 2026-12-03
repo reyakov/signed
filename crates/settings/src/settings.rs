@@ -100,6 +100,13 @@ pub struct CreateRepositorySettings {
     pub default_folder: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CraftingSettings {
+    /// The parent folder repositories are cloned into when starting crafting.
+    pub clone_folder: Option<PathBuf>,
+}
+
 /// The complete set of persisted application settings.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -110,6 +117,7 @@ pub struct Settings {
     pub local_repos: LocalReposSettings,
     pub checkouts: CheckoutsSettings,
     pub create_repository: CreateRepositorySettings,
+    pub crafting: CraftingSettings,
 }
 
 #[cfg(test)]
@@ -123,6 +131,9 @@ mod tests {
             event_fetching: EventFetchingStrategy::Curated,
             create_repository: CreateRepositorySettings {
                 default_folder: Some(PathBuf::from("/tmp/repos")),
+            },
+            crafting: CraftingSettings {
+                clone_folder: Some(PathBuf::from("/tmp/craft")),
             },
             ..Default::default()
         };
@@ -144,6 +155,7 @@ mod tests {
         assert_eq!(settings.event_fetching, EventFetchingStrategy::Uncensored);
         assert_eq!(settings.local_repos, LocalReposSettings::default());
         assert_eq!(settings.create_repository.default_folder, None);
+        assert_eq!(settings.crafting.clone_folder, None);
     }
 
     #[test]
