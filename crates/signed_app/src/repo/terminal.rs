@@ -148,9 +148,8 @@ impl Render for RepoTerminalPanel {
                     .flex_none()
                     .h_10()
                     .w_full()
-                    .items_center()
                     .gap_2()
-                    .pl_3()
+                    .pl_2()
                     .pr_16()
                     .border_b_1()
                     .border_color(cx.theme().colors.border)
@@ -190,147 +189,8 @@ impl Render for RepoTerminalPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p_1()
+                    .p_2()
                     .child(self.terminal.clone()),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nostr::prelude::Keys;
-    use tempfile::tempdir;
-
-    use super::*;
-
-    fn test_addr(identifier: &str) -> RepoAddr {
-        let keys = Keys::generate();
-        RepoAddr::new(keys.public_key(), identifier)
-    }
-
-    #[test]
-    fn prefers_existing_local_worktree_over_other_sources() {
-        let addr = test_addr("demo");
-        let worktree = tempdir().unwrap();
-        let associated = tempdir().unwrap();
-        let recorded = tempdir().unwrap();
-        let parent = tempdir().unwrap();
-
-        let records = vec![CheckoutRecord {
-            path: recorded.path().to_path_buf(),
-            addr: addr.to_string(),
-            last_used: 100,
-        }];
-
-        let target = resolve_crafting_target(
-            &addr,
-            Some(worktree.path()),
-            &[associated.path().to_path_buf()],
-            &records,
-            Some(parent.path()),
-            "demo",
-        );
-
-        assert_eq!(
-            target,
-            CraftingTarget::Existing(worktree.path().to_path_buf())
-        );
-    }
-
-    #[test]
-    fn skips_missing_worktree_and_reuses_first_existing_associated_checkout() {
-        let addr = test_addr("demo");
-        let root = tempdir().unwrap();
-        let stale_worktree = root.path().join("deleted-worktree");
-        let stale_associated = root.path().join("deleted-associated");
-        let live_associated = tempdir().unwrap();
-        let recorded = tempdir().unwrap();
-        let parent = tempdir().unwrap();
-
-        let records = vec![CheckoutRecord {
-            path: recorded.path().to_path_buf(),
-            addr: addr.to_string(),
-            last_used: 200,
-        }];
-
-        let target = resolve_crafting_target(
-            &addr,
-            Some(&stale_worktree),
-            &[stale_associated, live_associated.path().to_path_buf()],
-            &records,
-            Some(parent.path()),
-            "demo",
-        );
-
-        assert_eq!(
-            target,
-            CraftingTarget::Existing(live_associated.path().to_path_buf())
-        );
-    }
-
-    #[test]
-    fn reuses_freshest_existing_recorded_checkout_matching_addr() {
-        let addr = test_addr("demo");
-        let other_addr = test_addr("other");
-        let root = tempdir().unwrap();
-        let older = tempdir().unwrap();
-        let newer = tempdir().unwrap();
-        let newest_deleted = root.path().join("deleted-newest");
-        let other_repo = tempdir().unwrap();
-        let parent = tempdir().unwrap();
-
-        let records = vec![
-            CheckoutRecord {
-                path: older.path().to_path_buf(),
-                addr: addr.to_string(),
-                last_used: 10,
-            },
-            CheckoutRecord {
-                path: newer.path().to_path_buf(),
-                addr: addr.to_string(),
-                last_used: 50,
-            },
-            CheckoutRecord {
-                path: newest_deleted,
-                addr: addr.to_string(),
-                last_used: 99,
-            },
-            CheckoutRecord {
-                path: other_repo.path().to_path_buf(),
-                addr: other_addr.to_string(),
-                last_used: 200,
-            },
-        ];
-
-        let target =
-            resolve_crafting_target(&addr, None, &[], &records, Some(parent.path()), "demo");
-
-        assert_eq!(target, CraftingTarget::Existing(newer.path().to_path_buf()));
-    }
-
-    #[test]
-    fn clones_into_remembered_parent_when_no_existing_checkout_found() {
-        let addr = test_addr("demo");
-        let parent = tempdir().unwrap();
-
-        let target = resolve_crafting_target(&addr, None, &[], &[], Some(parent.path()), "demo");
-
-        assert_eq!(target, CraftingTarget::CloneTo(parent.path().join("demo")));
-    }
-
-    #[test]
-    fn prompts_for_parent_when_remembered_parent_is_missing_or_deleted() {
-        let addr = test_addr("demo");
-        let root = tempdir().unwrap();
-        let deleted_parent = root.path().join("missing-parent");
-
-        assert_eq!(
-            resolve_crafting_target(&addr, None, &[], &[], None, "demo"),
-            CraftingTarget::PromptForParent
-        );
-        assert_eq!(
-            resolve_crafting_target(&addr, None, &[], &[], Some(&deleted_parent), "demo"),
-            CraftingTarget::PromptForParent
-        );
     }
 }

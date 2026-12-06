@@ -72,6 +72,7 @@ impl TerminalPalette {
     fn from_tokens(variant: ThemeVariant, colors: &ColorTokens) -> Self {
         let is_dark = variant == ThemeVariant::Dark;
         let bright_shift = if is_dark { 0.10 } else { -0.08 };
+
         let bright = |color: Hsla| {
             Oklch::from_hsla(color)
                 .shifted(bright_shift, 1.05)
@@ -327,10 +328,13 @@ impl TerminalSession {
         {
             log::warn!("failed to resize ghostty terminal: {error}");
         }
+
         let pixel_width =
             (u32::from(cols).saturating_mul(cell_width_px)).min(u32::from(u16::MAX)) as u16;
+
         let pixel_height =
             (u32::from(rows).saturating_mul(cell_height_px)).min(u32::from(u16::MAX)) as u16;
+
         if let Err(error) = self.master.resize(PtySize {
             rows,
             cols,
@@ -339,6 +343,7 @@ impl TerminalSession {
         }) {
             log::warn!("failed to resize pty: {error}");
         }
+
         self.row_cache.clear();
     }
 }
@@ -1406,6 +1411,7 @@ fn build_cached_row(
                 .and_then(|raw| raw.wide().ok())
                 .unwrap_or(CellWide::Narrow);
             let has_styling = cell.has_styling().unwrap_or(false);
+
             let style = if has_styling {
                 cell.style().unwrap_or_default()
             } else {
@@ -1414,6 +1420,7 @@ fn build_cached_row(
 
             let fg_rgb = cell.fg_color().ok().flatten().unwrap_or(colors.foreground);
             let bg_rgb = cell.bg_color().ok().flatten();
+
             let (effective_fg, effective_bg) = if style.inverse {
                 (bg_rgb.unwrap_or(colors.background), Some(fg_rgb))
             } else {
@@ -1426,6 +1433,7 @@ fn build_cached_row(
             } else {
                 effective_bg.map(hsla_from_rgb)
             };
+
             if let Some(bg_color) = bg {
                 if let Some(last) = bg_runs.last_mut()
                     && last.end_col == col
@@ -1476,6 +1484,7 @@ fn build_cached_row(
                     );
                     grapheme.clear();
                     cell.graphemes_utf8(&mut grapheme).log_err();
+
                     if !grapheme.is_empty() && !style.invisible {
                         let run = build_text_run(grapheme.len(), base_font, &style, fg, colors);
                         let line = window.text_system().shape_line(
@@ -1493,6 +1502,7 @@ fn build_cached_row(
                 CellWide::Narrow => {
                     grapheme.clear();
                     cell.graphemes_utf8(&mut grapheme).log_err();
+
                     let has_decoration = style.underline != Underline::None || style.strikethrough;
                     let is_blank = (grapheme.is_empty() || grapheme == " ") && !has_decoration;
 
@@ -1512,9 +1522,11 @@ fn build_cached_row(
                                 underline: None,
                                 strikethrough: None,
                             };
+
                             for _ in 0..pending_spaces {
                                 narrow_text.push(' ');
                             }
+
                             push_text_run(&mut narrow_runs, space_run);
                             pending_spaces = 0;
                         }
@@ -1523,6 +1535,7 @@ fn build_cached_row(
                             grapheme.push(' ');
                         }
                         narrow_text.push_str(&grapheme);
+
                         let run = build_text_run(grapheme.len(), base_font, &style, fg, colors);
                         push_text_run(&mut narrow_runs, run);
                     }
@@ -1659,8 +1672,8 @@ impl Render for TerminalView {
                 .bg(cx.theme().colors.background)
                 .child(
                     Icon::named(IconRole::Warning)
-                        .large()
-                        .color(cx.theme().colors.muted_foreground),
+                        .color(cx.theme().colors.muted_foreground)
+                        .large(),
                 )
                 .child(
                     div()
@@ -1675,8 +1688,7 @@ impl Render for TerminalView {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.restart(window, cx);
                         })),
-                )
-                .into_any_element();
+                );
         }
 
         let entity = cx.entity();
@@ -1714,12 +1726,12 @@ impl Render for TerminalView {
                 )
                 .size_full(),
             )
-            .into_any_element()
     }
 }
 
 fn encode_paste_bytes(data: &mut [u8], bracketed: bool) -> Vec<u8> {
     let mut out = vec![0u8; data.len() + 32];
+
     match vt_paste::encode(data, bracketed, &mut out) {
         Ok(len) => {
             out.truncate(len);
@@ -1783,13 +1795,16 @@ fn encode_mouse_event(
         .set_size(size)
         .set_any_button_pressed(any_button_pressed)
         .set_track_last_cell(true);
+
     mouse_event
         .set_action(action)
         .set_button(button)
         .set_mods(map_modifiers(modifiers))
         .set_position(vt_mouse::Position { x, y });
+
     let mut buf = Vec::with_capacity(32);
     encoder.encode_to_vec(mouse_event, &mut buf).ok()?;
+
     (!buf.is_empty()).then_some(buf)
 }
 
