@@ -1060,3 +1060,137 @@ fn a_split_panel_repaints_for_its_own_changes_only(cx: &mut TestAppContext) {
         "the split panel's own change repaints it"
     );
 }
+
+#[gpui::test]
+fn open_split_at_reuses_existing_panel_without_rebuilding(cx: &mut TestAppContext) {
+    let (mut cx, stack) = stack_window(cx, |stack, cx| {
+        main_only(stack, cx);
+    });
+    let builds = Rc::new(Cell::new(0usize));
+    let first_id = SharedString::from("first-split");
+
+    let opened = cx.update(|window, cx| {
+        let builds = Rc::clone(&builds);
+        stack.update(cx, |stack, cx| {
+            stack.open_split_at(
+                first_id.clone(),
+                px(420.),
+                SplitSide::Trailing,
+                move |_, cx| {
+                    builds.set(builds.get() + 1);
+                    tag(cx, "panel-test-first")
+                },
+                window,
+                cx,
+            )
+        })
+    });
+    assert!(opened);
+    assert_eq!(builds.get(), 1);
+
+    let opened_second = cx.update(|window, cx| {
+        stack.update(cx, |stack, cx| {
+            stack.open_split_at(
+                "second-split",
+                px(420.),
+                SplitSide::Trailing,
+                |_, cx| tag(cx, "panel-test-second"),
+                window,
+                cx,
+            )
+        })
+    });
+    assert!(opened_second);
+
+    let reopened = cx.update(|window, cx| {
+        let builds = Rc::clone(&builds);
+        stack.update(cx, |stack, cx| {
+            stack.open_split_at(
+                first_id.clone(),
+                px(420.),
+                SplitSide::Trailing,
+                move |_, cx| {
+                    builds.set(builds.get() + 1);
+                    tag(cx, "panel-test-first-rebuilt")
+                },
+                window,
+                cx,
+            )
+        })
+    });
+    assert!(!reopened);
+    assert_eq!(builds.get(), 1);
+    cx.update(|_, cx| {
+        assert!(stack.read(cx).is_active(PanelSlot::Split, &first_id));
+    });
+}
+
+#[gpui::test]
+fn is_visible_tracks_split_tabs_and_zoom(cx: &mut TestAppContext) {
+    let first_id = SharedString::from("first");
+    let second_id = SharedString::from("second");
+    let (mut cx, stack) = stack_window(cx, |stack, cx| {
+        stack.insert(
+            PanelSlot::Main,
+            "main",
+            Arc::new(toolbar_tag(cx, "panel-test-main")),
+            cx,
+        );
+        stack.insert(
+            PanelSlot::Split,
+            "second",
+            Arc::new(tag(cx, "panel-test-second")),
+            cx,
+        );
+        stack.insert(
+            PanelSlot::Split,
+            "first",
+            Arc::new(tag(cx, "panel-test-first")),
+            cx,
+        );
+    });
+
+    cx.update(|_, cx| {
+        let stack = stack.read(cx);
+        assert!(stack.is_visible(PanelSlot::Split, &first_id));
+        assert!(!stack.is_visible(PanelSlot::Split, &second_id));
+    });
+
+    let second_tab = cx
+        .debug_bounds("panel-harness-split-tabs-tab-panel-test-second")
+        .expect("the second panel's pill tab");
+    cx.simulate_click(second_tab.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let stack = stack.read(cx);
+        assert!(!stack.is_visible(PanelSlot::Split, &first_id));
+        assert!(stack.is_visible(PanelSlot::Split, &second_id));
+    });
+
+    let first_tab = cx
+        .debug_bounds("panel-harness-split-tabs-tab-panel-test-first")
+        .expect("the first panel's pill tab");
+    cx.simulate_click(first_tab.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(stack.read(cx).is_visible(PanelSlot::Split, &first_id));
+    });
+
+    let zoom_main = cx
+        .debug_bounds("panel-harness-zoom-main")
+        .expect("main zoom button");
+    cx.simulate_click(zoom_main.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(!stack.read(cx).is_visible(PanelSlot::Split, &first_id));
+    });
+
+    let unzoom_main = cx
+        .debug_bounds("panel-harness-zoom-main")
+        .expect("main unzoom button");
+    cx.simulate_click(unzoom_main.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(stack.read(cx).is_visible(PanelSlot::Split, &first_id));
+    });
+}

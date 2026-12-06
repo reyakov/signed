@@ -8,9 +8,9 @@ use gpui::{
     SharedString, Styled as _, Subscription, Task, Window, px,
 };
 use helpers::{
-    CliInstall, appearance_select, cli_description, current_cli_install, default_folder_selector,
-    event_fetching_select, grasp_servers_editor, install_cli_button, scan_paths_editor,
-    setting_block, setting_row,
+    CliInstall, appearance_select, cli_description, crafting_folder_selector, current_cli_install,
+    default_folder_selector, event_fetching_select, grasp_servers_editor, install_cli_button,
+    scan_paths_editor, setting_block, setting_row,
 };
 use settings::SettingsStore;
 use ui::alert::{Alert, AlertSeverity};
@@ -44,6 +44,7 @@ pub struct SettingsDialog {
     handle: DialogHandle,
     grasp_input: Entity<InputState>,
     default_folder: Entity<InputState>,
+    crafting_folder: Entity<InputState>,
     /// Grasp server rows, rebuilt when the settings change.
     servers: Vec<ServerRow>,
     /// Scan path rows, rebuilt when the settings change.
@@ -73,6 +74,18 @@ impl SettingsDialog {
             .read_only()
             .build(cx);
 
+        let crafting_path = settings
+            .crafting
+            .clone_folder
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let crafting_folder = InputState::builder()
+            .text(crafting_path)
+            .read_only()
+            .build(cx);
+
         let dialog = cx.new(|cx: &mut Context<Self>| {
             let weak = cx.weak_entity();
             cx.defer(move |cx| {
@@ -86,6 +99,7 @@ impl SettingsDialog {
                 handle: DialogHandle::new(true),
                 grasp_input,
                 default_folder,
+                crafting_folder,
                 servers: Vec::new(),
                 scan_paths: Vec::new(),
                 cli: CliInstall::Missing,
@@ -156,9 +170,12 @@ impl Render for SettingsDialog {
             "Servers used to host your git repositories via the Grasp protocol";
         const SCAN_DESC: &str = "Directories scanned for local git repositories.";
         const FOLDER_DESC: &str = "The folder for newly created repositories.";
+        const CRAFTING_FOLDER_DESC: &str =
+            "The folder repositories are cloned into when you start crafting.";
 
         let grasp_input = self.grasp_input.clone();
         let default_folder = self.default_folder.clone();
+        let crafting_folder = self.crafting_folder.clone();
         let servers = self.servers.clone();
         let scan_paths = self.scan_paths.clone();
         let cli = self.cli.clone();
@@ -205,6 +222,12 @@ impl Render for SettingsDialog {
                         grasp_servers_editor(&grasp_input, &servers, cx),
                     ))
                     .child(Separator::horizontal())
+                    .child(setting_block(
+                        cx,
+                        "Crafting Folder",
+                        CRAFTING_FOLDER_DESC,
+                        crafting_folder_selector(&crafting_folder, &this),
+                    ))
                     .child(setting_block(
                         cx,
                         "Scan Directories",

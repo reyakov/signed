@@ -164,7 +164,6 @@ impl ElementIdExt for ElementId {
             window.use_keyed_state((self.clone(), "overlay-previous-focus"), cx, |_, _| {
                 None::<FocusHandle>
             });
-
         let was_open_now = *was_open.read(cx);
 
         if open && !was_open_now {

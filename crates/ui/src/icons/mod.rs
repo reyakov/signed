@@ -70,6 +70,7 @@ pub enum IconRole {
     Download,
     Maximize,
     Minimize,
+    Terminal,
 }
 
 impl IconRole {
@@ -124,6 +125,7 @@ impl IconRole {
             Self::Download => "download",
             Self::Maximize => "maximize",
             Self::Minimize => "minimize",
+            Self::Terminal => "terminal",
         }
     }
 
@@ -178,6 +180,7 @@ impl IconRole {
             Self::Download => "icons/download.svg",
             Self::Maximize => "icons/maximize.svg",
             Self::Minimize => "icons/minimize.svg",
+            Self::Terminal => "icons/terminal.svg",
         }
     }
 }

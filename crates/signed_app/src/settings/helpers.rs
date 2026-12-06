@@ -267,6 +267,31 @@ pub fn default_folder_selector(
         )
 }
 
+pub fn crafting_folder_selector(
+    crafting_folder: &Entity<InputState>,
+    this: &WeakEntity<SettingsDialog>,
+) -> impl IntoElement {
+    let folder = crafting_folder.clone();
+    h_flex()
+        .gap_1()
+        .child(
+            div().flex_1().child(
+                Input::new("settings-crafting-folder", folder.clone())
+                    .placeholder("Ask on first craft"),
+            ),
+        )
+        .child(
+            Button::new("settings-choose-crafting-folder")
+                .icon(Icon::named(IconRole::Folder))
+                .variant(ButtonVariant::Ghost)
+                .tooltip(Tooltip::text("Choose folder"))
+                .on_click({
+                    let this = this.clone();
+                    move |_, window, cx| choose_crafting_folder(&folder, &this, window, cx)
+                }),
+        )
+}
+
 fn add_server(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     let settings = SettingsStore::global(cx);
     let value = input.read(cx).value().trim().to_owned();
@@ -367,6 +392,48 @@ fn choose_default_folder(
                 default_folder.update(cx, |input, cx| input.set_value(text, window, cx));
             }) {
                 log::warn!("failed to apply default folder: {error}");
+            }
+        }
+    });
+
+    this.update(cx, |dialog, _cx| {
+        dialog.tasks.push(task);
+    })
+    .ok();
+}
+
+fn choose_crafting_folder(
+    crafting_folder: &Entity<InputState>,
+    this: &WeakEntity<SettingsDialog>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let handle = window.window_handle();
+    let crafting_folder = crafting_folder.clone();
+
+    let prompt = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Choose crafting folder".into()),
+    });
+
+    let task = cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(mut paths))) = prompt.await
+            && let Some(path) = paths.pop()
+        {
+            let text = path.to_string_lossy().to_string();
+            if let Err(error) = cx.update_window(handle, |_, window, cx| {
+                let store = SettingsStore::global(cx);
+                store.update(cx, |store, cx| {
+                    store.edit(
+                        |settings| settings.crafting.clone_folder = Some(path.clone()),
+                        cx,
+                    );
+                });
+                crafting_folder.update(cx, |input, cx| input.set_value(text, window, cx));
+            }) {
+                log::warn!("failed to apply crafting folder: {error}");
             }
         }
     });

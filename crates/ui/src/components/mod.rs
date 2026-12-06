@@ -32,6 +32,7 @@ pub mod spinner;
 pub mod status_dot;
 pub mod switch;
 pub mod tabs;
+pub mod terminal;
 pub mod toast;
 pub mod toggle;
 pub mod tooltip;
