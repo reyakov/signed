@@ -86,25 +86,32 @@ fn main() {
                 ..Default::default()
             };
 
-            if let Err(error) = cx.open_window(options, |window, cx| {
-                Theme::sync_from_window(window, cx);
-                Theme::sync_window_rem_size(window, cx);
-
-                window
-                    .observe_window_appearance(|window, cx| {
+            cx.spawn(async move |cx| {
+                let result = cx
+                    .open_window(options, |window, cx| {
                         Theme::sync_from_window(window, cx);
                         Theme::sync_window_rem_size(window, cx);
-                        cx.refresh_windows();
+
+                        window
+                            .observe_window_appearance(|window, cx| {
+                                Theme::sync_from_window(window, cx);
+                                Theme::sync_window_rem_size(window, cx);
+                                cx.refresh_windows();
+                            })
+                            .detach();
+
+                        AppRoot::mount(window, cx)
                     })
-                    .detach();
+                    .await;
 
-                AppRoot::mount(window, cx)
-            }) {
-                tracing::error!("failed to open window: {error}");
-                cx.quit();
-                return;
-            }
+                if let Err(error) = result {
+                    tracing::error!("failed to open window: {error}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
 
-            cx.activate(true);
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }
