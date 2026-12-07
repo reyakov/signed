@@ -143,9 +143,13 @@ impl Announcement {
         base_euc.is_some_and(|euc| self.euc.as_deref() == Some(euc))
     }
 
-    /// Returns the description, defaulting to "No description".
+    /// Returns the trimmed description, defaulting to "No description" when blank.
     pub fn description(&self) -> &str {
-        self.description.as_deref().unwrap_or("No description")
+        self.description
+            .as_deref()
+            .map(str::trim)
+            .filter(|description| !description.is_empty())
+            .unwrap_or("No description")
     }
 
     /// Adds the owner to the maintainers unless a `u` tag marks this a subordinate fork.

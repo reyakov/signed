@@ -60,6 +60,7 @@
 
 ### Fixed
 
+- Fix the owner and updated label on an Explore card sitting higher than on the other cards when a repository's description is blank. A blank description now shows as No description, also in the repository's header
 - Fix a long description in Settings pushing its control past the dialog's edge. The description now wraps inside the row
 - Fix the panel frame's border being invisible in dark mode, where it matched the window backdrop
 - Fix the status badge on issue and pull request rows sitting below the title. It now sits in a fixed-width column to the left of the title

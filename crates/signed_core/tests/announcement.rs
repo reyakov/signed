@@ -84,6 +84,22 @@ fn drops_malformed_values() {
 }
 
 #[test]
+fn description_defaults_when_blank() {
+    let tags: [&[&[&str]]; 3] = [
+        &[&["d", "my-repo"]],
+        &[&["d", "my-repo"], &["description", ""]],
+        &[&["d", "my-repo"], &["description", "  "]],
+    ];
+
+    for tags in tags {
+        let event = announcement_event(tags);
+        let announcement = Announcement::from_event(&event).expect("parses");
+
+        assert_eq!(announcement.description(), "No description");
+    }
+}
+
+#[test]
 fn parses_upstream_tag() {
     let event = announcement_event(&[
         &["d", "my-fork"],

@@ -73,11 +73,7 @@ impl CardData {
             ix,
             id: SharedString::from(format!("repo-card:{}", announcement.id)),
             name: announcement.display_name(),
-            description: announcement
-                .description
-                .as_deref()
-                .map(SharedString::from)
-                .unwrap_or_else(|| SharedString::from("No description")),
+            description: SharedString::from(announcement.description()),
             activity,
             fork_label,
         }
