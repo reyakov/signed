@@ -188,31 +188,6 @@ struct TabsMeasurements {
 
 impl Global for TabsMeasurements {}
 
-impl TabsMeasurements {
-    fn record_container(&mut self, key: &MeasureKey, width: Pixels) {
-        self.strips.entry(key.clone()).or_default().container_width = width;
-    }
-
-    fn record_trigger(&mut self, key: &MeasureKey, width: Pixels) {
-        self.strips.entry(key.clone()).or_default().trigger_width = Some(width);
-    }
-
-    fn record_tab(&mut self, key: &MeasureKey, tab: ElementId, measure: TabMeasure) {
-        self.strips
-            .entry(key.clone())
-            .or_default()
-            .tabs
-            .insert(tab, measure);
-    }
-
-    /// Drops measurements for tabs no longer rendered in the strip.
-    fn retain_tabs(&mut self, key: &MeasureKey, rendered: &[ElementId]) {
-        if let Some(strip) = self.strips.get_mut(key) {
-            strip.tabs.retain(|tab, _| rendered.contains(tab));
-        }
-    }
-}
-
 /// Everything a tab needs to draw and interact, shared across a strip's slots.
 #[derive(Clone)]
 struct StripCtx {
@@ -228,17 +203,6 @@ struct StripCtx {
     draggable: bool,
     /// The tab drag gesture's live state, for the drop indicator.
     drop_at: Entity<TabDrop>,
-}
-
-impl StripCtx {
-    /// The context for tabs drawn inside a popover: no measurement, no dragging.
-    fn for_popover(&self) -> Self {
-        Self {
-            measure: None,
-            draggable: false,
-            ..self.clone()
-        }
-    }
 }
 
 /// One tab drag gesture's live state.
@@ -257,15 +221,6 @@ impl TabDrop {
     /// Whether the gesture locked as a vertical drag, canceling the reorder.
     fn canceled(&self) -> bool {
         self.horizontal == Some(false)
-    }
-
-    /// The index the tab at `from` occupies once dropped before the tab at `onto`.
-    fn reorder_target(from: usize, onto: usize) -> Option<usize> {
-        match from.cmp(&onto) {
-            Ordering::Equal => None,
-            Ordering::Less => Some(onto - 1),
-            Ordering::Greater => Some(onto),
-        }
     }
 }
 
@@ -557,14 +512,18 @@ impl Tab {
                         move |bounds, _, cx| {
                             let root = root_bounds.borrow();
                             if let Some(root) = root.as_ref() {
-                                cx.default_global::<TabsMeasurements>().record_tab(
-                                    &key,
-                                    tab_key,
-                                    TabMeasure {
-                                        left: bounds.origin.x - root.origin.x,
-                                        width: bounds.size.width,
-                                    },
-                                );
+                                cx.default_global::<TabsMeasurements>()
+                                    .strips
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .tabs
+                                    .insert(
+                                        tab_key,
+                                        TabMeasure {
+                                            left: bounds.origin.x - root.origin.x,
+                                            width: bounds.size.width,
+                                        },
+                                    );
                             }
                         },
                         |_, _, _, _| {},
@@ -644,9 +603,15 @@ impl Tab {
                                     cx.notify();
                                 }
                             });
+
                             let target = (!canceled)
-                                .then(|| TabDrop::reorder_target(drag.index, index))
+                                .then(|| match drag.index.cmp(&index) {
+                                    Ordering::Equal => None,
+                                    Ordering::Less => Some(index - 1),
+                                    Ordering::Greater => Some(index),
+                                })
                                 .flatten();
+
                             if let (Some(to), Some(on_reorder)) = (target, on_reorder.as_ref()) {
                                 on_reorder(drag.index, to, window, cx);
                             }
@@ -862,7 +827,11 @@ impl Tabs {
 
         let row_ctx = StripCtx {
             on_change: row_change,
-            ..ctx.for_popover()
+            ..StripCtx {
+                measure: None,
+                draggable: false,
+                ..ctx.clone()
+            }
         };
 
         Popover::new((id.clone(), "tabs-overflow"))
@@ -1000,7 +969,11 @@ impl Tabs {
 
         let row_ctx = StripCtx {
             on_change: Some(row_change),
-            ..ctx.for_popover()
+            ..StripCtx {
+                measure: None,
+                draggable: false,
+                ..ctx.clone()
+            }
         };
 
         Popover::new((group_key.clone(), "group-popover"))
@@ -1048,14 +1021,18 @@ impl Tabs {
                                     move |bounds, _, cx| {
                                         let root = root_bounds.borrow();
                                         if let Some(root) = root.as_ref() {
-                                            cx.default_global::<TabsMeasurements>().record_tab(
-                                                &key,
-                                                item_key,
-                                                TabMeasure {
-                                                    left: bounds.origin.x - root.origin.x,
-                                                    width: bounds.size.width,
-                                                },
-                                            );
+                                            cx.default_global::<TabsMeasurements>()
+                                                .strips
+                                                .entry(key.clone())
+                                                .or_default()
+                                                .tabs
+                                                .insert(
+                                                    item_key,
+                                                    TabMeasure {
+                                                        left: bounds.origin.x - root.origin.x,
+                                                        width: bounds.size.width,
+                                                    },
+                                                );
                                         }
                                     },
                                     |_, _, _, _| {},
@@ -1155,15 +1132,20 @@ impl RenderOnce for Tabs {
             .unwrap_or((false, items.len(), None));
         let overflow_items = items.split_off(inline_count);
 
-        // The strip records geometry per inline tab each frame; drop entries
-        // for tabs no longer rendered inline.
+        // The strip records geometry per inline tab each frame
         if cx.try_global::<TabsMeasurements>().is_some() {
             let rendered: Vec<ElementId> = items
                 .iter()
                 .map(|item| item.measure_key(&self.id))
                 .collect();
-            cx.global_mut::<TabsMeasurements>()
-                .retain_tabs(&measure_key, &rendered);
+
+            if let Some(strip) = cx
+                .global_mut::<TabsMeasurements>()
+                .strips
+                .get_mut(&measure_key)
+            {
+                strip.tabs.retain(|tab, _| rendered.contains(tab));
+            }
         }
 
         let measure_frame = self.overflow_popover.then(|| MeasureFrame {
@@ -1275,7 +1257,11 @@ impl RenderOnce for Tabs {
                         });
                         if let (Some(onto), Some(on_reorder)) = (onto, on_reorder.as_ref())
                             && !canceled
-                            && let Some(to) = TabDrop::reorder_target(drag.index, onto)
+                            && let Some(to) = match drag.index.cmp(&onto) {
+                                Ordering::Equal => None,
+                                Ordering::Less => Some(onto - 1),
+                                Ordering::Greater => Some(onto),
+                            }
                         {
                             on_reorder(drag.index, to, window, cx);
                         }
@@ -1311,7 +1297,10 @@ impl RenderOnce for Tabs {
                                     let key = measure_key.clone();
                                     move |bounds, _, cx| {
                                         cx.default_global::<TabsMeasurements>()
-                                            .record_container(&key, bounds.size.width);
+                                            .strips
+                                            .entry(key.clone())
+                                            .or_default()
+                                            .container_width = bounds.size.width;
                                         *root_bounds.borrow_mut() = Some(bounds);
                                     }
                                 },
@@ -1335,7 +1324,10 @@ impl RenderOnce for Tabs {
                                         let key = measure_key;
                                         move |bounds, _, cx| {
                                             cx.default_global::<TabsMeasurements>()
-                                                .record_trigger(&key, bounds.size.width);
+                                                .strips
+                                                .entry(key.clone())
+                                                .or_default()
+                                                .trigger_width = Some(bounds.size.width);
                                         }
                                     },
                                     |_, _, _, _| {},

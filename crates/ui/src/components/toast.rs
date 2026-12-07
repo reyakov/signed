@@ -146,7 +146,20 @@ impl Toasts {
         let duration = toast.duration;
 
         if let Some(previous) = self.current.take() {
-            self.start_exit(previous, cx);
+            self.exiting = Some(previous);
+            cx.notify();
+
+            let fade = cx.theme().motion.overlay;
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(fade).await;
+                this.update(cx, |toasts, cx| {
+                    if toasts.exiting.take().is_some() {
+                        cx.notify();
+                    }
+                })
+                .log_err();
+            });
+            self.fade_task.replace(task);
         }
 
         self.current = Some(ToastEntry { id, toast });
@@ -170,37 +183,33 @@ impl Toasts {
     /// Dismisses one toast by id.
     pub fn dismiss(&mut self, id: usize, cx: &mut Context<Self>) {
         if self.exiting.as_ref().is_some_and(|entry| entry.id == id) {
-            self.finish_exit(cx);
+            if self.exiting.take().is_some() {
+                cx.notify();
+            }
             return;
         }
+
         if let Some(entry) = self.current.take_if(|entry| entry.id == id) {
-            self.start_exit(entry, cx);
+            self.exiting = Some(entry);
+            cx.notify();
+
+            let fade = cx.theme().motion.overlay;
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(fade).await;
+                this.update(cx, |toasts, cx| {
+                    if toasts.exiting.take().is_some() {
+                        cx.notify();
+                    }
+                })
+                .log_err();
+            });
+            self.fade_task.replace(task);
         }
     }
 
     /// The toast now showing, if any.
     pub fn current(&self) -> Option<&ToastEntry> {
         self.current.as_ref()
-    }
-
-    /// Moves a toast into the fade-out phase.
-    fn start_exit(&mut self, entry: ToastEntry, cx: &mut Context<Self>) {
-        self.exiting = Some(entry);
-        cx.notify();
-
-        let fade = cx.theme().motion.overlay;
-        let task = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(fade).await;
-            this.update(cx, |toasts, cx| toasts.finish_exit(cx))
-                .log_err();
-        });
-        self.fade_task.replace(task);
-    }
-
-    fn finish_exit(&mut self, cx: &mut Context<Self>) {
-        if self.exiting.take().is_some() {
-            cx.notify();
-        }
     }
 }
 

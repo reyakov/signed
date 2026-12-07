@@ -15,16 +15,24 @@ fn signed(author: &Keys, kind: Kind, tags: Vec<Tag>, created_at: u64) -> Event {
         .expect("signed event")
 }
 
+fn tag(fields: &[&str]) -> Tag {
+    Tags::parse([fields])
+        .expect("valid tag")
+        .into_iter()
+        .next()
+        .expect("valid tag")
+}
+
 fn e_tag(event: &Event) -> Tag {
-    Tag::parse(["e", &event.id.to_hex()]).expect("valid e tag")
+    tag(&["e", &event.id.to_hex()])
 }
 
 fn marked_e_tag(event: &Event, marker: &str) -> Tag {
-    Tag::parse(["e", &event.id.to_hex(), "wss://relay.example.com", marker]).expect("valid e tag")
+    tag(&["e", &event.id.to_hex(), "wss://relay.example.com", marker])
 }
 
 fn uppercase_e_tag(event: &Event) -> Tag {
-    Tag::parse(["E", &event.id.to_hex()]).expect("valid E tag")
+    tag(&["E", &event.id.to_hex()])
 }
 
 fn lookup(events: &[Event]) -> impl Fn(EventId) -> Option<Event> + '_ {
@@ -36,12 +44,7 @@ fn issue(author: &Keys, at: u64) -> Event {
 }
 
 fn titled_issue(author: &Keys, title: &str, at: u64) -> Event {
-    signed(
-        author,
-        Kind::GitIssue,
-        vec![Tag::parse(["subject", title]).expect("valid subject tag")],
-        at,
-    )
+    signed(author, Kind::GitIssue, vec![tag(&["subject", title])], at)
 }
 
 #[test]
@@ -51,19 +54,13 @@ fn group_merges_own_events_into_the_matching_thread() {
     let mine = signed(
         &me,
         Kind::Comment,
-        vec![
-            uppercase_e_tag(&issue),
-            Tag::parse(["K", "1621"]).expect("K tag"),
-        ],
+        vec![uppercase_e_tag(&issue), tag(&["K", "1621"])],
         150,
     );
     let reply = signed(
         &keys(2),
         Kind::Comment,
-        vec![
-            uppercase_e_tag(&issue),
-            Tag::parse(["K", "1621"]).expect("K tag"),
-        ],
+        vec![uppercase_e_tag(&issue), tag(&["K", "1621"])],
         200,
     );
 
@@ -105,10 +102,7 @@ fn comment_resolves_to_its_uppercase_root() {
     let comment = signed(
         &keys(2),
         Kind::Comment,
-        vec![
-            uppercase_e_tag(&issue),
-            Tag::parse(["K", "1621"]).expect("valid K tag"),
-        ],
+        vec![uppercase_e_tag(&issue), tag(&["K", "1621"])],
         200,
     );
     let events = [issue.clone(), comment.clone()];

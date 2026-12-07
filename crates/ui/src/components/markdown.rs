@@ -174,17 +174,17 @@ pub enum MarkdownBlock {
 }
 
 impl MarkdownBlock {
-    /// Hashes the block so element ids track content, not list position.
-    fn content_hash(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        self.hash(&mut hasher);
-        hasher.finish()
-    }
-
     /// The block's selectable text units, in render order.
     fn block_text_units(&self) -> Vec<String> {
         match self {
-            MarkdownBlock::Heading { spans, .. } => vec![spans_text_of(spans)],
+            MarkdownBlock::Heading { spans, .. } => {
+                vec![
+                    spans
+                        .iter()
+                        .map(|span| span.text.as_ref())
+                        .collect::<String>(),
+                ]
+            }
             MarkdownBlock::Paragraph { items, .. } | MarkdownBlock::ListItem { items, .. } => {
                 // One unit per image-separated text segment; images render no text.
                 let mut units: Vec<String> = Vec::new();
@@ -209,7 +209,12 @@ impl MarkdownBlock {
                 .rows
                 .iter()
                 .flat_map(|row| row.cells.iter())
-                .map(|cell| spans_text_of(&cell.spans))
+                .map(|cell| {
+                    cell.spans
+                        .iter()
+                        .map(|span| span.text.as_ref())
+                        .collect::<String>()
+                })
                 .collect(),
             MarkdownBlock::Image { .. } | MarkdownBlock::ThematicBreak { .. } => Vec::new(),
         }
@@ -225,19 +230,35 @@ impl MarkdownBlock {
                 spans: _,
                 indent,
                 quote,
-            } => heading_row(
-                *level,
-                ctx.prepared.first().unwrap_or(&PreparedText::default()),
-                *indent,
-                *quote,
-                if block_index == 0 {
+            } => {
+                let level = *level;
+                let indent = *indent;
+                let quote = *quote;
+                let top = if block_index == 0 {
                     Rems::ZERO
                 } else {
                     rems(0.375)
-                },
-                ctx,
-                cx,
-            ),
+                };
+                indented_frame(
+                    indent,
+                    block_frame(quote, top, rems(0.75), ctx.block_id, cx)
+                        .map(|frame| match level {
+                            MarkdownHeading::H1 => frame.text_2xl().font_semibold(),
+                            MarkdownHeading::H2 => frame.text_xl().font_semibold(),
+                            MarkdownHeading::H3 => frame.text_base().font_semibold(),
+                            MarkdownHeading::H4 | MarkdownHeading::H5 | MarkdownHeading::H6 => {
+                                frame.text_base().font_semibold()
+                            }
+                        })
+                        .child(text_child(
+                            ctx.prepared.first().unwrap_or(&PreparedText::default()),
+                            ctx.block_id,
+                            ctx.piece_context(0),
+                            cx,
+                        )),
+                )
+                .into_any_element()
+            }
             MarkdownBlock::Paragraph {
                 items,
                 indent,
@@ -254,7 +275,22 @@ impl MarkdownBlock {
                 alt,
                 indent,
                 quote,
-            } => image_row(source, alt, *indent, *quote, ctx, cx),
+            } => {
+                let theme = cx.theme();
+                indented_frame(
+                    *indent,
+                    block_frame(*quote, Rems::ZERO, rems(0.75), ctx.block_id, cx).child(
+                        img(source.clone())
+                            .max_h(rems(14.0))
+                            .max_w_full()
+                            .rounded(theme.radius.control)
+                            .overflow_hidden(),
+                    ),
+                )
+                .id((ctx.block_id.clone(), "image"))
+                .when(!alt.is_empty(), |frame| frame.aria_label(alt.clone()))
+                .into_any_element()
+            }
             MarkdownBlock::Code {
                 language,
                 lines,
@@ -262,7 +298,15 @@ impl MarkdownBlock {
                 indent,
                 quote,
             } => code_row(lines, text, language.as_ref(), *indent, *quote, ctx, cx),
-            MarkdownBlock::ThematicBreak { indent, quote } => rule_row(*indent, *quote, ctx, cx),
+            MarkdownBlock::ThematicBreak { indent, quote } => {
+                let theme = cx.theme();
+                indented_frame(
+                    *indent,
+                    block_frame(*quote, Rems::ZERO, rems(0.75), ctx.block_id, cx)
+                        .child(div().h_px().w_full().bg(theme.colors.border)),
+                )
+                .into_any_element()
+            }
             MarkdownBlock::Table {
                 table,
                 indent,
@@ -334,7 +378,31 @@ impl MarkdownViewState {
         let id = id.into();
         let source = source.into();
         let blocks = parse(&source, true);
-        let block_ids = Self::stable_block_ids(&id, &blocks);
+
+        let block_ids = {
+            let id = &id;
+            let blocks = &blocks;
+            let mut ids = Vec::with_capacity(blocks.len());
+            let mut occurrences = HashMap::with_capacity(blocks.len());
+
+            for block in blocks {
+                let hash = {
+                    let mut hasher = DefaultHasher::new();
+                    block.hash(&mut hasher);
+                    hasher.finish()
+                };
+
+                let occurrence = *occurrences
+                    .entry(hash)
+                    .and_modify(|count| *count += 1)
+                    .or_insert(0);
+
+                ids.push(ElementId::from(format!("{id}-block-{hash:x}-{occurrence}")));
+            }
+
+            ids
+        };
+
         let doc = std::rc::Rc::new(text_document(&blocks));
         let prepared = std::rc::Rc::new(prepared_blocks(&blocks));
         let count = blocks.len();
@@ -358,7 +426,39 @@ impl MarkdownViewState {
     /// Renders fenced code blocks without the code view's highlighting.
     pub fn plain_code(mut self) -> Self {
         self.highlight_code = false;
-        self.reparse();
+        let blocks = parse(&self.source, self.highlight_code);
+        let block_ids = {
+            let id = &self.id;
+            let blocks = &blocks;
+
+            let mut ids = Vec::with_capacity(blocks.len());
+            let mut occurrences = HashMap::with_capacity(blocks.len());
+
+            for block in blocks {
+                let hash = {
+                    let mut hasher = DefaultHasher::new();
+                    block.hash(&mut hasher);
+                    hasher.finish()
+                };
+                let occurrence = *occurrences
+                    .entry(hash)
+                    .and_modify(|count| *count += 1)
+                    .or_insert(0);
+
+                ids.push(ElementId::from(format!("{id}-block-{hash:x}-{occurrence}")));
+            }
+
+            ids
+        };
+
+        self.doc = std::rc::Rc::new(text_document(&blocks));
+        self.prepared = std::rc::Rc::new(prepared_blocks(&blocks));
+        self.blocks = blocks;
+        self.block_ids = block_ids;
+        self.selection = None;
+        self.selecting = false;
+        self.handle.reset(self.blocks.len());
+        self.handle.scroll_to_reveal_item(0);
         self
     }
 
@@ -372,13 +472,29 @@ impl MarkdownViewState {
             return;
         }
         self.source = source;
-        self.reparse();
-        cx.notify();
-    }
-
-    fn reparse(&mut self) {
         let blocks = parse(&self.source, self.highlight_code);
-        let block_ids = Self::stable_block_ids(&self.id, &blocks);
+        let block_ids = {
+            let id = &self.id;
+            let blocks = &blocks;
+            let mut ids = Vec::with_capacity(blocks.len());
+            let mut occurrences = HashMap::with_capacity(blocks.len());
+
+            for block in blocks {
+                let hash = {
+                    let mut hasher = DefaultHasher::new();
+                    block.hash(&mut hasher);
+                    hasher.finish()
+                };
+                let occurrence = *occurrences
+                    .entry(hash)
+                    .and_modify(|count| *count += 1)
+                    .or_insert(0);
+
+                ids.push(ElementId::from(format!("{id}-block-{hash:x}-{occurrence}")));
+            }
+
+            ids
+        };
 
         self.doc = std::rc::Rc::new(text_document(&blocks));
         self.prepared = std::rc::Rc::new(prepared_blocks(&blocks));
@@ -388,24 +504,7 @@ impl MarkdownViewState {
         self.selecting = false;
         self.handle.reset(self.blocks.len());
         self.handle.scroll_to_reveal_item(0);
-    }
-
-    /// Ids built from the block's content hash plus an ordinal among blocks of equal content.
-    fn stable_block_ids(id: &ElementId, blocks: &[MarkdownBlock]) -> Vec<ElementId> {
-        let mut ids = Vec::with_capacity(blocks.len());
-        let mut occurrences = HashMap::with_capacity(blocks.len());
-
-        for block in blocks {
-            let hash = block.content_hash();
-            let occurrence = *occurrences
-                .entry(hash)
-                .and_modify(|count| *count += 1)
-                .or_insert(0);
-
-            ids.push(ElementId::from(format!("{id}-block-{hash:x}-{occurrence}")));
-        }
-
-        ids
+        cx.notify();
     }
 
     /// The markdown source the view renders.
@@ -688,10 +787,6 @@ impl InlineBuilder {
         self.styles.push(style);
     }
 
-    fn pop_style(&mut self) {
-        self.styles.pop();
-    }
-
     fn active(&self) -> InlineStyle {
         let mut strong = false;
         let mut emphasis = false;
@@ -830,10 +925,6 @@ fn prepared_blocks(blocks: &[MarkdownBlock]) -> Vec<Vec<PreparedText>> {
         .collect()
 }
 
-fn spans_text_of(spans: &[InlineSpan]) -> String {
-    spans.iter().map(|span| span.text.as_ref()).collect()
-}
-
 /// Enumerates the selectable text pieces of `blocks`, in render order.
 fn text_document(blocks: &[MarkdownBlock]) -> TextDocument {
     let mut pieces = Vec::new();
@@ -883,17 +974,6 @@ fn options() -> Options {
     options
 }
 
-fn heading(level: HeadingLevel) -> MarkdownHeading {
-    match level {
-        HeadingLevel::H1 => MarkdownHeading::H1,
-        HeadingLevel::H2 => MarkdownHeading::H2,
-        HeadingLevel::H3 => MarkdownHeading::H3,
-        HeadingLevel::H4 => MarkdownHeading::H4,
-        HeadingLevel::H5 => MarkdownHeading::H5,
-        HeadingLevel::H6 => MarkdownHeading::H6,
-    }
-}
-
 /// Parses `source` into blocks.
 fn parse(source: &str, highlight_code: bool) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
@@ -936,7 +1016,14 @@ fn parse(source: &str, highlight_code: bool) -> Vec<MarkdownBlock> {
                     inline = InlineBuilder::default();
                     inline_items = Vec::new();
                     blocks.push(MarkdownBlock::Heading {
-                        level: heading(level),
+                        level: match level {
+                            HeadingLevel::H1 => MarkdownHeading::H1,
+                            HeadingLevel::H2 => MarkdownHeading::H2,
+                            HeadingLevel::H3 => MarkdownHeading::H3,
+                            HeadingLevel::H4 => MarkdownHeading::H4,
+                            HeadingLevel::H5 => MarkdownHeading::H5,
+                            HeadingLevel::H6 => MarkdownHeading::H6,
+                        },
                         spans: Vec::new(),
                         indent: lists.len(),
                         quote: quote_depth > 0,
@@ -1149,7 +1236,7 @@ fn parse(source: &str, highlight_code: bool) -> Vec<MarkdownBlock> {
                     }
                 }
                 TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link => {
-                    inline.pop_style()
+                    inline.styles.pop();
                 }
                 _ => {}
             },
@@ -1168,7 +1255,7 @@ fn parse(source: &str, highlight_code: bool) -> Vec<MarkdownBlock> {
                 } else {
                     inline.push_style(Some(InlineStyle::Code));
                     inline.push_text(&text);
-                    inline.pop_style();
+                    inline.styles.pop();
                 }
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -1329,32 +1416,6 @@ fn indented_frame(indent: usize, frame: Div) -> Div {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn heading_row(
-    level: MarkdownHeading,
-    prepared: &PreparedText,
-    indent: usize,
-    quote: bool,
-    top: Rems,
-    ctx: &BlockContext,
-    cx: &App,
-) -> AnyElement {
-    indented_frame(
-        indent,
-        block_frame(quote, top, rems(0.75), ctx.block_id, cx)
-            .map(|frame| match level {
-                MarkdownHeading::H1 => frame.text_2xl().font_semibold(),
-                MarkdownHeading::H2 => frame.text_xl().font_semibold(),
-                MarkdownHeading::H3 => frame.text_base().font_semibold(),
-                MarkdownHeading::H4 | MarkdownHeading::H5 | MarkdownHeading::H6 => {
-                    frame.text_base().font_semibold()
-                }
-            })
-            .child(text_child(prepared, ctx.block_id, ctx.piece_context(0), cx)),
-    )
-    .into_any_element()
-}
-
 fn text_row(
     items: &[InlineItem],
     indent: usize,
@@ -1397,7 +1458,28 @@ fn text_row(
                                         .child(SharedString::from(format!("{number}.")))
                                         .into_any_element(),
                                     ListMarker::Task(checked) => {
-                                        task_toggle(checked, InlineItem::text_of(items), ctx)
+                                        let block_index = ctx.block_index;
+                                        Checkbox::new((ctx.block_id.clone(), "task"))
+                                            .debug_selector(move || {
+                                                format!("task-toggle-{block_index}")
+                                            })
+                                            .checked(checked)
+                                            .with_size(Size::Small)
+                                            .accessibility_label({
+                                                let text = items
+                                                    .iter()
+                                                    .filter_map(|item| match item {
+                                                        InlineItem::Text(span) => {
+                                                            Some(span.text.as_ref())
+                                                        }
+                                                        InlineItem::Image { .. } => None,
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("");
+                                                SharedString::from(text)
+                                            })
+                                            .disabled(true)
+                                            .into_any_element()
                                     }
                                 }),
                         )
@@ -1413,33 +1495,6 @@ fn text_row(
         }),
     )
     .into_any_element()
-}
-
-/// The task marker: a checkbox that renders the state without toggling.
-fn task_toggle(checked: bool, label: SharedString, ctx: &BlockContext) -> AnyElement {
-    let block_index = ctx.block_index;
-    Checkbox::new((ctx.block_id.clone(), "task"))
-        .debug_selector(move || format!("task-toggle-{block_index}"))
-        .checked(checked)
-        .with_size(Size::Small)
-        .accessibility_label(label)
-        .disabled(true)
-        .into_any_element()
-}
-
-impl InlineItem {
-    /// The items' plain text, for the checkbox's accessibility label.
-    fn text_of(items: &[Self]) -> SharedString {
-        let text = items
-            .iter()
-            .filter_map(|item| match item {
-                InlineItem::Text(span) => Some(span.text.as_ref()),
-                InlineItem::Image { .. } => None,
-            })
-            .collect::<Vec<_>>()
-            .join("");
-        SharedString::from(text)
-    }
 }
 
 /// Builds a paragraph's content.
@@ -1473,7 +1528,10 @@ fn paragraph_child(items: &[InlineItem], ctx: &BlockContext, cx: &App) -> AnyEle
                     if let Some(unit) = units.next() {
                         flow = flow.child(text_child(
                             unit,
-                            &text_segment_id(ctx.block_id, segment_index),
+                            &ElementId::from(SharedString::from(format!(
+                                "{}-text-{segment_index}",
+                                ctx.block_id
+                            ))),
                             ctx.piece_context(segment_index),
                             cx,
                         ));
@@ -1494,43 +1552,16 @@ fn paragraph_child(items: &[InlineItem], ctx: &BlockContext, cx: &App) -> AnyEle
     if segment && let Some(unit) = units.next() {
         flow = flow.child(text_child(
             unit,
-            &text_segment_id(ctx.block_id, segment_index),
+            &ElementId::from(SharedString::from(format!(
+                "{}-text-{segment_index}",
+                ctx.block_id
+            ))),
             ctx.piece_context(segment_index),
             cx,
         ));
     }
 
     flow.into_any_element()
-}
-
-/// A standalone image block, capped in height.
-fn image_row(
-    source: &SharedString,
-    alt: &SharedString,
-    indent: usize,
-    quote: bool,
-    ctx: &BlockContext,
-    cx: &App,
-) -> AnyElement {
-    let theme = cx.theme();
-    indented_frame(
-        indent,
-        block_frame(quote, Rems::ZERO, rems(0.75), ctx.block_id, cx).child(
-            img(source.clone())
-                .max_h(rems(14.0))
-                .max_w_full()
-                .rounded(theme.radius.control)
-                .overflow_hidden(),
-        ),
-    )
-    .id((ctx.block_id.clone(), "image"))
-    .when(!alt.is_empty(), |frame| frame.aria_label(alt.clone()))
-    .into_any_element()
-}
-
-/// The element id of one text segment of a paragraph with images.
-fn text_segment_id(id: &ElementId, segment_index: usize) -> ElementId {
-    ElementId::from(SharedString::from(format!("{id}-text-{segment_index}")))
 }
 
 fn code_row(
@@ -1604,16 +1635,6 @@ fn code_row(
                     )
                 })),
         ),
-    )
-    .into_any_element()
-}
-
-fn rule_row(indent: usize, quote: bool, ctx: &BlockContext, cx: &App) -> AnyElement {
-    let theme = cx.theme();
-    indented_frame(
-        indent,
-        block_frame(quote, Rems::ZERO, rems(0.75), ctx.block_id, cx)
-            .child(div().h_px().w_full().bg(theme.colors.border)),
     )
     .into_any_element()
 }

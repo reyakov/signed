@@ -76,14 +76,6 @@ impl ResizableState {
         cx.notify();
     }
 
-    /// Records the group's measured extent, notifying only when it changes.
-    fn set_measured(&mut self, extent: Pixels, cx: &mut Context<Self>) {
-        if self.measured != Some(extent) {
-            self.measured = Some(extent);
-            cx.notify();
-        }
-    }
-
     /// The equal split of an extent, or the default pane size unmeasured.
     fn equal_split(extent: Option<Pixels>, pane_count: usize) -> Pixels {
         match extent {
@@ -120,8 +112,8 @@ impl ResizableState {
         };
 
         let pane_count = mins.len();
-
         let previous = self.pane_size(ix, pane_count, None);
+
         let mut size = previous + delta;
         size = size.max(floor);
 
@@ -132,8 +124,8 @@ impl ResizableState {
                 .filter(|(j, _)| *j != ix)
                 .fold(px(0.), |sum, (_, min)| sum + *min);
             let ceiling = extent - floors;
-            // When the window is smaller than the other panes' floors, keep
-            // the floor rather than shrinking this pane below it.
+            // When the window is smaller than the other panes' floors,
+            // keep the floor rather than shrinking this pane below it.
             size = size.min(ceiling.max(floor));
         }
 
@@ -150,22 +142,6 @@ impl ResizableState {
         // A drag clamped at its floor or ceiling lands here on every mouse move,
         // only a change to the rendered size is worth a frame.
         if size != previous {
-            cx.notify();
-        }
-    }
-
-    /// Restores pane `ix` to the equal split, as a double-click does.
-    fn reset_pane(&mut self, ix: usize, pane_count: usize, cx: &mut Context<Self>) {
-        let split = Self::equal_split(self.measured, pane_count);
-
-        while self.sizes.len() <= ix {
-            self.sizes.push(split);
-        }
-
-        self.opening = None;
-
-        if self.sizes[ix] != split {
-            self.sizes[ix] = split;
             cx.notify();
         }
     }
@@ -313,7 +289,21 @@ impl RenderOnce for Resizable {
                             let state = state.clone();
                             let mins = mins.clone();
                             move |_, cx| {
-                                state.update(cx, |state, cx| state.reset_pane(ix, mins.len(), cx));
+                                state.update(cx, |state, cx| {
+                                    let split =
+                                        ResizableState::equal_split(state.measured, mins.len());
+
+                                    while state.sizes.len() <= ix {
+                                        state.sizes.push(split);
+                                    }
+
+                                    state.opening = None;
+
+                                    if state.sizes[ix] != split {
+                                        state.sizes[ix] = split;
+                                        cx.notify();
+                                    }
+                                });
                             }
                         })
                         .into_any_element()
@@ -355,7 +345,10 @@ impl RenderOnce for Resizable {
                                     Axis::Horizontal => bounds.size.width,
                                 };
                                 state.update(cx, |state, cx| {
-                                    state.set_measured(extent, cx);
+                                    if state.measured != Some(extent) {
+                                        state.measured = Some(extent);
+                                        cx.notify();
+                                    }
                                 });
                             }
                         },

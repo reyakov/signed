@@ -283,8 +283,8 @@ impl PixelRng {
 
         for row in MARGIN..GRID_SIZE - MARGIN {
             for col in MARGIN..GRID_SIZE / 2 {
-                if self.chance(FILL_PROBABILITY) {
-                    let shade = self.chance(SHADE_PROBABILITY);
+                if self.next() as f32 / (u64::MAX as f32) < FILL_PROBABILITY {
+                    let shade = self.next() as f32 / (u64::MAX as f32) < SHADE_PROBABILITY;
                     set_cell(&mut pattern, row, col, if shade { 2 } else { 1 });
                     filled += 1;
                 }
@@ -321,9 +321,5 @@ impl PixelRng {
         x ^= x >> 27;
         self.0 = x;
         x.wrapping_mul(0x2545_f491_4f6c_dd1d)
-    }
-
-    fn chance(&mut self, probability: f32) -> bool {
-        self.next() as f32 / (u64::MAX as f32) < probability
     }
 }

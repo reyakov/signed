@@ -170,37 +170,45 @@ impl TitlebarView {
             };
 
             CommandPaletteState::new(
-                CommandPalette::new("command-palette", Self::palette_commands(), matcher)
-                    .on_execute(move |command, window, cx| match command.id.as_ref() {
-                        "create-repo" => {
-                            log_dropped(weak.update(cx, |this, cx| this.open_create(window, cx)));
-                        }
-                        "rescan-repos" => {
-                            let local_repos = LocalReposStore::global(cx);
-                            local_repos.update(cx, |store, cx| store.rescan(cx));
-                        }
-                        "open-settings" => {
-                            log_dropped(weak.update(cx, |this, cx| this.open_settings(cx)));
-                        }
-                        "exit" => {
-                            log_dropped(weak.update(cx, |this, cx| this.open_exit(cx)));
-                        }
-                        _ => {}
-                    }),
+                CommandPalette::new(
+                    "command-palette",
+                    vec![
+                        Command::new("create-repo", "Create repository")
+                            .icon(Icon::named(IconRole::Plus)),
+                        Command::new("rescan-repos", "Rescan for local repositories")
+                            .icon(Icon::named(IconRole::Refresh)),
+                        Command::new("open-settings", "Settings")
+                            .icon(Icon::named(IconRole::Settings)),
+                        Command::new("exit", "Exit"),
+                    ],
+                    matcher,
+                )
+                .on_execute(move |command, window, cx| match command.id.as_ref() {
+                    "create-repo" => {
+                        log_dropped(weak.update(cx, |this, cx| this.open_create(window, cx)));
+                    }
+                    "rescan-repos" => {
+                        let local_repos = LocalReposStore::global(cx);
+                        local_repos.update(cx, |store, cx| store.rescan(cx));
+                    }
+                    "open-settings" => {
+                        log_dropped(weak.update(cx, |_this, cx| {
+                            let dialog = SettingsDialog::new(cx);
+                            cx.open_dialog(dialog);
+                        }));
+                    }
+                    "exit" => {
+                        log_dropped(weak.update(cx, |_this, cx| {
+                            let dialog = ExitDialog::new(cx);
+                            cx.open_dialog(dialog);
+                        }));
+                    }
+                    _ => {}
+                }),
                 window,
                 cx,
             )
         })
-    }
-
-    fn palette_commands() -> Vec<Command> {
-        vec![
-            Command::new("create-repo", "Create repository").icon(Icon::named(IconRole::Plus)),
-            Command::new("rescan-repos", "Rescan for local repositories")
-                .icon(Icon::named(IconRole::Refresh)),
-            Command::new("open-settings", "Settings").icon(Icon::named(IconRole::Settings)),
-            Command::new("exit", "Exit"),
-        ]
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
@@ -312,16 +320,6 @@ impl TitlebarView {
             switcher.close(cx);
         });
         self.open_create(window, cx);
-    }
-
-    fn open_settings(&mut self, cx: &mut Context<Self>) {
-        let dialog = SettingsDialog::new(cx);
-        cx.open_dialog(dialog);
-    }
-
-    fn open_exit(&mut self, cx: &mut Context<Self>) {
-        let dialog = ExitDialog::new(cx);
-        cx.open_dialog(dialog);
     }
 
     pub(crate) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -472,14 +470,20 @@ impl TitlebarView {
                     MenuItem::new("Settings").handler({
                         let weak = weak.clone();
                         move |_, cx| {
-                            log_dropped(weak.update(cx, |this, cx| this.open_settings(cx)));
+                            log_dropped(weak.update(cx, |_this, cx| {
+                                let dialog = SettingsDialog::new(cx);
+                                cx.open_dialog(dialog);
+                            }));
                         }
                     }),
                     MenuItem::separator(),
                     MenuItem::new("Exit").destructive(true).handler({
                         let weak = weak.clone();
                         move |_, cx| {
-                            log_dropped(weak.update(cx, |this, cx| this.open_exit(cx)));
+                            log_dropped(weak.update(cx, |_this, cx| {
+                                let dialog = ExitDialog::new(cx);
+                                cx.open_dialog(dialog);
+                            }));
                         }
                     }),
                 ]

@@ -35,7 +35,14 @@ impl GitCache {
         self.root.join(addr.public_key().to_hex()).join(format!(
             "{}-{}",
             Self::sanitize_path_component(identifier),
-            Self::identifier_suffix(identifier),
+            {
+                let mut hash: u64 = 0xcbf29ce484222325;
+                for byte in identifier.as_bytes() {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+                format!("{hash:016x}")
+            },
         ))
     }
 
@@ -106,16 +113,6 @@ impl GitCache {
         }
 
         sanitized
-    }
-
-    /// Distinct identifiers can sanitize alike, and an empty one is the owner directory.
-    fn identifier_suffix(id: &str) -> String {
-        let mut hash: u64 = 0xcbf29ce484222325;
-        for byte in id.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x100000001b3);
-        }
-        format!("{hash:016x}")
     }
 
     /// Returns the `owner/identifier` namespace used for fork checkouts.

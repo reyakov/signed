@@ -48,14 +48,27 @@ impl RootContext for App {
 
     fn open_palette(&mut self, view: impl Into<AnyView>) {
         if let Some(root) = Root::global(self) {
-            root.update(self, |root, cx| root.mount_palette(view, cx));
+            root.update(self, |root, cx| {
+                root.palette = Some(view.into());
+                cx.notify();
+            });
         }
     }
 
     fn open_dialog(&mut self, view: impl Into<AnyView>) {
         if let Some(root) = Root::global(self) {
             root.update(self, |root, cx| {
-                root.mount_dialog(view, cx);
+                let view = view.into();
+                if let Some(existing) = root
+                    .dialogs
+                    .iter_mut()
+                    .find(|dialog| dialog.entity_type() == view.entity_type())
+                {
+                    *existing = view;
+                } else {
+                    root.dialogs.push(view);
+                }
+                cx.notify();
             });
         }
     }
@@ -122,27 +135,6 @@ impl Root {
         self.alerts.clone()
     }
 
-    /// Mounts the command palette view above the content.
-    fn mount_palette(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
-        self.palette = Some(view.into());
-        cx.notify();
-    }
-
-    /// Mounts a dialog view above the content, replacing an open dialog of the same view type.
-    fn mount_dialog(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
-        let view = view.into();
-        if let Some(existing) = self
-            .dialogs
-            .iter_mut()
-            .find(|dialog| dialog.entity_type() == view.entity_type())
-        {
-            *existing = view;
-        } else {
-            self.dialogs.push(view);
-        }
-        cx.notify();
-    }
-
     /// Paints the app background with the translucent material fill.
     pub fn transparent(mut self, transparent: bool) -> Self {
         self.transparent = transparent;
@@ -171,7 +163,24 @@ impl Root {
         let border = cx.theme().colors.border;
         let radius = cx.theme().radius.overlay;
 
-        let shadow = Self::frame_shadow(cx, window.is_window_active());
+        let shadow: Vec<BoxShadow> = {
+            let opacity = if window.is_window_active() {
+                1.0
+            } else {
+                INACTIVE_SHADOW_OPACITY
+            };
+            cx.theme()
+                .elevations
+                .dialog
+                .shadows()
+                .iter()
+                .map(|shadow| {
+                    let mut dimmed = shadow.clone();
+                    dimmed.color.a *= opacity;
+                    dimmed
+                })
+                .collect()
+        };
         window.set_client_inset(inset);
 
         div()
@@ -196,9 +205,22 @@ impl Root {
             .when(!tiling.right, |this| this.pr(inset))
             .on_mouse_down(MouseButton::Left, move |event, window, _| {
                 let size = window.window_bounds().get_bounds().size;
-                if let Some(edge) = Self::resize_edge(event.position, inset, size)
-                    .filter(|edge| Self::live(*edge, tiling))
-                {
+                if let Some(edge) = Self::resize_edge(event.position, inset, size).filter(|edge| {
+                    let (top, bottom, left, right) = match *edge {
+                        ResizeEdge::Top => (true, false, false, false),
+                        ResizeEdge::Bottom => (false, true, false, false),
+                        ResizeEdge::Left => (false, false, true, false),
+                        ResizeEdge::Right => (false, false, false, true),
+                        ResizeEdge::TopLeft => (true, false, true, false),
+                        ResizeEdge::TopRight => (true, false, false, true),
+                        ResizeEdge::BottomLeft => (false, true, true, false),
+                        ResizeEdge::BottomRight => (false, true, false, true),
+                    };
+                    !(top && tiling.top
+                        || bottom && tiling.bottom
+                        || left && tiling.left
+                        || right && tiling.right)
+                }) {
                     window.start_window_resize(edge);
                 }
             })
@@ -226,22 +248,6 @@ impl Root {
                     .when(!tiling.is_tiled(), |surface| surface.shadow(shadow))
                     .child(child),
             )
-    }
-
-    /// The dialog elevation's shadow, dimmed while the window is inactive.
-    fn frame_shadow(cx: &App, active: bool) -> Vec<BoxShadow> {
-        let opacity = if active { 1.0 } else { INACTIVE_SHADOW_OPACITY };
-        cx.theme()
-            .elevations
-            .dialog
-            .shadows()
-            .iter()
-            .map(|shadow| {
-                let mut dimmed = shadow.clone();
-                dimmed.color.a *= opacity;
-                dimmed
-            })
-            .collect()
     }
 
     /// Which edge a press at `pos` resizes, or `None` for a press on the content.
@@ -292,30 +298,26 @@ impl Root {
             (ResizeEdge::Right, band(far_x, inset, inset, span_y)),
         ]
         .map(|(edge, band)| {
+            let (top, bottom, left, right) = match edge {
+                ResizeEdge::Top => (true, false, false, false),
+                ResizeEdge::Bottom => (false, true, false, false),
+                ResizeEdge::Left => (false, false, true, false),
+                ResizeEdge::Right => (false, false, false, true),
+                ResizeEdge::TopLeft => (true, false, true, false),
+                ResizeEdge::TopRight => (true, false, false, true),
+                ResizeEdge::BottomLeft => (false, true, true, false),
+                ResizeEdge::BottomRight => (false, true, false, true),
+            };
+            let live = !(top && tiling.top
+                || bottom && tiling.bottom
+                || left && tiling.left
+                || right && tiling.right);
+
             (
                 edge,
-                Self::live(edge, tiling)
-                    .then(|| window.insert_hitbox(band, HitboxBehavior::Normal)),
+                live.then(|| window.insert_hitbox(band, HitboxBehavior::Normal)),
             )
         })
-    }
-
-    /// Whether `edge` resizes: none of the sides it touches is flush.
-    fn live(edge: ResizeEdge, tiling: Tiling) -> bool {
-        let (top, bottom, left, right) = match edge {
-            ResizeEdge::Top => (true, false, false, false),
-            ResizeEdge::Bottom => (false, true, false, false),
-            ResizeEdge::Left => (false, false, true, false),
-            ResizeEdge::Right => (false, false, false, true),
-            ResizeEdge::TopLeft => (true, false, true, false),
-            ResizeEdge::TopRight => (true, false, false, true),
-            ResizeEdge::BottomLeft => (false, true, true, false),
-            ResizeEdge::BottomRight => (false, true, false, true),
-        };
-        !(top && tiling.top
-            || bottom && tiling.bottom
-            || left && tiling.left
-            || right && tiling.right)
     }
 
     /// The pointer an edge shows.

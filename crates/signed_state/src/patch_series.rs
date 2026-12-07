@@ -1,4 +1,4 @@
-use bitcoin_hashes::sha1::Hash as Sha1Hash;
+use nostr::prelude::Sha1Hash;
 use signed_git::PatchParser;
 
 /// NIP-34 suggests patches when each event is under 60kb.

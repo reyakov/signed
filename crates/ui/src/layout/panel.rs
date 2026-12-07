@@ -320,7 +320,9 @@ impl PanelStack {
         cx: &mut Context<Self>,
     ) {
         let id = id.into();
-        self.switch_main(slot, &id);
+        if slot == PanelSlot::Main && self.main.active.as_ref() != Some(&id) {
+            self.split.clear();
+        }
         self.stack_mut(slot).insert(id, view);
         self.forget_divider(cx);
         cx.notify();
@@ -473,7 +475,15 @@ impl PanelStack {
                 .on_change(move |index, _, cx| {
                     change
                         .update(cx, |stack, cx| {
-                            stack.activate_at(PanelSlot::Main, index, cx)
+                            let id = stack
+                                .stack(PanelSlot::Main)
+                                .panels
+                                .get(index)
+                                .map(|(id, _)| id.clone());
+
+                            if let Some(id) = id {
+                                stack.activate(PanelSlot::Main, &id, cx);
+                            }
                         })
                         .log_err();
                 })
@@ -490,36 +500,15 @@ impl PanelStack {
         if self.stack(slot).position(id).is_none() {
             return false;
         }
-        self.switch_main(slot, id);
+
+        if slot == PanelSlot::Main && self.main.active.as_ref() != Some(id) {
+            self.split.clear();
+        }
+
         self.stack_mut(slot).activate(id);
         self.forget_divider(cx);
         cx.notify();
         true
-    }
-
-    /// Shows the panel at `index`.
-    fn activate_at(&mut self, slot: PanelSlot, index: usize, cx: &mut Context<Self>) {
-        let id = self.stack(slot).panels.get(index).map(|(id, _)| id.clone());
-        if let Some(id) = id {
-            self.activate(slot, &id, cx);
-        }
-    }
-
-    /// Shows the slot's shown panel alone, or the split again when it already is.
-    fn toggle_zoom(&mut self, slot: PanelSlot, cx: &mut Context<Self>) {
-        let active = self.stack(slot).active.clone();
-        self.zoomed = if self.is_split_shown() && self.zoomed != active {
-            active
-        } else {
-            None
-        };
-        cx.notify();
-    }
-
-    fn close_active(&mut self, slot: PanelSlot, cx: &mut Context<Self>) {
-        if let Some(index) = self.stack(slot).selected() {
-            self.close_at(slot, index, cx);
-        }
     }
 
     fn close_at(&mut self, slot: PanelSlot, index: usize, cx: &mut Context<Self>) {
@@ -527,19 +516,17 @@ impl PanelStack {
         if !self.stack_mut(slot).remove(index) {
             return;
         }
+
         if slot == PanelSlot::Main && was_shown {
             self.split.clear();
-            self.open_empty_split(cx);
+            if let Some((_, width)) = self.empty.as_ref().and_then(|empty| empty.split.as_ref()) {
+                self.sizes
+                    .update(cx, |state, cx| state.open_pane(*width, false, cx));
+            }
         }
+
         self.forget_divider(cx);
         cx.notify();
-    }
-
-    /// Closes every split panel when `id` is another main panel than the shown one.
-    fn switch_main(&mut self, slot: PanelSlot, id: &SharedString) {
-        if slot == PanelSlot::Main && self.main.active.as_ref() != Some(id) {
-            self.split.clear();
-        }
     }
 
     fn stack(&self, slot: PanelSlot) -> &Stack {
@@ -579,14 +566,6 @@ impl PanelStack {
         self.sizes.update(cx, |state, cx| state.clear(cx));
     }
 
-    /// Opens the empty state's split beside the main pane at the width it was given.
-    fn open_empty_split(&self, cx: &mut Context<Self>) {
-        if let Some((_, width)) = self.empty.as_ref().and_then(|empty| empty.split.as_ref()) {
-            self.sizes
-                .update(cx, |state, cx| state.open_pane(*width, false, cx));
-        }
-    }
-
     /// The split pane's content: the split stack's tabs over its shown panel.
     fn split_pane(&self, cx: &Context<Self>) -> impl IntoElement {
         let selected = self.split.selected().unwrap_or(usize::MAX);
@@ -619,7 +598,15 @@ impl PanelStack {
                         .on_change(move |index, _, cx| {
                             change
                                 .update(cx, |stack, cx| {
-                                    stack.activate_at(PanelSlot::Split, index, cx)
+                                    let id = stack
+                                        .stack(PanelSlot::Split)
+                                        .panels
+                                        .get(index)
+                                        .map(|(id, _)| id.clone());
+
+                                    if let Some(id) = id {
+                                        stack.activate(PanelSlot::Split, &id, cx);
+                                    }
                                 })
                                 .log_err();
                         })
@@ -684,7 +671,16 @@ impl PanelStack {
                         .debug_selector(move || format!("{zoom_prefix}-zoom-{pane}"))
                         .on_click(move |_, _, cx| {
                             change
-                                .update(cx, |stack, cx| stack.toggle_zoom(slot, cx))
+                                .update(cx, |stack, cx| {
+                                    let active = stack.stack(slot).active.clone();
+                                    stack.zoomed =
+                                        if stack.is_split_shown() && stack.zoomed != active {
+                                            active
+                                        } else {
+                                            None
+                                        };
+                                    cx.notify();
+                                })
                                 .log_err();
                         }),
                 )
@@ -700,7 +696,11 @@ impl PanelStack {
                         .debug_selector(move || format!("{close_prefix}-close-{pane}"))
                         .on_click(move |_, _, cx| {
                             close
-                                .update(cx, |stack, cx| stack.close_active(slot, cx))
+                                .update(cx, |stack, cx| {
+                                    if let Some(index) = stack.stack(slot).selected() {
+                                        stack.close_at(slot, index, cx);
+                                    }
+                                })
                                 .log_err();
                         }),
                 ),

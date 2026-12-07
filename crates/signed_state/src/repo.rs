@@ -10,7 +10,6 @@ use nostr_sdk::prelude::*;
 use settings::{EventFetchingStrategy, SettingsStore};
 use signed_core::{Announcement, Deletions, Filters, PullRequest, RepoAddr, RepoStatus, filters};
 use signed_git::{Nip34Binding, Repo, RepoSyncStatus};
-use signed_nostr::Update;
 
 use crate::backend::{Backend, BackendEvent};
 use crate::bootstrap::user_grasp_list_servers;
@@ -82,7 +81,11 @@ impl RepoStore {
     pub fn new(addr: RepoAddr, hint: Option<Announcement>, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         let subscription = Self::subscribe_backend(cx);
-        let checkouts_subscription = Self::subscribe_checkouts(cx);
+        let global = CheckoutsStore::global(cx);
+
+        let checkouts_subscription = cx.observe(&global, |this, _, cx| {
+            this.refresh(cx);
+        });
 
         let announced_relays = hint
             .as_ref()
@@ -136,19 +139,18 @@ impl RepoStore {
         self.loaded = false;
 
         if self._subscriptions.is_empty() {
-            self._subscriptions = vec![Self::subscribe_backend(cx), Self::subscribe_checkouts(cx)];
+            self._subscriptions = vec![
+                Self::subscribe_backend(cx),
+                cx.observe(&CheckoutsStore::global(cx), |this, _, cx| {
+                    this.refresh(cx);
+                }),
+            ];
             self.start_sync_poll(cx);
         }
 
         self.subscribe_remote(cx);
         self.connect_announced_relays(&announcement.relays, cx);
         self.refresh(cx);
-    }
-
-    fn subscribe_checkouts(cx: &mut Context<Self>) -> Subscription {
-        cx.observe(&CheckoutsStore::global(cx), |this, _checkouts, cx| {
-            this.refresh(cx);
-        })
     }
 
     fn subscribe_backend(cx: &mut Context<Self>) -> Subscription {
@@ -161,7 +163,30 @@ impl RepoStore {
                     return;
                 };
 
-                if updates.iter().any(|update| this.affected_by(addr, update)) {
+                if updates.iter().any(|update| {
+                    let deletion =
+                        update.kind == Kind::EventDeletion || update.kind == Kind::RequestToVanish;
+                    let coordinate = update.coordinate.as_ref() == Some(addr.coordinate());
+
+                    let authored =
+                        matches!(update.kind, Kind::GitRepoAnnouncement | Kind::RepoState)
+                            && update.author == addr.public_key();
+
+                    let thread = (update.kind == Kind::Comment
+                        || RepoStatus::from_kind(update.kind).is_some())
+                        && update.references.iter().any(|id| {
+                            this.issues
+                                .iter()
+                                .chain(&this.patches)
+                                .chain(&this.pull_requests)
+                                .any(|event| event.id == *id)
+                                || this.comments_by_root.iter().any(|(root, comments)| {
+                                    *root == *id || comments.iter().any(|event| event.id == *id)
+                                })
+                        });
+
+                    deletion || coordinate || authored || thread
+                }) {
                     this.refresh(cx);
                 }
             }
@@ -169,48 +194,8 @@ impl RepoStore {
         })
     }
 
-    /// Whether an event may change what this repository shows.
-    fn affected_by(&self, addr: &RepoAddr, update: &Update) -> bool {
-        let deletion = update.kind == Kind::EventDeletion || update.kind == Kind::RequestToVanish;
-        let coordinate = update.coordinate.as_ref() == Some(addr.coordinate());
-
-        let authored = matches!(update.kind, Kind::GitRepoAnnouncement | Kind::RepoState)
-            && update.author == addr.public_key();
-
-        let thread = (update.kind == Kind::Comment || RepoStatus::from_kind(update.kind).is_some())
-            && update.references.iter().any(|id| self.knows(*id));
-
-        deletion || coordinate || authored || thread
-    }
-
-    /// Whether `id` is a thread root or a comment this store holds.
-    fn knows(&self, id: EventId) -> bool {
-        self.issues
-            .iter()
-            .chain(&self.patches)
-            .chain(&self.pull_requests)
-            .any(|event| event.id == id)
-            || self
-                .comments_by_root
-                .iter()
-                .any(|(root, comments)| *root == id || comments.iter().any(|event| event.id == id))
-    }
-
     pub fn addr(&self) -> Option<&RepoAddr> {
         self.addr.as_ref()
-    }
-
-    fn repo_filters(addr: &RepoAddr) -> Vec<Filter> {
-        let mut filters = vec![
-            Filter::new()
-                .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
-                .author(addr.public_key())
-                .identifier(addr.identifier()),
-            addr.activity_filter(),
-        ];
-        // Deletion requests must be known before any event is shown.
-        filters.extend(addr.deletion_filters());
-        filters
     }
 
     fn connect_announced_relays(&mut self, relays: &[RelayUrl], cx: &mut Context<Self>) {
@@ -230,38 +215,22 @@ impl RepoStore {
         self.repo_relays.extend(new.iter().cloned());
 
         let backend = Backend::global(cx);
-        let filters = Self::repo_filters(&addr);
+        let filters = {
+            let mut filters = vec![
+                Filter::new()
+                    .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
+                    .author(addr.public_key())
+                    .identifier(addr.identifier()),
+                addr.activity_filter(),
+            ];
+            // Deletion requests must be known before any event is shown.
+            filters.extend(addr.deletion_filters());
+            filters
+        };
 
         backend.update(cx, |backend, cx| {
             backend.connect_repo_relays(new, filters, cx);
         });
-    }
-
-    // NIP-34 events tag the announcement author, which may not be a
-    // maintainer for subordinate forks.
-    fn maintainer_filters(addr: &RepoAddr, maintainers: &[PublicKey]) -> Vec<Filter> {
-        let mut pubkeys = maintainers.to_vec();
-        if !pubkeys.contains(&addr.public_key()) {
-            pubkeys.push(addr.public_key());
-        }
-
-        vec![
-            Filter::new()
-                .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
-                .authors(pubkeys.clone())
-                .identifier(addr.identifier()),
-            Filter::new()
-                .kinds(filters::ACTIVITY_KINDS)
-                .coordinate(addr.coordinate())
-                .pubkeys(pubkeys.clone()),
-            Filter::new()
-                .kinds(filters::ACTIVITY_KINDS)
-                .coordinate(addr.coordinate())
-                .authors(pubkeys.clone()),
-            Filter::new()
-                .kinds([Kind::EventDeletion, Kind::RequestToVanish])
-                .authors(pubkeys),
-        ]
     }
 
     fn sync_maintainer_relays(&mut self, maintainers: &[PublicKey], cx: &mut Context<Self>) {
@@ -284,7 +253,32 @@ impl RepoStore {
         }
         self.synced_maintainers.extend(maintainers.iter().copied());
 
-        let filters = Self::maintainer_filters(&addr, maintainers);
+        let filters = {
+            // NIP-34 events tag the announcement author, which may not be a
+            // maintainer for subordinate forks.
+            let mut pubkeys = maintainers.to_vec();
+            if !pubkeys.contains(&addr.public_key()) {
+                pubkeys.push(addr.public_key());
+            }
+
+            vec![
+                Filter::new()
+                    .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
+                    .authors(pubkeys.clone())
+                    .identifier(addr.identifier()),
+                Filter::new()
+                    .kinds(filters::ACTIVITY_KINDS)
+                    .coordinate(addr.coordinate())
+                    .pubkeys(pubkeys.clone()),
+                Filter::new()
+                    .kinds(filters::ACTIVITY_KINDS)
+                    .coordinate(addr.coordinate())
+                    .authors(pubkeys.clone()),
+                Filter::new()
+                    .kinds([Kind::EventDeletion, Kind::RequestToVanish])
+                    .authors(pubkeys),
+            ]
+        };
         let backend = Backend::global(cx);
 
         backend.update(cx, |backend, cx| {
@@ -300,7 +294,21 @@ impl RepoStore {
         let backend = Backend::global(cx);
 
         backend.update(cx, |backend, cx| {
-            backend.subscribe_bootstrap(Self::repo_filters(&addr), cx);
+            backend.subscribe_bootstrap(
+                {
+                    let mut filters = vec![
+                        Filter::new()
+                            .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
+                            .author(addr.public_key())
+                            .identifier(addr.identifier()),
+                        addr.activity_filter(),
+                    ];
+                    // Deletion requests must be known before any event is shown.
+                    filters.extend(addr.deletion_filters());
+                    filters
+                },
+                cx,
+            );
         });
     }
 
@@ -574,7 +582,10 @@ impl RepoStore {
     }
 
     pub fn status_of(&self, root: &Event) -> RepoStatus {
-        Self::status_in(&self.status_by_root, root)
+        self.status_by_root
+            .get(&root.id)
+            .copied()
+            .unwrap_or(RepoStatus::Open)
     }
 
     pub fn is_author(&self, user: &PublicKey) -> bool {
@@ -631,7 +642,25 @@ impl RepoStore {
             .cloned();
 
         let task = self.publish(
-            Self::comment_builder(root, parent, relay_hint.as_ref(), &addr, content),
+            {
+                let relay_hint = relay_hint.as_ref();
+                let target = |event: &Event| {
+                    CommentTarget::event(
+                        event.id,
+                        event.kind,
+                        Some(event.pubkey),
+                        relay_hint.cloned().map(Cow::Owned),
+                    )
+                };
+
+                let root_target = target(root);
+                let parent_target = parent.map(target).unwrap_or_else(|| root_target.clone());
+
+                CommentBuilder::new(content, parent_target)
+                    .root(root_target)
+                    .into_event_builder()
+                    .tags([Nip01Tag::coordinate(addr.clone().into())])
+            },
             cx,
         );
         self.track_task(task);
@@ -811,13 +840,13 @@ impl RepoStore {
                     current_commit,
                     root_patch_event: Some(root_patch.id),
                     merge_base: merge_base
-                        .and_then(|hex| hex.parse::<bitcoin_hashes::Sha1>().ok()),
+                        .and_then(|hex| hex.parse::<Sha1Hash>().ok()),
                 }
                 .into_event_builder();
 
                 // The `r` EUC tag lets clients subscribe to all PRs of the repository.
                 match this.announcement.as_ref().and_then(|a| a.euc.clone()) {
-                    Some(euc) => builder.tag(Tag::parse(["r", &euc]).expect("valid r tag")),
+                    Some(euc) => builder.tag(["r", euc.as_str()]),
                     None => builder,
                 }
             })?;
@@ -1049,10 +1078,9 @@ impl RepoStore {
                 }
                 .into_event_builder();
 
-                // The `r` EUC tag lets clients subscribe to all PR updates; the
-                // SDK builder omits it.
+                // The `r` EUC tag lets clients subscribe to all PR updates
                 match euc.as_deref() {
-                    Some(euc) => builder.tag(Tag::parse(["r", euc]).expect("valid r tag")),
+                    Some(euc) => builder.tag(["r", euc]),
                     None => builder,
                 }
             };
@@ -1097,16 +1125,11 @@ impl RepoStore {
             return;
         }
 
-        let Ok(root_ref) = Tag::parse(["e", &root.id.to_hex(), "", "root"]) else {
-            return;
-        };
-
-        let builder = EventBuilder::new(status.kind()).tags([
-            root_ref,
-            Tag::public_key(addr.public_key()),
-            Tag::public_key(root.pubkey),
-            Tag::coordinate(addr.clone().into(), None),
-        ]);
+        let builder = EventBuilder::new(status.kind())
+            .tag(["e", &root.id.to_hex(), "", "root"])
+            .tag(Nip01Tag::public_key(addr.public_key()))
+            .tag(Nip01Tag::public_key(root.pubkey))
+            .tag(Nip01Tag::coordinate(addr.clone().into()));
 
         let task = self.publish(builder, cx);
         self.track_task(task);
@@ -1409,13 +1432,6 @@ impl RepoStore {
         })
     }
 
-    fn status_in(status_by_root: &HashMap<EventId, RepoStatus>, root: &Event) -> RepoStatus {
-        status_by_root
-            .get(&root.id)
-            .copied()
-            .unwrap_or(RepoStatus::Open)
-    }
-
     fn resolve_statuses(
         issues: &[Event],
         patches: &[Event],
@@ -1476,46 +1492,32 @@ impl RepoStore {
                 ));
             };
 
-            let mut tags = vec![
-                Tag::coordinate(addr.clone().into(), None),
-                Tag::public_key(owner),
-            ];
+            let mut tags = TagsMut::new();
+            tags.push(Nip01Tag::coordinate(addr.clone().into()));
+            tags.push(Nip01Tag::public_key(owner));
 
             if ix == 0 {
-                if let Ok(tag) = Tag::parse(["t", first_marker]) {
-                    tags.push(tag);
+                tags.push(["t", first_marker]);
+                if let Some(root_id) = reply_to {
+                    tags.push(["e", &root_id.to_hex(), "", "reply"]);
                 }
-                if let Some(root_id) = reply_to
-                    && let Ok(tag) = Tag::parse(["e", &root_id.to_hex(), "", "reply"])
-                {
-                    tags.push(tag);
-                }
-            } else if let Some(previous) = previous
-                && let Ok(tag) = Tag::parse(["e", &previous.to_hex(), "", "reply"])
-            {
-                tags.push(tag);
+            } else if let Some(previous) = previous {
+                tags.push(["e", &previous.to_hex(), "", "reply"]);
             }
 
-            if let Some(euc) = euc
-                && let Ok(tag) = Tag::parse(["r", euc])
-            {
-                tags.push(tag);
+            if let Some(euc) = euc {
+                tags.push(["r", euc]);
             }
 
-            if let Ok(tag) = Tag::parse(["commit", commit]) {
-                tags.push(tag);
-            }
-
-            if let Ok(tag) = Tag::parse(["r", commit]) {
-                tags.push(tag);
-            }
+            tags.push(["commit", commit]);
+            tags.push(["r", commit]);
 
             let event = Backend::publish_builder(
                 client,
                 signer,
                 EventBuilder::new(Kind::GitPatch)
                     .content(part.clone())
-                    .tags(tags),
+                    .tags(tags.freeze()),
             )
             .await?;
 
@@ -1526,30 +1528,5 @@ impl RepoStore {
         }
 
         root.ok_or_else(|| anyhow::anyhow!("patch series is empty"))
-    }
-
-    fn comment_builder(
-        root: &Event,
-        parent: Option<&Event>,
-        relay_hint: Option<&RelayUrl>,
-        addr: &RepoAddr,
-        content: String,
-    ) -> EventBuilder {
-        let target = |event: &Event| {
-            CommentTarget::event(
-                event.id,
-                event.kind,
-                Some(event.pubkey),
-                relay_hint.cloned().map(Cow::Owned),
-            )
-        };
-
-        let root_target = target(root);
-        let parent_target = parent.map(target).unwrap_or_else(|| root_target.clone());
-
-        CommentBuilder::new(content, parent_target)
-            .root(root_target)
-            .into_event_builder()
-            .tags([Tag::coordinate(addr.clone().into(), None)])
     }
 }

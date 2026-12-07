@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use anyhow::{Error, anyhow, bail};
-use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use gpui::{AppContext, AsyncApp};
 use nostr::prelude::*;
 use nostr_sdk::prelude::*;
@@ -105,20 +104,20 @@ pub struct SyncState {
 
 impl SyncState {
     pub fn build(id: &str, refs: &[GitRef], head: Option<&str>) -> EventBuilder {
-        let mut tags: Vec<Tag> = vec![Tag::identifier(id.to_owned())];
+        let mut tags = TagsMut::new();
+        tags.push(Nip01Tag::identifier(id.to_owned()));
 
         for git_ref in refs {
             let commit = git_ref.commit.to_string();
-            tags.push(Tag::parse([git_ref.name.as_str(), commit.as_str()]).expect("valid ref tag"));
+            tags.push([git_ref.name.as_str(), commit.as_str()]);
         }
 
         if let Some(head) = head {
-            tags.push(
-                Tag::parse(["HEAD", &format!("ref: refs/heads/{head}")]).expect("valid HEAD tag"),
-            );
+            let head_ref = format!("ref: refs/heads/{head}");
+            tags.push(["HEAD", head_ref.as_str()]);
         }
 
-        EventBuilder::new(Kind::RepoState).tags(tags)
+        EventBuilder::new(Kind::RepoState).tags(tags.freeze())
     }
 
     pub fn parse(event: &Event) -> Self {
@@ -126,7 +125,7 @@ impl SyncState {
         let mut head = None;
 
         for tag in event.tags.iter() {
-            match Nip34Tag::parse(tag.as_slice()) {
+            match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::Head(branch)) => head = Some(branch),
                 Ok(Nip34Tag::RefHead { branch, commit }) => {
                     refs.push(GitRef {
@@ -388,11 +387,20 @@ impl SyncState {
                             repo.push_refspecs(&base, &owner, &repo_id, &[refspec.as_str()])
                         }
                         GitPushMode::All => {
-                            let mut refspecs = Self::force_refspecs();
+                            let mut refspecs = vec![
+                                "+refs/heads/*:refs/heads/*".to_owned(),
+                                "+refs/tags/*:refs/tags/*".to_owned(),
+                            ];
+
                             if policy == GitPushPolicy::ResetRemote {
                                 let url = format!("{base}/{owner}/{repo_id}.git");
                                 let server_refs = repo.ls_remote(&url)?;
-                                refspecs.extend(Self::deletion_refspecs(&declared, &server_refs));
+                                refspecs.extend(
+                                    server_refs
+                                        .iter()
+                                        .filter(|(name, _)| !declared.contains(name))
+                                        .map(|(name, _)| format!(":{name}")),
+                                );
                             }
 
                             let refspecs = refspecs.iter().map(String::as_str).collect::<Vec<_>>();
@@ -483,22 +491,5 @@ impl SyncState {
         }
 
         Ok(announcement)
-    }
-
-    /// Refspecs to force push all heads and tags to the grasp servers.
-    fn force_refspecs() -> Vec<String> {
-        vec![
-            "+refs/heads/*:refs/heads/*".to_owned(),
-            "+refs/tags/*:refs/tags/*".to_owned(),
-        ]
-    }
-
-    /// Refspecs to delete server-only refs from the grasp servers.
-    fn deletion_refspecs(declared: &[String], server_refs: &[(String, String)]) -> Vec<String> {
-        server_refs
-            .iter()
-            .filter(|(name, _)| !declared.contains(name))
-            .map(|(name, _)| format!(":{name}"))
-            .collect()
     }
 }

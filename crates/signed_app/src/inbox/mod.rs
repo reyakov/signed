@@ -111,9 +111,12 @@ impl InboxView {
             this.sync_state(cx);
         }));
 
-        subscriptions.push(cx.subscribe(&backend, |this, _backend, event, cx| {
-            this.handle_backend_event(event, cx);
-        }));
+        subscriptions.push(
+            cx.subscribe(&backend, |this, _backend, event, cx| match event {
+                BackendEvent::RepoUpdates(_) | BackendEvent::Synced => this.refresh(cx),
+                _ => {}
+            }),
+        );
 
         subscriptions.push(cx.observe(&repos, |this, _repos, cx| {
             this.rebuild(cx);
@@ -184,15 +187,13 @@ impl InboxView {
 
         if self.state != state {
             self.state = state;
-            self.regroup(cx);
+            let mut items = (*self.threads).clone();
+            for item in items.iter_mut() {
+                item.apply_state(&self.state);
+            }
+            self.threads = Arc::new(items);
+            self.rebuild(cx);
             cx.notify();
-        }
-    }
-
-    fn handle_backend_event(&mut self, event: &BackendEvent, cx: &mut Context<Self>) {
-        match event {
-            BackendEvent::RepoUpdates(_) | BackendEvent::Synced => self.refresh(cx),
-            _ => {}
         }
     }
 
@@ -257,15 +258,6 @@ impl InboxView {
         }));
     }
 
-    fn regroup(&mut self, cx: &mut Context<Self>) {
-        let mut items = (*self.threads).clone();
-        for item in items.iter_mut() {
-            item.apply_state(&self.state);
-        }
-        self.threads = Arc::new(items);
-        self.rebuild(cx);
-    }
-
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let backend = Backend::global(cx);
         let repo_list = RepoListStore::global(cx);
@@ -319,7 +311,19 @@ impl InboxView {
             }
         }
 
-        let rows = self.flatten_rows(&sections);
+        let rows = {
+            let mut rows = Vec::new();
+            for (section_ix, section) in sections.iter().enumerate() {
+                rows.push(InboxRow::Repo(section_ix));
+                if section.entries.is_empty() {
+                    rows.push(InboxRow::Empty);
+                    continue;
+                }
+                rows.extend((0..section.entries.len()).map(InboxRow::Entry));
+            }
+            rows
+        };
+
         self.sections = Arc::new(sections);
         self.entry_rows = Arc::new(entry_rows);
         self.rows = Arc::new(rows);
@@ -331,8 +335,10 @@ impl InboxView {
             .collect();
         keys.sort_by_key(PublicKey::to_hex);
         keys.dedup();
-        self.directory
-            .update(cx, |directory, cx| directory.track(keys, cx));
+
+        self.directory.update(cx, |directory, cx| {
+            directory.track(keys, cx);
+        });
     }
 
     fn group_sections(&self) -> Vec<InboxSection> {
@@ -370,19 +376,6 @@ impl InboxView {
 
         sections.sort_by_key(|section| std::cmp::Reverse(section.latest));
         sections
-    }
-
-    fn flatten_rows(&self, sections: &[InboxSection]) -> Vec<InboxRow> {
-        let mut rows = Vec::new();
-        for (section_ix, section) in sections.iter().enumerate() {
-            rows.push(InboxRow::Repo(section_ix));
-            if section.entries.is_empty() {
-                rows.push(InboxRow::Empty);
-                continue;
-            }
-            rows.extend((0..section.entries.len()).map(InboxRow::Entry));
-        }
-        rows
     }
 
     fn clear(&mut self) {

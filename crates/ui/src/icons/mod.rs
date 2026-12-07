@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AbsoluteLength, App, Div, Hsla, IntoElement, ParentElement as _, Pixels, Rems, RenderOnce,
-    SharedString, Styled as _, TimedTransformation, Transformation, Window, div, rems, svg,
+    AbsoluteLength, App, Hsla, IntoElement, ParentElement as _, Rems, RenderOnce, SharedString,
+    Styled as _, TimedTransformation, Transformation, Window, div, rems, svg,
 };
 
 const SMALL_ICON_SIZE: Rems = rems(0.875);
@@ -267,30 +267,6 @@ impl Icon {
         self.rotation_period = Some(period);
         self
     }
-
-    fn render_svg_path(
-        size: Pixels,
-        color: Option<Hsla>,
-        transformation: Option<Transformation>,
-        rotation_period: Option<Duration>,
-        path: SharedString,
-    ) -> Div {
-        div().flex_none().size(size).child(
-            svg()
-                .size_full()
-                .path(path)
-                .when_some(color, |el, color| el.text_color(color))
-                .when_some(transformation, |el, transformation| {
-                    el.with_transformation(transformation)
-                })
-                .when_some(rotation_period, |el, period| {
-                    el.with_timed_transformation(
-                        TimedTransformation::rotation(period, transformation.unwrap_or_default())
-                            .with_max_fps(SPIN_MAX_FPS),
-                    )
-                }),
-        )
-    }
 }
 
 impl<I> From<I> for Icon
@@ -315,7 +291,22 @@ impl RenderOnce for Icon {
         let size = size.to_pixels(window.rem_size());
         let color = color.unwrap_or_else(|| window.text_style().color);
         let Glyph::Named(path) = glyph;
+        let color = Some(color);
 
-        Self::render_svg_path(size, Some(color), transformation, rotation_period, path)
+        div().flex_none().size(size).child(
+            svg()
+                .size_full()
+                .path(path)
+                .when_some(color, |el, color| el.text_color(color))
+                .when_some(transformation, |el, transformation| {
+                    el.with_transformation(transformation)
+                })
+                .when_some(rotation_period, |el, period| {
+                    el.with_timed_transformation(
+                        TimedTransformation::rotation(period, transformation.unwrap_or_default())
+                            .with_max_fps(SPIN_MAX_FPS),
+                    )
+                }),
+        )
     }
 }

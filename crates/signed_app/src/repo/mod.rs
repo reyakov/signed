@@ -269,7 +269,20 @@ impl RepoDetailView {
                 return;
             }
 
-            cx.show_system_notification(Self::sync_progress_notification(addr, status));
+            let label = status.step().label();
+
+            let (title, body) = match status {
+                PushStepStatus::Running(_) => ("Syncing commit", format!("{label}...")),
+                PushStepStatus::Done(_) => ("Syncing commit", format!("{label} done")),
+                PushStepStatus::Failed(_, reason) => ("Sync warning", format!("{label}: {reason}")),
+            };
+
+            cx.show_system_notification(SystemNotification {
+                tag: SharedString::from(format!("signed-sync-commit:{addr}")),
+                title: title.into(),
+                body: body.into(),
+                actions: Vec::new(),
+            });
         }));
 
         subscriptions.push(cx.subscribe(&files, |this, _, _, cx| {
@@ -345,7 +358,21 @@ impl RepoDetailView {
     ) {
         self._subscriptions
             .push(cx.observe_in(store, window, |this, store, window, cx| {
-                this.sync_header(cx);
+                {
+                    let owner = this
+                        .store
+                        .read(cx)
+                        .announcement
+                        .as_ref()
+                        .map(|announcement| announcement.owner);
+
+                    let nip05 = owner
+                        .map(|owner| this.directory.read(cx).profile(&owner, cx))
+                        .and_then(|profile| profile.metadata().nip05.clone())
+                        .filter(|nip05| !nip05.trim().is_empty());
+
+                    AboutModel::sync(&mut this.header, &this.store, nip05.as_deref(), cx);
+                }
                 this.track_profiles(cx);
                 if !this.repo_started && store.read(cx).announcement.is_some() {
                     this.load_repo(window, cx);
@@ -1123,27 +1150,6 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
-    fn sync_notification_tag(addr: &RepoAddr) -> SharedString {
-        SharedString::from(format!("signed-sync-commit:{addr}"))
-    }
-
-    fn sync_progress_notification(addr: &RepoAddr, status: &PushStepStatus) -> SystemNotification {
-        let label = status.step().label();
-
-        let (title, body) = match status {
-            PushStepStatus::Running(_) => ("Syncing commit", format!("{label}...")),
-            PushStepStatus::Done(_) => ("Syncing commit", format!("{label} done")),
-            PushStepStatus::Failed(_, reason) => ("Sync warning", format!("{label}: {reason}")),
-        };
-
-        SystemNotification {
-            tag: Self::sync_notification_tag(addr),
-            title: title.into(),
-            body: body.into(),
-            actions: Vec::new(),
-        }
-    }
-
     fn sync_checkout_commit(
         &mut self,
         path: PathBuf,
@@ -1164,7 +1170,7 @@ impl RepoDetailView {
             .read(cx)
             .addr()
             .cloned()
-            .map(|addr| Self::sync_notification_tag(&addr));
+            .map(|addr| SharedString::from(format!("signed-sync-commit:{addr}")));
 
         // The first backend step may lag behind event signing; post feedback immediately.
         if let Some(tag) = &tag {
@@ -1402,15 +1408,6 @@ impl RepoDetailView {
             })
     }
 
-    fn render_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        match self.active_section {
-            RepoSection::Files => self.render_files_tab(cx),
-            RepoSection::Commits => self.history.clone().into_any_element(),
-            RepoSection::Issues => self.tabs.issues.clone().into_any_element(),
-            RepoSection::PullRequests => self.tabs.pulls.clone().into_any_element(),
-        }
-    }
-
     /// The "forked from" row of the announcement, clickable when its upstream is announced here.
     fn fork_row(
         &self,
@@ -1504,23 +1501,6 @@ impl RepoDetailView {
         }));
     }
 
-    /// Rebuilds the header model when the announcement or the owner's nip05 changed.
-    fn sync_header(&mut self, cx: &App) {
-        let owner = self
-            .store
-            .read(cx)
-            .announcement
-            .as_ref()
-            .map(|announcement| announcement.owner);
-
-        let nip05 = owner
-            .map(|owner| self.directory.read(cx).profile(&owner, cx))
-            .and_then(|profile| profile.metadata().nip05.clone())
-            .filter(|nip05| !nip05.trim().is_empty());
-
-        AboutModel::sync(&mut self.header, &self.store, nip05.as_deref(), cx);
-    }
-
     /// Opens the repository's announcement in the split pane.
     fn open_about(&mut self, cx: &mut Context<Self>) {
         let Some(announcement) = self.store.read(cx).announcement.as_ref() else {
@@ -1550,7 +1530,21 @@ impl RepoDetailView {
             return self.render_init_banner(cx).into_any_element();
         }
 
-        self.sync_header(cx);
+        {
+            let owner = self
+                .store
+                .read(cx)
+                .announcement
+                .as_ref()
+                .map(|announcement| announcement.owner);
+
+            let nip05 = owner
+                .map(|owner| self.directory.read(cx).profile(&owner, cx))
+                .and_then(|profile| profile.metadata().nip05.clone())
+                .filter(|nip05| !nip05.trim().is_empty());
+
+            AboutModel::sync(&mut self.header, &self.store, nip05.as_deref(), cx);
+        }
 
         let backend = Backend::global(cx);
         let store = self.store.read(cx);
@@ -1828,19 +1822,17 @@ impl RepoDetailView {
             .items_center()
             .justify_between()
             .child(self.render_maintainers(cx))
-            .child(self.render_ref_controls(cx))
-    }
-
-    fn render_ref_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .justify_end()
-            .flex_none()
-            .gap_2()
-            .when_some(self.render_last_commit(cx), |this, commit| {
-                this.child(commit)
-            })
-            .child(self.refs.branch_select.clone())
-            .child(self.refs.tag_select.clone())
+            .child(
+                h_flex()
+                    .justify_end()
+                    .flex_none()
+                    .gap_2()
+                    .when_some(self.render_last_commit(cx), |this, commit| {
+                        this.child(commit)
+                    })
+                    .child(self.refs.branch_select.clone())
+                    .child(self.refs.tag_select.clone()),
+            )
     }
 
     fn render_last_commit(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -2049,7 +2041,14 @@ impl Render for RepoDetailView {
                             .min_w_0()
                             .h_full()
                             .overflow_hidden()
-                            .child(self.render_pane(cx)),
+                            .child(match self.active_section {
+                                RepoSection::Files => self.render_files_tab(cx),
+                                RepoSection::Commits => self.history.clone().into_any_element(),
+                                RepoSection::Issues => self.tabs.issues.clone().into_any_element(),
+                                RepoSection::PullRequests => {
+                                    self.tabs.pulls.clone().into_any_element()
+                                }
+                            }),
                     ),
             )
     }

@@ -186,9 +186,23 @@ impl RenderOnce for ActivityRow {
             .border_1()
             .border_color(cx.theme().colors.border)
             .child(
-                Icon::named(activity_icon(self.item.kind))
-                    .color(cx.theme().colors.muted_foreground)
-                    .small(),
+                Icon::named({
+                    match self.item.kind {
+                        Kind::GitIssue | Kind::GitStatusOpen | Kind::GitStatusDraft => {
+                            IconRole::GitIssueOngoing
+                        }
+                        Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
+                            IconRole::GitPullRequest
+                        }
+                        Kind::GitPatch => IconRole::GitCommit,
+                        Kind::Comment => IconRole::Message,
+                        Kind::GitStatusApplied => IconRole::GitIssueDone,
+                        Kind::GitStatusClosed => IconRole::GitIssueClosed,
+                        _ => IconRole::Clock,
+                    }
+                })
+                .color(cx.theme().colors.muted_foreground)
+                .small(),
             )
             .child(
                 v_flex()
@@ -212,18 +226,6 @@ impl RenderOnce for ActivityRow {
                             .child(SharedString::from(relative_time(self.item.created_at))),
                     ),
             )
-    }
-}
-
-fn activity_icon(kind: Kind) -> IconRole {
-    match kind {
-        Kind::GitIssue | Kind::GitStatusOpen | Kind::GitStatusDraft => IconRole::GitIssueOngoing,
-        Kind::GitPullRequest | Kind::GitPullRequestUpdate => IconRole::GitPullRequest,
-        Kind::GitPatch => IconRole::GitCommit,
-        Kind::Comment => IconRole::Message,
-        Kind::GitStatusApplied => IconRole::GitIssueDone,
-        Kind::GitStatusClosed => IconRole::GitIssueClosed,
-        _ => IconRole::Clock,
     }
 }
 

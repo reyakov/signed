@@ -16,9 +16,17 @@ pub fn signed(author: &Keys, kind: Kind, tags: Vec<Tag>) -> Event {
 }
 
 pub fn kind_tag(name: &str, kind: Kind) -> Tag {
-    Tag::parse([name, &kind.as_u16().to_string()]).expect("valid kind tag")
+    tag(&[name, &kind.as_u16().to_string()])
 }
 
 pub fn uppercase_e_tag(event: &Event) -> Tag {
-    Tag::parse(["E", &event.id.to_hex()]).expect("valid E tag")
+    tag(&["E", &event.id.to_hex()])
+}
+
+pub fn tag(fields: &[&str]) -> Tag {
+    Tags::parse([fields])
+        .expect("valid tag")
+        .into_iter()
+        .next()
+        .expect("valid tag")
 }

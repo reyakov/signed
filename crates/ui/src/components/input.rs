@@ -381,21 +381,13 @@ impl InputLayout {
         if self.rows.is_empty() {
             return None;
         }
-        let row_ix = row_ix_for_display(&self.rows, display);
+        let row_ix = self
+            .rows
+            .iter()
+            .position(|row| display <= row.range.end)
+            .unwrap_or(self.rows.len() - 1);
         let display = display.min(self.rows[row_ix].range.end);
         Some((row_ix, self.row_x(row_ix, display)))
-    }
-
-    /// The display index within `row_ix` closest to `x`, which is relative to the row start.
-    fn index_at_row_x(&self, row_ix: usize, x: Pixels) -> usize {
-        let row = &self.rows[row_ix];
-        let entry = &self.lines[row.line_ix];
-        let layout = &entry.line.unwrapped_layout;
-        let row_start = row.range.start - entry.start;
-        layout
-            .closest_index_for_x(layout.x_for_index(row_start) + x)
-            .clamp(row_start, row.range.end - entry.start)
-            + entry.start
     }
 
     /// The display index at a window point, using the last painted layout.
@@ -403,17 +395,20 @@ impl InputLayout {
         if self.rows.is_empty() {
             return 0;
         }
+
         let rel_y = (position.y - self.origin.y) / self.line_height;
         let row_ix = (rel_y.floor().max(0.0) as usize).min(self.rows.len() - 1);
-        self.index_at_row_x(row_ix, position.x - self.origin.x)
-    }
+        let x = position.x - self.origin.x;
 
-    /// The display range of the row containing `display`.
-    fn row_range_at(&self, display: usize) -> Option<Range<usize>> {
-        self.rows
-            .iter()
-            .find(|row| display <= row.range.end)
-            .map(|row| row.range.clone())
+        let row = &self.rows[row_ix];
+        let entry = &self.lines[row.line_ix];
+        let layout = &entry.line.unwrapped_layout;
+        let row_start = row.range.start - entry.start;
+
+        layout
+            .closest_index_for_x(layout.x_for_index(row_start) + x)
+            .clamp(row_start, row.range.end - entry.start)
+            + entry.start
     }
 
     /// The overlaps of a display range with each visual row:
@@ -830,7 +825,11 @@ impl InputState {
         if self.multiline {
             let next_y = (self.scroll_offset.y + delta.y).max(Pixels::ZERO);
             if next_y == self.scroll_offset.y {
-                return self.multiline_scrollable();
+                return self.multiline
+                    && self
+                        .layout
+                        .as_ref()
+                        .is_some_and(|layout| layout.content_height > layout.visible_height);
             }
             self.scroll_offset.y = next_y;
         } else {
@@ -849,15 +848,6 @@ impl InputState {
         cx.notify();
         window.notify_text_input_changed(&self.focus_handle);
         self.multiline && scrollable
-    }
-
-    /// Whether a multiline field's content overflows vertically.
-    fn multiline_scrollable(&self) -> bool {
-        self.multiline
-            && self
-                .layout
-                .as_ref()
-                .is_some_and(|layout| layout.content_height > layout.visible_height)
     }
 
     /// Emits `Focused`/`Blurred` when the field's focus state changed since the last paint.
@@ -925,36 +915,6 @@ impl InputState {
         window.notify_text_input_changed(&self.focus_handle);
     }
 
-    /// Deletes the selection, or one character/word before the caret.
-    fn delete_backward(&mut self, word: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selection().is_empty() {
-            let range = self.selection();
-            self.replace_range(range, "", window, cx);
-        } else if self.cursor > 0 {
-            let start = if word {
-                previous_word_start(&self.text, self.cursor)
-            } else {
-                previous_grapheme_start(&self.text, self.cursor)
-            };
-            self.replace_range(start..self.cursor, "", window, cx);
-        }
-    }
-
-    /// Deletes the selection, or one character/word after the caret.
-    fn delete_forward(&mut self, word: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selection().is_empty() {
-            let range = self.selection();
-            self.replace_range(range, "", window, cx);
-        } else if self.cursor < self.text.len() {
-            let end = if word {
-                next_word_end(&self.text, self.cursor)
-            } else {
-                next_grapheme_start(&self.text, self.cursor)
-            };
-            self.replace_range(self.cursor..end, "", window, cx);
-        }
-    }
-
     /// Moves the caret, extending the selection when `extend`.
     fn move_cursor(
         &mut self,
@@ -1000,14 +960,6 @@ impl InputState {
         true
     }
 
-    /// Deletes the selected range, if any.
-    fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let range = self.selection();
-        if !range.is_empty() {
-            self.replace_range(range, "", window, cx);
-        }
-    }
-
     /// Shapes the masked or plain buffer, wrapping to `wrap_width` when set,
     /// with the paint-time text style. Reuses the previous result while the
     /// text, wrap width, and text style are unchanged.
@@ -1025,7 +977,21 @@ impl InputState {
         let font_size = text_style.font_size.to_pixels(window.rem_size());
 
         let masked = if self.masked() {
-            Some(masked_display(&self.text))
+            let text = self.text.as_str();
+            let mut display = String::new();
+            let mut map = Vec::with_capacity(text.len() + 1);
+            for (offset, grapheme) in text.grapheme_indices(true) {
+                if grapheme == "\n" {
+                    display.push('\n');
+                    map.push((offset, 1));
+                } else {
+                    display.push_str(MASK);
+                    map.push((offset, MASK_LEN));
+                }
+            }
+            // The end sentinel maps a click past the last glyph to the buffer end.
+            map.push((text.len(), 0));
+            Some((display, Some(map)))
         } else {
             None
         };
@@ -1131,7 +1097,10 @@ impl InputState {
             (Pixels::ZERO, Pixels::ZERO)
         } else {
             let display = display_index(&text.mask_map, self.selection().end);
-            let row_ix = row_ix_for_display(&rows, display);
+            let row_ix = rows
+                .iter()
+                .position(|row| display <= row.range.end)
+                .unwrap_or(rows.len() - 1);
             let row = &rows[row_ix];
             let entry = &text.lines[row.line_ix];
             let shaped = &entry.line.unwrapped_layout;
@@ -1430,10 +1399,15 @@ impl InputState {
             // Triple-click selects the clicked row, which is all of it when single-line.
             let row_range = self.layout.as_ref().and_then(|layout| {
                 let display = display_index(&layout.mask_map, index);
-                layout.row_range_at(display).map(|range| {
-                    real_index(&layout.mask_map, range.start)
-                        ..real_index(&layout.mask_map, range.end)
-                })
+                layout
+                    .rows
+                    .iter()
+                    .find(|row| display <= row.range.end)
+                    .map(|row| row.range.clone())
+                    .map(|range| {
+                        real_index(&layout.mask_map, range.start)
+                            ..real_index(&layout.mask_map, range.end)
+                    })
             });
 
             match row_range {
@@ -1577,7 +1551,17 @@ impl InputState {
                 (display_index(&layout.mask_map, self.text.len()), None)
             } else {
                 let goal_x = self.goal_x.unwrap_or(caret_x);
-                (layout.index_at_row_x(target as usize, goal_x), Some(goal_x))
+                let row = &layout.rows[target as usize];
+                let entry = &layout.lines[row.line_ix];
+                let unwrapped = &entry.line.unwrapped_layout;
+                let row_start = row.range.start - entry.start;
+                (
+                    unwrapped
+                        .closest_index_for_x(unwrapped.x_for_index(row_start) + goal_x)
+                        .clamp(row_start, row.range.end - entry.start)
+                        + entry.start,
+                    Some(goal_x),
+                )
             };
 
             Some((real_index(&layout.mask_map, display), goal_x))
@@ -1609,11 +1593,23 @@ impl InputState {
     }
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_backward(false, window, cx);
+        if !self.selection().is_empty() {
+            let range = self.selection();
+            self.replace_range(range, "", window, cx);
+        } else if self.cursor > 0 {
+            let start = previous_grapheme_start(&self.text, self.cursor);
+            self.replace_range(start..self.cursor, "", window, cx);
+        }
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
-        self.delete_forward(false, window, cx);
+        if !self.selection().is_empty() {
+            let range = self.selection();
+            self.replace_range(range, "", window, cx);
+        } else if self.cursor < self.text.len() {
+            let end = next_grapheme_start(&self.text, self.cursor);
+            self.replace_range(self.cursor..end, "", window, cx);
+        }
     }
 
     fn delete_word_left(
@@ -1622,7 +1618,13 @@ impl InputState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.delete_backward(true, window, cx);
+        if !self.selection().is_empty() {
+            let range = self.selection();
+            self.replace_range(range, "", window, cx);
+        } else if self.cursor > 0 {
+            let start = previous_word_start(&self.text, self.cursor);
+            self.replace_range(start..self.cursor, "", window, cx);
+        }
     }
 
     fn delete_word_right(
@@ -1631,7 +1633,13 @@ impl InputState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.delete_forward(true, window, cx);
+        if !self.selection().is_empty() {
+            let range = self.selection();
+            self.replace_range(range, "", window, cx);
+        } else if self.cursor < self.text.len() {
+            let end = next_word_end(&self.text, self.cursor);
+            self.replace_range(self.cursor..end, "", window, cx);
+        }
     }
 
     fn delete_to_beginning_of_line(
@@ -1664,7 +1672,10 @@ impl InputState {
         }
 
         if self.copy_selection(window, cx) {
-            self.delete_selection(window, cx);
+            let range = self.selection();
+            if !range.is_empty() {
+                self.replace_range(range, "", window, cx);
+            }
         }
     }
 
@@ -2534,31 +2545,6 @@ impl RenderOnce for Input {
                 }
             })
     }
-}
-
-/// The row holding `display`.
-fn row_ix_for_display(rows: &[VisualRow], display: usize) -> usize {
-    rows.iter()
-        .position(|row| display <= row.range.end)
-        .unwrap_or(rows.len() - 1)
-}
-
-/// Builds the masked display: one bullet per grapheme, newlines kept as line breaks.
-fn masked_display(text: &str) -> (String, Option<Vec<(usize, usize)>>) {
-    let mut display = String::new();
-    let mut map = Vec::with_capacity(text.len() + 1);
-    for (offset, grapheme) in text.grapheme_indices(true) {
-        if grapheme == "\n" {
-            display.push('\n');
-            map.push((offset, 1));
-        } else {
-            display.push_str(MASK);
-            map.push((offset, MASK_LEN));
-        }
-    }
-    // The end sentinel maps a click past the last glyph to the buffer end.
-    map.push((text.len(), 0));
-    (display, Some(map))
 }
 
 /// Maps a real buffer offset onto the masked display; identity when unmasked.

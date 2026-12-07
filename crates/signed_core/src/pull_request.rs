@@ -18,7 +18,26 @@ impl<'a> PullRequest<'a> {
         if let Some(root_id) = pr.tags.event_ids().next()
             && let Some(root) = patches.iter().find(|patch| patch.id == root_id)
         {
-            return Self::forward_series(root, &patches);
+            let root = *root;
+            let mut series = vec![root];
+            let mut tail = root;
+
+            loop {
+                let next = patches
+                    .iter()
+                    .filter(|patch| !series.contains(patch))
+                    .filter(|patch| patch.tags.event_ids().any(|id| id == tail.id))
+                    .max_by_key(|patch| patch.created_at);
+
+                let Some(next) = next else {
+                    break;
+                };
+
+                series.push(next);
+                tail = next;
+            }
+
+            return series;
         }
 
         let Some(tip) = pr.current_commit() else {
@@ -27,7 +46,15 @@ impl<'a> PullRequest<'a> {
 
         let Some(last) = patches
             .iter()
-            .filter(|patch| Self::patch_produces_commit(patch, &tip))
+            .filter(|patch| {
+                patch
+                    .tags
+                    .iter()
+                    .any(|tag| match Nip34Tag::parse(tag.iter()) {
+                        Ok(Nip34Tag::Commit(c) | Nip34Tag::Reference(c)) => c.to_string() == tip,
+                        _ => false,
+                    })
+            })
             .max_by_key(|patch| patch.created_at)
             .copied()
         else {
@@ -90,39 +117,5 @@ impl<'a> PullRequest<'a> {
                     .any(|t| t.kind() == "E" && t.content() == Some(root_hex.as_str()))
             })
             .max_by_key(|e| e.created_at)
-    }
-
-    /// Walks reply links outward from the root patch, taking the newest child first.
-    fn forward_series(root: &'a Event, patches: &[&'a Event]) -> Vec<&'a Event> {
-        let mut series = vec![root];
-        let mut tail = root;
-
-        loop {
-            let next = patches
-                .iter()
-                .filter(|patch| !series.contains(patch))
-                .filter(|patch| patch.tags.event_ids().any(|id| id == tail.id))
-                .max_by_key(|patch| patch.created_at);
-
-            let Some(next) = next else {
-                break;
-            };
-
-            series.push(next);
-            tail = next;
-        }
-
-        series
-    }
-
-    /// Checks the commit against the patch's `c` and `r` tags.
-    fn patch_produces_commit(patch: &Event, commit: &str) -> bool {
-        patch
-            .tags
-            .iter()
-            .any(|tag| match Nip34Tag::parse(tag.as_slice()) {
-                Ok(Nip34Tag::Commit(c) | Nip34Tag::Reference(c)) => c.to_string() == commit,
-                _ => false,
-            })
     }
 }

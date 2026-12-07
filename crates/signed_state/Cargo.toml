@@ -16,8 +16,6 @@ nostr.workspace = true
 nostr-sdk.workspace = true
 nostr-connect.workspace = true
 
-bitcoin_hashes = "1"
-
 gix.workspace = true
 gpui.workspace = true
 flume.workspace = true

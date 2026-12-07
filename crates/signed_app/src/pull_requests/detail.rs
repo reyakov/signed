@@ -189,22 +189,6 @@ impl PullRequestDetailView {
         });
     }
 
-    /// Opens the update dialog for the pull request's current revision.
-    fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
-        let root = self
-            .store
-            .read(cx)
-            .pull_requests
-            .iter()
-            .find(|pr| pr.id == self.pr_id && pr.kind == Kind::GitPullRequest)
-            .cloned();
-
-        if let Some(root) = root {
-            let dialog = UpdatePrDialog::new(self.store.clone(), root, cx);
-            cx.open_dialog(dialog);
-        }
-    }
-
     fn sync(&mut self, cx: &mut Context<Self>) {
         let loaded = self.store.read(cx).loaded;
 
@@ -647,7 +631,20 @@ impl PullRequestDetailView {
                     .when(can_update, |this| {
                         this.child(Button::new("update-pr").label("Update").small().on_click(
                             cx.listener(|this, _, _, cx| {
-                                this.open_update_dialog(cx);
+                                let root = this
+                                    .store
+                                    .read(cx)
+                                    .pull_requests
+                                    .iter()
+                                    .find(|pr| {
+                                        pr.id == this.pr_id && pr.kind == Kind::GitPullRequest
+                                    })
+                                    .cloned();
+
+                                if let Some(root) = root {
+                                    let dialog = UpdatePrDialog::new(this.store.clone(), root, cx);
+                                    cx.open_dialog(dialog);
+                                }
                             }),
                         ))
                     }),

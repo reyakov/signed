@@ -57,13 +57,6 @@ struct SelectionPoint {
     col: usize,
 }
 
-impl SelectionPoint {
-    /// The earlier of two points, in document order.
-    fn earlier_than(&self, other: &Self) -> bool {
-        (self.row, self.col) <= (other.row, other.col)
-    }
-}
-
 /// The source-derived part of one rendered line, cached between frames.
 struct CodeLineLayout {
     text: String,
@@ -222,7 +215,7 @@ impl CodeViewState {
     /// The selected range, endpoints in document order, when there is one.
     fn selection(&self) -> Option<(SelectionPoint, SelectionPoint)> {
         self.selection.map(|(anchor, head)| {
-            if anchor.earlier_than(&head) {
+            if (anchor.row, anchor.col) <= (head.row, head.col) {
                 (anchor, head)
             } else {
                 (head, anchor)
@@ -326,8 +319,12 @@ impl CodeViewState {
             };
 
             Some((
-                byte_offset_of_char(text, start_col),
-                byte_offset_of_char(text, end_col),
+                text.char_indices()
+                    .nth(start_col)
+                    .map_or(text.len(), |(offset, _)| offset),
+                text.char_indices()
+                    .nth(end_col)
+                    .map_or(text.len(), |(offset, _)| offset),
             ))
         });
 
@@ -642,13 +639,6 @@ impl Render for CodeViewState {
                 view.aria_label(label)
             })
     }
-}
-
-/// The byte offset of a char column, clamped to the text length.
-fn byte_offset_of_char(text: &str, column: usize) -> usize {
-    text.char_indices()
-        .nth(column)
-        .map_or(text.len(), |(offset, _)| offset)
 }
 
 /// Appends one styled run, skipping empty ranges.

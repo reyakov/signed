@@ -255,7 +255,13 @@ where
             });
 
         let visible = (0..combobox.options.len()).collect();
-        let option_labels = Self::lowercased_labels(&combobox.options);
+        let option_labels = {
+            combobox
+                .options
+                .iter()
+                .map(|(_, label)| label.to_lowercase())
+                .collect::<Vec<String>>()
+        };
 
         Self {
             id: combobox.id,
@@ -342,7 +348,12 @@ where
 
     /// Replaces the choice list and re-runs the current filter.
     pub fn set_options(&mut self, options: Vec<ComboboxOption<T>>, cx: &mut Context<Self>) {
-        self.option_labels = Self::lowercased_labels(&options);
+        self.option_labels = {
+            options
+                .iter()
+                .map(|(_, label)| label.to_lowercase())
+                .collect::<Vec<String>>()
+        };
         self.options = options;
 
         let query = self.query.read(cx).value().to_string();
@@ -363,13 +374,6 @@ where
         self.display_label.clone()
     }
 
-    fn lowercased_labels(options: &[ComboboxOption<T>]) -> Vec<String> {
-        options
-            .iter()
-            .map(|(_, label)| label.to_lowercase())
-            .collect()
-    }
-
     /// Recomputes `visible` for `query` and clamps the highlight onto it.
     fn refilter(&mut self, query: &str) {
         let needle = query.to_lowercase();
@@ -381,10 +385,6 @@ where
             .map(|(index, _)| index)
             .collect();
         self.highlight = self.highlight.filter(|row| *row < self.visible.len());
-    }
-
-    fn query_text(&self, cx: &Context<Self>) -> String {
-        self.query.read(cx).value().trim().to_string()
     }
 
     /// Sets the value and reports it, including when it is `None`; returns whether it notified.
@@ -435,7 +435,7 @@ where
 
     /// Typing: re-filter, open, reset the highlight, and clear the value.
     fn text_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.query_text(cx);
+        let query = self.query.read(cx).value().trim().to_string();
         self.refilter(&query);
         self.highlight = Some(0);
 
@@ -457,7 +457,7 @@ where
     /// Losing focus: unmatched text reverts to the chosen option's label.
     fn blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.highlight = None;
-        let text = self.query_text(cx);
+        let text = self.query.read(cx).value().trim().to_string();
 
         if self.selected_label().as_deref() == Some(text.as_str()) {
             cx.notify();

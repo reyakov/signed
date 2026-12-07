@@ -237,14 +237,6 @@ impl DiffPane {
         cx.notify();
     }
 
-    fn toggle_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.expanded_files.remove(path) {
-            self.expanded_files.insert(path.to_owned());
-        }
-        self.rebuild_rows();
-        cx.notify();
-    }
-
     fn all_expanded(&self) -> bool {
         self.diff.as_ref().is_some_and(|diff| {
             !diff.files.is_empty()
@@ -253,42 +245,6 @@ impl DiffPane {
                     .iter()
                     .all(|file| self.expanded_files.contains(&file.path))
         })
-    }
-
-    fn toggle_all_files(&mut self, cx: &mut Context<Self>) {
-        if self.all_expanded() {
-            self.expanded_files.clear();
-        } else if let Some(diff) = self.diff.as_ref() {
-            self.expanded_files = diff.files.iter().map(|file| file.path.clone()).collect();
-        }
-        self.rebuild_rows();
-        cx.notify();
-    }
-
-    fn select_tree_file(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.selected_index = self
-            .rows
-            .iter()
-            .position(|row| row.key().to_string() == path);
-
-        if self.expanded_files.insert(path.to_owned()) {
-            self.rebuild_rows();
-        }
-
-        let header_index = self.pane_rows.iter().position(|row| match row {
-            PaneRow::Header { file_index, .. } => self
-                .diff
-                .as_ref()
-                .and_then(|diff| diff.files.get(*file_index))
-                .is_some_and(|file| file.path == path),
-            _ => false,
-        });
-
-        if let Some(header_index) = header_index {
-            self.list.scroll_to_reveal_item(header_index);
-        }
-
-        cx.notify();
     }
 
     fn rebuild_rows(&mut self) {
@@ -358,28 +314,6 @@ impl DiffPane {
         cx.notify();
     }
 
-    fn render_tree_column(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = Arc::clone(&self.rows);
-        let selected = self.selected_index;
-
-        v_flex().h_full().min_h_0().p_2().child(
-            Tree::new("commit-diff-tree")
-                .selected(selected)
-                .items(move |_, _| Arc::clone(&rows))
-                .on_change(cx.processor(|this, index: Option<usize>, window, cx| {
-                    if let Some(index) = index {
-                        this.activate_row(index, window, cx);
-                    }
-                }))
-                .on_disclosure(cx.processor(|this, index: usize, _, cx| {
-                    let id = this.rows.get(index).map(|row| row.key().to_string());
-                    if let Some(id) = id {
-                        this.toggle_folder(&id, cx);
-                    }
-                })),
-        )
-    }
-
     fn activate_row(&mut self, index: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(index) else {
             return;
@@ -392,11 +326,34 @@ impl DiffPane {
         if expandable {
             self.toggle_folder(&id, cx);
         } else {
-            self.select_tree_file(&id, cx);
+            self.selected_index = self.rows.iter().position(|row| row.key().to_string() == id);
+
+            if self.expanded_files.insert(id.clone()) {
+                self.rebuild_rows();
+            }
+
+            let header_index = self.pane_rows.iter().position(|row| match row {
+                PaneRow::Header { file_index, .. } => self
+                    .diff
+                    .as_ref()
+                    .and_then(|diff| diff.files.get(*file_index))
+                    .is_some_and(|file| file.path == id),
+                _ => false,
+            });
+
+            if let Some(header_index) = header_index {
+                self.list.scroll_to_reveal_item(header_index);
+            }
+
+            cx.notify();
         }
     }
 
-    fn render_toolbar(&self, show_tree_toggle: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(
+        &self,
+        show_tree_toggle: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let (insertions, deletions) = self.diff().map_or((0, 0), |diff| {
             (
                 diff.files.iter().map(|file| file.insertions).sum(),
@@ -456,7 +413,16 @@ impl DiffPane {
                     .icon(Icon::named(IconRole::UnfoldVertical))
                     .variant(ButtonVariant::Ghost)
                     .small()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_all_files(cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.all_expanded() {
+                            this.expanded_files.clear();
+                        } else if let Some(diff) = this.diff.as_ref() {
+                            this.expanded_files =
+                                diff.files.iter().map(|file| file.path.clone()).collect();
+                        }
+                        this.rebuild_rows();
+                        cx.notify();
+                    })),
             )
             .when(self.downloadable, |this| {
                 this.child(
@@ -473,11 +439,7 @@ impl DiffPane {
             })
     }
 
-    fn render_file_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.diff.is_none() {
-            return EmptyState::centered("No changes").into_any_element();
-        }
-
+    fn render_file_list(&self, cx: &Context<Self>) -> impl IntoElement {
         div()
             .relative()
             .flex_1()
@@ -493,7 +455,6 @@ impl DiffPane {
                 .p_2(),
             )
             .child(Scrollbar::vertical("commit-diff-files", self.list.clone()))
-            .into_any_element()
     }
 
     /// One virtualized row of the file list.
@@ -507,14 +468,13 @@ impl DiffPane {
     }
 
     /// Renders every diff row inline, for embedding in a page that scrolls as a whole.
-    pub fn render_flow(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_flow(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let Some(diff) = self.diff.as_ref() else {
             return div()
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().colors.muted_foreground)
-                .child("No changes")
-                .into_any_element();
+                .child("No changes");
         };
 
         if diff.files.is_empty() {
@@ -522,8 +482,7 @@ impl DiffPane {
                 .p_4()
                 .text_sm()
                 .text_color(cx.theme().colors.muted_foreground)
-                .child("No files changed")
-                .into_any_element();
+                .child("No files changed");
         }
 
         let wrap = self.wrap;
@@ -547,7 +506,6 @@ impl DiffPane {
                             .unwrap_or_else(|| div().into_any_element())
                     })),
             )
-            .into_any_element()
     }
 }
 
@@ -625,9 +583,13 @@ impl PaneRow {
                             .on_click({
                                 let pane = pane.clone();
                                 move |_, _, cx| {
-                                    if let Err(error) =
-                                        pane.update(cx, |this, cx| this.toggle_file(&path, cx))
-                                    {
+                                    if let Err(error) = pane.update(cx, |this, cx| {
+                                        if !this.expanded_files.remove(&path) {
+                                            this.expanded_files.insert(path.clone());
+                                        }
+                                        this.rebuild_rows();
+                                        cx.notify();
+                                    }) {
                                         log::warn!("failed to toggle diff file: {error}");
                                     }
                                 }
@@ -661,48 +623,76 @@ impl PaneRow {
 
 impl Render for DiffPane {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(diff) = self.diff.as_ref() else {
-            return EmptyState::centered("No changes").into_any_element();
+        let empty = match self.diff.as_ref() {
+            None => Some("No changes"),
+            Some(diff) if diff.files.is_empty() => Some("No files changed"),
+            Some(_) => None,
         };
-
-        if diff.files.is_empty() {
-            return EmptyState::centered("No files changed").into_any_element();
-        }
-
-        let toolbar = self.render_toolbar(true, cx).into_any_element();
-        let file_list = self.render_file_list(cx);
-
-        let content = if self.tree_visible {
-            let tree = self.render_tree_column(cx).into_any_element();
-            h_flex()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    Resizable::new("commit-diff-split", self.split.clone())
-                        .axis(Axis::Horizontal)
-                        .pane_with_min(tree, px(120.))
-                        .pane_with_min(file_list, px(240.))
-                        .flex_1()
-                        .min_w_0()
-                        .h_full(),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(file_list)
-                .into_any_element()
-        };
+        let background = cx.theme().colors.background;
+        let cx: &Context<Self> = cx;
 
         v_flex()
             .size_full()
             .min_h_0()
-            .bg(cx.theme().colors.background)
-            .child(toolbar)
-            .child(content)
-            .into_any_element()
+            .when_some(empty, |this, message| {
+                this.child(EmptyState::centered(message))
+            })
+            .when(empty.is_none(), |this| {
+                this.bg(background)
+                    .child(self.render_toolbar(true, cx))
+                    .when(self.tree_visible, |this| {
+                        this.child(
+                            h_flex().flex_1().min_h_0().child(
+                                Resizable::new("commit-diff-split", self.split.clone())
+                                    .axis(Axis::Horizontal)
+                                    .pane_with_min(
+                                        {
+                                            let rows = Arc::clone(&self.rows);
+                                            v_flex().h_full().min_h_0().p_2().child(
+                                                Tree::new("commit-diff-tree")
+                                                    .selected(self.selected_index)
+                                                    .items(move |_, _| Arc::clone(&rows))
+                                                    .on_change(cx.processor(
+                                                        |this, index: Option<usize>, window, cx| {
+                                                            if let Some(index) = index {
+                                                                this.activate_row(
+                                                                    index, window, cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                                    .on_disclosure(cx.processor(
+                                                        |this, index: usize, _, cx| {
+                                                            let id = this
+                                                                .rows
+                                                                .get(index)
+                                                                .map(|row| row.key().to_string());
+                                                            if let Some(id) = id {
+                                                                this.toggle_folder(&id, cx);
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                        px(120.),
+                                    )
+                                    .pane_with_min(self.render_file_list(cx), px(240.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_full(),
+                            ),
+                        )
+                    })
+                    .when(!self.tree_visible, |this| {
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.render_file_list(cx)),
+                        )
+                    })
+            })
     }
 }
 

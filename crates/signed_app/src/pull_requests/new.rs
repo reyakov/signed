@@ -299,18 +299,6 @@ impl NewPullRequestView {
         }));
     }
 
-    fn submit_enabled(&self, cx: &App) -> bool {
-        self.has_source()
-            && !self.loading
-            && !self.submitting
-            && self.merge_base.is_some()
-            && self
-                .commits
-                .as_ref()
-                .is_some_and(|commits| !commits.is_empty())
-            && !self.subject.read(cx).value().is_empty()
-    }
-
     fn render_compare_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let source_view = cx.weak_entity();
         let associated = Arc::clone(&self.checkouts);
@@ -322,7 +310,15 @@ impl NewPullRequestView {
         let candidates = Arc::clone(&self.forks);
         let user = self.user;
         let active_fork = self.fork.as_ref().map(|fork| fork.announcement.addr());
-        let can_submit = self.submit_enabled(cx);
+        let can_submit = self.has_source()
+            && !self.loading
+            && !self.submitting
+            && self.merge_base.is_some()
+            && self
+                .commits
+                .as_ref()
+                .is_some_and(|commits| !commits.is_empty())
+            && !self.subject.read(cx).value().is_empty();
 
         let source_label = self.source_label.clone();
         let refresh_fork = self.fork.as_ref().map(|fork| fork.announcement.clone());
@@ -394,25 +390,6 @@ impl NewPullRequestView {
                         this.submit(window, cx);
                     })),
             )
-    }
-
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let files = self.pane.read(cx).diff().map_or(0, |diff| diff.files.len());
-        let commits = self.commits.as_ref().map_or(0, |commits| commits.len());
-
-        Tabs::new("new-pr-tabs")
-            .selected(self.active_tab)
-            .tabs(move |_, _| {
-                vec![
-                    Tab::new("files", format!("Files ({files})")).lead(Icon::named(IconRole::File)),
-                    Tab::new("commits", format!("Commits ({commits})"))
-                        .lead(Icon::named(IconRole::GitCommit)),
-                ]
-            })
-            .on_change(cx.processor(|this, index: usize, _, cx| {
-                this.active_tab = index;
-                cx.notify();
-            }))
     }
 
     fn render_content(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -632,25 +609,53 @@ impl NewPullRequestView {
         let (branches, current) = match info {
             Ok(info) => info,
             Err(error) => {
-                self.fail(format!("{error:#}"), cx);
+                self.error = Some(format!("{error:#}").into());
+                self.repo_path = None;
+                self.branches.clear();
+                self.merge_base = None;
+                self.commits = None;
+                self.pane.update(cx, |pane, cx| pane.clear(cx));
+                cx.notify();
                 return;
             }
         };
 
         if branches.is_empty() {
-            self.fail("The repository has no branches yet", cx);
+            self.error = Some("The repository has no branches yet".into());
+            self.repo_path = None;
+            self.branches.clear();
+            self.merge_base = None;
+            self.commits = None;
+            self.pane.update(cx, |pane, cx| pane.clear(cx));
+            cx.notify();
             return;
         }
 
         let announced = self.store.read(cx).head.clone();
-        let base = preferred_branch(&branches, announced);
+        let base = {
+            announced
+                .filter(|branch| branches.contains(branch))
+                .or_else(|| {
+                    branches
+                        .iter()
+                        .find(|branch| branch.as_str() == "main")
+                        .cloned()
+                })
+                .unwrap_or_else(|| branches[0].clone())
+        };
         let compare = current
             .filter(|branch| branches.contains(branch))
             .unwrap_or_else(|| base.clone());
 
         self.repo_path = Some(PathBuf::from(&path));
         self.error = None;
-        self.refresh_source_label();
+        self.source_label = match &self.fork {
+            Some(fork) => truncate_label(&fork.announcement.display_name()),
+            None => self.repo_path.as_ref().map_or_else(
+                || SharedString::from("No source"),
+                |path| truncate_label(&path.display().to_string()),
+            ),
+        };
         self.branches = branches.into_iter().map(SharedString::from).collect();
 
         if let Some(addr) = self.store.read(cx).addr().cloned() {
@@ -661,22 +666,6 @@ impl NewPullRequestView {
 
         self.base = SharedString::from(base);
         self.compare = SharedString::from(compare);
-        self.sync_selectors(window, cx);
-        self.reload_compare(cx);
-    }
-
-    /// Clears the checkout and shows `error`.
-    fn fail(&mut self, error: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.error = Some(error.into());
-        self.repo_path = None;
-        self.branches.clear();
-        self.merge_base = None;
-        self.commits = None;
-        self.pane.update(cx, |pane, cx| pane.clear(cx));
-        cx.notify();
-    }
-
-    fn sync_selectors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let options: Vec<(SharedString, SharedString)> = self
             .branches
             .iter()
@@ -695,9 +684,9 @@ impl NewPullRequestView {
             state.set_options(options, cx);
             state.set_selected(Some(compare), window, cx);
         });
+        self.reload_compare(cx);
     }
 
-    /// Rebuilds the source menu's checkouts, forks, and user when their inputs changed.
     fn refresh_sources(&mut self, cx: &mut Context<Self>) {
         let (addr, euc) = {
             let store = self.store.read(cx);
@@ -871,7 +860,17 @@ impl NewPullRequestView {
         }
 
         let announced = self.store.read(cx).head.clone();
-        let base = preferred_branch(&base_branches, announced);
+        let base = {
+            announced
+                .filter(|branch| base_branches.contains(branch))
+                .or_else(|| {
+                    base_branches
+                        .iter()
+                        .find(|branch| branch.as_str() == "main")
+                        .cloned()
+                })
+                .unwrap_or_else(|| base_branches[0].clone())
+        };
         let compare = compare_branches
             .iter()
             .find(|branch| branch.as_str() == "main")
@@ -884,16 +883,6 @@ impl NewPullRequestView {
             mirror_path,
         });
         self.error = None;
-        self.refresh_source_label();
-        self.base = SharedString::from(base);
-        self.compare = compare;
-        self.branches = base_branches.into_iter().map(SharedString::from).collect();
-        self.sync_selectors(window, cx);
-        self.reload_compare(cx);
-    }
-
-    /// Recomputes the compare bar's source label after a fork or checkout change.
-    fn refresh_source_label(&mut self) {
         self.source_label = match &self.fork {
             Some(fork) => truncate_label(&fork.announcement.display_name()),
             None => self.repo_path.as_ref().map_or_else(
@@ -901,6 +890,28 @@ impl NewPullRequestView {
                 |path| truncate_label(&path.display().to_string()),
             ),
         };
+        self.base = SharedString::from(base);
+        self.compare = compare;
+        self.branches = base_branches.into_iter().map(SharedString::from).collect();
+        let options: Vec<(SharedString, SharedString)> = self
+            .branches
+            .iter()
+            .map(|branch| (branch.clone(), branch.clone()))
+            .collect();
+
+        let base = self.base.clone();
+        let compare = self.compare.clone();
+
+        self.base_select.update(cx, |state, cx| {
+            state.set_options(options.clone(), cx);
+            state.set_selected(Some(base), window, cx);
+        });
+
+        self.compare_select.update(cx, |state, cx| {
+            state.set_options(options, cx);
+            state.set_selected(Some(compare), window, cx);
+        });
+        self.reload_compare(cx);
     }
 
     pub(super) fn reload_compare(&mut self, cx: &mut Context<Self>) {
@@ -1020,7 +1031,25 @@ impl Render for NewPullRequestView {
                                 )
                             }),
                     )
-                    .child(self.render_tabs(cx)),
+                    .child({
+                        let files = self.pane.read(cx).diff().map_or(0, |diff| diff.files.len());
+                        let commits = self.commits.as_ref().map_or(0, |commits| commits.len());
+
+                        Tabs::new("new-pr-tabs")
+                            .selected(self.active_tab)
+                            .tabs(move |_, _| {
+                                vec![
+                                    Tab::new("files", format!("Files ({files})"))
+                                        .lead(Icon::named(IconRole::File)),
+                                    Tab::new("commits", format!("Commits ({commits})"))
+                                        .lead(Icon::named(IconRole::GitCommit)),
+                                ]
+                            })
+                            .on_change(cx.processor(|this, index: usize, _, cx| {
+                                this.active_tab = index;
+                                cx.notify();
+                            }))
+                    }),
             )
             .child(
                 v_flex()
@@ -1030,17 +1059,4 @@ impl Render for NewPullRequestView {
                     .child(self.render_content(cx)),
             )
     }
-}
-
-/// The announced head when listed, else `main`, else the first branch.
-fn preferred_branch(branches: &[String], announced: Option<String>) -> String {
-    announced
-        .filter(|branch| branches.contains(branch))
-        .or_else(|| {
-            branches
-                .iter()
-                .find(|branch| branch.as_str() == "main")
-                .cloned()
-        })
-        .unwrap_or_else(|| branches[0].clone())
 }

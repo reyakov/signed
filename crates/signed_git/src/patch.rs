@@ -1,8 +1,8 @@
 use anyhow::Result;
+use diffy::Line;
 use diffy::patch_set::{FileOperation, FilePatch, ParseOptions, PatchSet};
-use diffy::{Hunk, Line};
 
-use crate::diff::{CommitDiff, DiffHunk, DiffLineKind, DiffStatus, FileDiff, HunkBuilder};
+use crate::diff::{CommitDiff, DiffLineKind, DiffStatus, FileDiff, HunkBuilder};
 use crate::history::FileCommit;
 
 pub struct PatchParser;
@@ -44,7 +44,28 @@ impl PatchParser {
                     ),
                     Err(_) => (0, 0),
                 };
-                (Self::commit_from_envelope(&message), insertions, deletions)
+
+                let time = message
+                    .header("Date")
+                    .and_then(|value| gix::date::parse(value.trim(), None).ok());
+
+                let commit = FileCommit::new(
+                    message.id.to_string(),
+                    message
+                        .header("Subject")
+                        .map(Self::strip_patch_prefix)
+                        .unwrap_or_default(),
+                    None,
+                    message
+                        .header("From")
+                        .map(Self::name_from_address)
+                        .unwrap_or_default(),
+                    time.map(|time| time.seconds).unwrap_or(0),
+                    time.map(FileCommit::format_date).unwrap_or_default(),
+                    Vec::new(),
+                );
+
+                (commit, insertions, deletions)
             })
             .collect()
     }
@@ -55,29 +76,6 @@ impl PatchParser {
             .into_iter()
             .map(|(commit, _, _)| commit)
             .collect()
-    }
-
-    /// Creates a commit from one parsed mbox message.
-    fn commit_from_envelope(message: &Envelope<'_>) -> FileCommit {
-        let time = message
-            .header("Date")
-            .and_then(|value| gix::date::parse(value.trim(), None).ok());
-
-        FileCommit::new(
-            message.id.to_string(),
-            message
-                .header("Subject")
-                .map(Self::strip_patch_prefix)
-                .unwrap_or_default(),
-            None,
-            message
-                .header("From")
-                .map(Self::name_from_address)
-                .unwrap_or_default(),
-            time.map(|time| time.seconds).unwrap_or(0),
-            time.map(FileCommit::format_date).unwrap_or_default(),
-            Vec::new(),
-        )
     }
 
     /// Splits `patch` on `From <40-hex> <date>` envelopes, falling back to one message.
@@ -193,7 +191,29 @@ impl PatchParser {
 
         if let Some(text) = patch.as_text() {
             for hunk in text.hunks() {
-                let (hunk, hunk_insertions, hunk_deletions) = Self::hunk_diff(hunk);
+                let old_range = hunk.old_range();
+                let new_range = hunk.new_range();
+
+                let mut builder = HunkBuilder::new(
+                    old_range.start() as u32,
+                    old_range.len() as u32,
+                    new_range.start() as u32,
+                    new_range.len() as u32,
+                );
+
+                for line in hunk.lines() {
+                    let (kind, text) = match line {
+                        Line::Context(text) => (DiffLineKind::Context, *text),
+                        Line::Delete(text) => (DiffLineKind::Deletion, *text),
+                        Line::Insert(text) => (DiffLineKind::Addition, *text),
+                    };
+
+                    let text = text.strip_suffix('\n').unwrap_or(text);
+                    let text = text.strip_suffix('\r').unwrap_or(text);
+                    builder.push(kind, text.to_owned());
+                }
+
+                let (hunk, hunk_insertions, hunk_deletions) = builder.finish();
                 insertions += hunk_insertions;
                 deletions += hunk_deletions;
                 hunks.push(hunk);
@@ -209,33 +229,6 @@ impl PatchParser {
             patch.is_binary(),
             hunks,
         )
-    }
-
-    /// Converts a diffy hunk into a `DiffHunk` with its insertion and deletion counts.
-    fn hunk_diff(hunk: &Hunk<'_, str>) -> (DiffHunk, usize, usize) {
-        let old_range = hunk.old_range();
-        let new_range = hunk.new_range();
-
-        let mut builder = HunkBuilder::new(
-            old_range.start() as u32,
-            old_range.len() as u32,
-            new_range.start() as u32,
-            new_range.len() as u32,
-        );
-
-        for line in hunk.lines() {
-            let (kind, text) = match line {
-                Line::Context(text) => (DiffLineKind::Context, *text),
-                Line::Delete(text) => (DiffLineKind::Deletion, *text),
-                Line::Insert(text) => (DiffLineKind::Addition, *text),
-            };
-
-            let text = text.strip_suffix('\n').unwrap_or(text);
-            let text = text.strip_suffix('\r').unwrap_or(text);
-            builder.push(kind, text.to_owned());
-        }
-
-        builder.finish()
     }
 }
 

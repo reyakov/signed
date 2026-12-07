@@ -11,13 +11,8 @@ fn keys() -> Keys {
 }
 
 fn announcement_event(tags: &[&[&str]]) -> Event {
-    let tags: Vec<Tag> = tags
-        .iter()
-        .map(|t| Tag::parse(t.to_vec()).expect("valid tag"))
-        .collect();
-
     EventBuilder::new(Kind::GitRepoAnnouncement)
-        .tags(tags)
+        .tags(tags.iter().map(|tag| tag.to_vec()))
         .finalize(&keys())
         .expect("signed event")
 }
@@ -207,12 +202,8 @@ const OWNER_KEYS: [&str; 3] = [
 
 fn owned_announcement_event(owner: &str, tags: &[&[&str]]) -> Event {
     let keys = Keys::new(SecretKey::from_hex(owner).expect("valid secret key"));
-    let tags: Vec<Tag> = tags
-        .iter()
-        .map(|t| Tag::parse(t.to_vec()).expect("valid tag"))
-        .collect();
     EventBuilder::new(Kind::GitRepoAnnouncement)
-        .tags(tags)
+        .tags(tags.iter().map(|tag| tag.to_vec()))
         .finalize(&keys)
         .expect("signed event")
 }

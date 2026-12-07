@@ -860,18 +860,13 @@ impl Repo {
         let mut entries: Vec<(PathBuf, bool)> = Vec::new();
 
         Self::collect_entries(workdir, workdir, &mut entries)?;
-        Self::sort_entries(&mut entries);
-
-        Ok(entries.into_iter().map(|(path, _)| path).collect())
-    }
-
-    /// Sorts directories before files, each alphabetically.
-    fn sort_entries(entries: &mut [(PathBuf, bool)]) {
         entries.sort_by(|(a, a_is_dir), (b, b_is_dir)| {
             b_is_dir
                 .cmp(a_is_dir)
                 .then_with(|| a.as_os_str().cmp(b.as_os_str()))
         });
+
+        Ok(entries.into_iter().map(|(path, _)| path).collect())
     }
 
     /// Lists every path in the tree of commit `id`, directories first like `entries`.
@@ -896,7 +891,11 @@ impl Repo {
             entries.push((path, false));
         }
 
-        Self::sort_entries(&mut entries);
+        entries.sort_by(|(a, a_is_dir), (b, b_is_dir)| {
+            b_is_dir
+                .cmp(a_is_dir)
+                .then_with(|| a.as_os_str().cmp(b.as_os_str()))
+        });
         entries.dedup_by(|a, b| a.0 == b.0);
 
         Ok(entries.into_iter().map(|(path, _)| path).collect())

@@ -38,12 +38,10 @@ impl PushOutcome {
             .count()
     }
 
-    fn failing(&self) -> impl Iterator<Item = &GraspServer> {
-        self.servers.iter().filter(|server| server.reason.is_some())
-    }
-
     pub fn failure_summary(&self) -> String {
-        self.failing()
+        self.servers
+            .iter()
+            .filter(|server| server.reason.is_some())
             .map(|server| {
                 let reason =
                     utils::flatten_whitespace(server.reason.as_deref().unwrap_or("unknown error"));

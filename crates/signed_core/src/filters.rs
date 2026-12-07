@@ -45,22 +45,25 @@ impl Filters {
             || ACTIVITY_KINDS.contains(&kind)
     }
 
-    fn tag_kind(event: &Event, name: &str) -> Option<Kind> {
-        event
-            .tags
-            .iter()
-            .find(|tag| tag.kind() == name)
-            .and_then(|tag| tag.content())
-            .and_then(|value| value.parse::<Kind>().ok())
-    }
-
     pub(crate) fn is_git_comment(event: &Event) -> bool {
         event.kind == Kind::Comment
-            && Self::tag_kind(event, "K").is_some_and(|kind| GIT_ROOT_KINDS.contains(&kind))
+            && event
+                .tags
+                .iter()
+                .find(|tag| tag.kind() == "K")
+                .and_then(|tag| tag.content())
+                .and_then(|value| value.parse::<Kind>().ok())
+                .is_some_and(|kind| GIT_ROOT_KINDS.contains(&kind))
     }
 
     pub(crate) fn is_git_status(event: &Event) -> bool {
-        Self::tag_kind(event, "k").is_some_and(|kind| GIT_ROOT_KINDS.contains(&kind))
+        event
+            .tags
+            .iter()
+            .find(|tag| tag.kind() == "k")
+            .and_then(|tag| tag.content())
+            .and_then(|value| value.parse::<Kind>().ok())
+            .is_some_and(|kind| GIT_ROOT_KINDS.contains(&kind))
     }
 
     pub fn statuses_for(roots: impl IntoIterator<Item = EventId>) -> Filter {
@@ -130,16 +133,12 @@ impl Filters {
         ]
     }
 
-    fn notification_comments(me: PublicKey) -> Filter {
-        Filter::new()
-            .kind(Kind::Comment)
-            .custom_tags(SingleLetterTag::UPPERCASE_P, [me.to_hex()])
-            .custom_tags(SingleLetterTag::UPPERCASE_K, ["1621", "1617", "1618"])
-    }
-
     pub fn notifications(me: PublicKey) -> Vec<Filter> {
         vec![
-            Self::notification_comments(me),
+            Filter::new()
+                .kind(Kind::Comment)
+                .custom_tags(SingleLetterTag::UPPERCASE_P, [me.to_hex()])
+                .custom_tags(SingleLetterTag::UPPERCASE_K, ["1621", "1617", "1618"]),
             Filter::new().kinds(NOTIFICATION_KINDS).pubkey(me),
         ]
     }
@@ -156,14 +155,12 @@ impl Filters {
         Filter::new().kind(Kind::RepoState)
     }
 
-    fn deletions_since() -> Timestamp {
-        let now = Timestamp::now().as_secs();
-        Timestamp::from_secs(now - now % 86_400) - Self::DELETIONS_LOOKBACK
-    }
-
     pub fn deletions() -> Filter {
         Filter::new()
             .kinds([Kind::EventDeletion, Kind::RequestToVanish])
-            .since(Self::deletions_since())
+            .since({
+                let now = Timestamp::now().as_secs();
+                Timestamp::from_secs(now - now % 86_400) - Self::DELETIONS_LOOKBACK
+            })
     }
 }

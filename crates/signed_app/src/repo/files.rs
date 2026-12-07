@@ -247,7 +247,23 @@ impl RepoFilesView {
 
         for path in previewed {
             if !present.contains(&path) {
-                self.drop_preview_of(&path);
+                if let Some(FileContent::Text(text)) = self.files.remove(&path) {
+                    self.preview_bytes -= text.len();
+                }
+
+                self.commits.remove(&path);
+
+                if self.selected_file.as_deref() == Some(path.as_str()) {
+                    self.selected_file = None;
+                }
+
+                if self.md.as_ref().and_then(|md| md.path.as_deref()) == Some(path.as_str()) {
+                    self.md = None;
+                }
+
+                if self.code.as_ref().map(|code| code.path.as_ref()) == Some(path.as_str()) {
+                    self.code = None;
+                }
                 changed = true;
             }
         }
@@ -666,26 +682,6 @@ impl RepoFilesView {
         });
 
         self.tasks.push(task);
-    }
-
-    fn drop_preview_of(&mut self, path: &str) {
-        if let Some(FileContent::Text(text)) = self.files.remove(path) {
-            self.preview_bytes -= text.len();
-        }
-
-        self.commits.remove(path);
-
-        if self.selected_file.as_deref() == Some(path) {
-            self.selected_file = None;
-        }
-
-        if self.md.as_ref().and_then(|md| md.path.as_deref()) == Some(path) {
-            self.md = None;
-        }
-
-        if self.code.as_ref().map(|code| code.path.as_ref()) == Some(path) {
-            self.code = None;
-        }
     }
 
     fn evict_previews(&mut self) {

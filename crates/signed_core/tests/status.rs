@@ -13,7 +13,7 @@ fn root_event_id() -> EventId {
 
 fn status_event(author: &Keys, kind: Kind, root: EventId, created_at: u64) -> Event {
     EventBuilder::new(kind)
-        .tags([Tag::event(root)])
+        .tags([Nip01Tag::event(root)])
         .custom_created_at(Timestamp::from(created_at))
         .finalize(author)
         .expect("signed event")

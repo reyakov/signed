@@ -129,14 +129,10 @@ impl Inbox {
         Ok((items, unread_count))
     }
 
-    fn inbox_state_d_tag(me: PublicKey) -> String {
-        format!("signed-inbox-state:{}", me.to_hex())
-    }
-
     fn state_filter(me: PublicKey) -> Filter {
         Filter::new()
             .kind(Kind::ApplicationSpecificData)
-            .identifier(Self::inbox_state_d_tag(me))
+            .identifier(format!("signed-inbox-state:{}", me.to_hex()))
     }
 
     async fn load_state(client: &Client, me: PublicKey) -> Result<Option<InboxReadState>, Error> {
@@ -166,7 +162,10 @@ impl Inbox {
 
         let event = EventBuilder::new(Kind::ApplicationSpecificData)
             .content(serde_json::to_string(state)?)
-            .tags([Tag::identifier(Self::inbox_state_d_tag(me))])
+            .tags([Nip01Tag::identifier(format!(
+                "signed-inbox-state:{}",
+                me.to_hex()
+            ))])
             .finalize(&Keys::generate())?;
 
         db.save_event(&event).await?;

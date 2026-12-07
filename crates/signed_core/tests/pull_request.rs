@@ -25,11 +25,19 @@ fn patch_event(content: &str, tags: Vec<Tag>, created_at: u64) -> Event {
         .expect("signed event")
 }
 
+fn tag(fields: &[&str]) -> Tag {
+    Tags::parse([fields])
+        .expect("valid tag")
+        .into_iter()
+        .next()
+        .expect("valid tag")
+}
+
 #[test]
 fn pull_request_patch_joins_the_whole_patch_set() {
     let root = patch_event("patch-one", vec![], 100);
-    let second = patch_event("patch-two", vec![Tag::event(root.id)], 200);
-    let pr = pr_event("description", vec![Tag::event(root.id)]);
+    let second = patch_event("patch-two", vec![tag(&["e", &root.id.to_hex()])], 200);
+    let pr = pr_event("description", vec![tag(&["e", &root.id.to_hex()])]);
 
     assert_eq!(
         PullRequest::new(&pr).patch([&root, &second]),
@@ -44,9 +52,9 @@ fn pull_request_patch_joins_the_whole_patch_set() {
 #[test]
 fn pull_request_patches_walks_the_reply_chain_in_order() {
     let root = patch_event("patch-one", vec![], 100);
-    let second = patch_event("patch-two", vec![Tag::event(root.id)], 200);
-    let third = patch_event("patch-three", vec![Tag::event(second.id)], 300);
-    let pr = pr_event("description", vec![Tag::event(root.id)]);
+    let second = patch_event("patch-two", vec![tag(&["e", &root.id.to_hex()])], 200);
+    let third = patch_event("patch-three", vec![tag(&["e", &second.id.to_hex()])], 300);
+    let pr = pr_event("description", vec![tag(&["e", &root.id.to_hex()])]);
 
     let series = PullRequest::new(&pr).patches([&third, &root, &second]);
     assert_eq!(
@@ -64,16 +72,10 @@ fn pull_request_patches_finds_the_set_via_the_tip_commit() {
     let tip = "1111111111111111111111111111111111111111";
     let last = patch_event(
         "patch-two",
-        vec![
-            Tag::event(root.id),
-            Tag::parse(["r", tip]).expect("valid tag"),
-        ],
+        vec![tag(&["e", &root.id.to_hex()]), tag(&["r", tip])],
         200,
     );
-    let pr = pr_event(
-        "description",
-        vec![Tag::parse(["c", tip]).expect("valid tag")],
-    );
+    let pr = pr_event("description", vec![tag(&["c", tip])]);
 
     let series = PullRequest::new(&pr).patches([&root, &last]);
     assert_eq!(
@@ -99,10 +101,7 @@ fn signed_at(kind: Kind, tags: Vec<Tag>, created_at: u64) -> Event {
 fn pr_root() -> Event {
     signed_at(
         Kind::GitPullRequest,
-        vec![
-            Tag::parse(["c", COMMIT_HEX]).expect("valid tag"),
-            Tag::parse(["branch-name", "feature/x"]).expect("valid tag"),
-        ],
+        vec![tag(&["c", COMMIT_HEX]), tag(&["branch-name", "feature/x"])],
         100,
     )
 }
@@ -115,13 +114,13 @@ fn latest_update_picks_newest_revision_of_the_root() {
     let revision = |created_at: u64| {
         signed_at(
             Kind::GitPullRequestUpdate,
-            vec![Tag::parse(["E", &root_hex]).expect("valid tag")],
+            vec![tag(&["E", &root_hex])],
             created_at,
         )
     };
     let unrelated = signed_at(
         Kind::GitPullRequestUpdate,
-        vec![Tag::parse(["E", OTHER_ROOT_HEX]).expect("valid tag")],
+        vec![tag(&["E", OTHER_ROOT_HEX])],
         999,
     );
 
@@ -141,7 +140,7 @@ fn latest_update_ignores_other_authors() {
             .expect("valid secret key"),
     );
     let stranger = EventBuilder::new(Kind::GitPullRequestUpdate)
-        .tags([Tag::parse(["E", &root_hex]).expect("valid tag")])
+        .tags([tag(&["E", &root_hex])])
         .custom_created_at(Timestamp::from(999))
         .finalize(&other)
         .expect("signed event");

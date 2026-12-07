@@ -136,11 +136,6 @@ impl Alert {
         self.on_dismiss = Some(Rc::new(handler));
         self
     }
-
-    fn rekey(mut self, id: usize) -> Self {
-        self.id = ElementId::from(id);
-        self
-    }
 }
 
 impl gpui::Styled for Alert {
@@ -296,7 +291,10 @@ impl Alerts {
 
         self.entries.push(AlertEntry {
             id,
-            alert: alert.rekey(id),
+            alert: {
+                alert.id = ElementId::from(id);
+                alert
+            },
             on_dismiss,
         });
 

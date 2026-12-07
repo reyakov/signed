@@ -18,7 +18,32 @@ pub(crate) struct KdeScheme {
 impl KdeScheme {
     /// Parses kdeglobals text.
     pub(crate) fn parse(text: &str) -> Self {
-        let groups = parse_groups(text);
+        let groups = {
+            let mut groups: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
+            let mut section: Option<&str> = None;
+
+            for line in text.lines() {
+                let line = line.trim();
+
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+
+                if let Some(rest) = line.strip_prefix('[') {
+                    section = Some(rest.split(']').next().unwrap_or(rest));
+                    continue;
+                }
+
+                if let (Some(section), Some((key, value))) = (section, line.split_once('=')) {
+                    groups
+                        .entry(section)
+                        .or_default()
+                        .insert(key.trim(), value.trim());
+                }
+            }
+
+            groups
+        };
 
         let background = groups
             .get("Colors:Window")
@@ -53,30 +78,6 @@ impl KdeScheme {
             source: SourceKind::Kde,
         }
     }
-}
-
-fn parse_groups(text: &str) -> HashMap<&str, HashMap<&str, &str>> {
-    let mut groups: HashMap<&str, HashMap<&str, &str>> = HashMap::new();
-    let mut section: Option<&str> = None;
-
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix('[') {
-            section = Some(rest.split(']').next().unwrap_or(rest));
-            continue;
-        }
-        if let (Some(section), Some((key, value))) = (section, line.split_once('=')) {
-            groups
-                .entry(section)
-                .or_default()
-                .insert(key.trim(), value.trim());
-        }
-    }
-
-    groups
 }
 
 fn group_color<'a>(group: &'a HashMap<&'a str, &'a str>, key: &str) -> Option<Hsla> {

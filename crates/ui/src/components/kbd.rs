@@ -10,9 +10,9 @@
 //! ```
 
 use gpui::{
-    Action, App, InteractiveElement as _, IntoElement, KeyBinding, KeyContext, Keystroke,
-    OperatingSystem, ParentElement as _, RenderOnce, SharedString, StyleRefinement, Styled as _,
-    Window, div, relative,
+    Action, App, InteractiveElement as _, IntoElement, KeyContext, Keystroke, OperatingSystem,
+    ParentElement as _, RenderOnce, SharedString, StyleRefinement, Styled as _, Window, div,
+    relative,
 };
 
 use crate::components::common::StyledExt as _;
@@ -58,11 +58,6 @@ impl Kbd {
             }
             None => window.highest_precedence_binding_for_action(action),
         }?;
-        Self::from_binding(&binding)
-    }
-
-    /// Shows the binding's keystroke as the keymap holds it.
-    fn from_binding(binding: &KeyBinding) -> Option<Self> {
         binding.keystrokes().first().map(|stroke| {
             Self::new(Keystroke {
                 modifiers: *stroke.modifiers(),

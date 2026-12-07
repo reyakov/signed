@@ -73,7 +73,9 @@ impl ProfileView {
         let mut subscriptions = vec![];
 
         subscriptions.push(cx.observe(&store, |this, _store, cx| {
-            this.sync_repositories(cx);
+            let repositories = repository_items(this.store.read(cx), &this.public_key);
+            this.repositories = Arc::new(repositories);
+            cx.notify();
         }));
 
         subscriptions.push(
@@ -155,12 +157,6 @@ impl ProfileView {
         self.activity_task = Some(task);
     }
 
-    fn sync_repositories(&mut self, cx: &mut Context<Self>) {
-        let repositories = repository_items(self.store.read(cx), &self.public_key);
-        self.repositories = Arc::new(repositories);
-        cx.notify();
-    }
-
     fn render_identity(&self, cx: &App) -> impl IntoElement {
         let profile = self.directory.read(cx).profile(&self.public_key, cx);
         let name = profile.name();
@@ -188,46 +184,6 @@ impl ProfileView {
                         .child(about),
                 )
             })
-    }
-
-    fn render_repositories(&self, _cx: &App) -> impl IntoElement {
-        v_flex()
-            .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .w_full()
-                    .text_center()
-                    .text_sm()
-                    .font_semibold()
-                    .child("Repositories"),
-            )
-            .when(self.repositories.is_empty(), |this| {
-                this.child(EmptyState::new("No repositories yet"))
-            })
-            .children(
-                self.repositories
-                    .iter()
-                    .map(|item| RepositoryRow::new(item, &self.workspace)),
-            )
-    }
-
-    fn render_activity(&self, _cx: &App) -> impl IntoElement {
-        v_flex()
-            .w_full()
-            .gap_3()
-            .child(
-                div()
-                    .w_full()
-                    .text_center()
-                    .text_sm()
-                    .font_semibold()
-                    .child("Recent activity"),
-            )
-            .when(self.activities.is_empty(), |this| {
-                this.child(EmptyState::new("No activity yet"))
-            })
-            .children(self.activities.iter().cloned().map(ActivityRow::new))
     }
 }
 
@@ -261,8 +217,44 @@ impl Render for ProfileView {
                         .px_6()
                         .gap_10()
                         .child(self.render_identity(cx))
-                        .child(self.render_repositories(cx))
-                        .child(self.render_activity(cx)),
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Repositories"),
+                                )
+                                .when(self.repositories.is_empty(), |this| {
+                                    this.child(EmptyState::new("No repositories yet"))
+                                })
+                                .children(
+                                    self.repositories
+                                        .iter()
+                                        .map(|item| RepositoryRow::new(item, &self.workspace)),
+                                ),
+                        )
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_center()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .child("Recent activity"),
+                                )
+                                .when(self.activities.is_empty(), |this| {
+                                    this.child(EmptyState::new("No activity yet"))
+                                })
+                                .children(self.activities.iter().cloned().map(ActivityRow::new)),
+                        ),
                 ),
             )
     }

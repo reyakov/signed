@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Error, anyhow, bail};
-use bitcoin_hashes::sha1::Hash as Sha1Hash;
 use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Global, Task, WeakEntity};
 use nostr::event::IntoEventBuilder;
 use nostr::nips::nip19::Nip19Coordinate;
@@ -665,14 +664,19 @@ impl Backend {
             let commit = work.await?;
             let commit_sha = Sha1Hash::from_str(&commit).map_err(|_| anyhow!("invalid id"))?;
 
-            let announcement = Self::build_announcement(
-                &repo_id,
-                &name,
-                &description,
-                &owner,
-                &servers,
-                Some(commit_sha),
-            );
+            let announcement = GitRepositoryAnnouncement {
+                id: repo_id.clone(),
+                name: Some(name.clone()),
+                description: (!description.is_empty()).then(|| description.clone()),
+                web: Vec::new(),
+                clone: servers
+                    .iter()
+                    .filter_map(|relay| grasp_clone_url(relay, &owner, &repo_id))
+                    .collect(),
+                relays: servers.clone(),
+                euc: Some(commit_sha),
+                maintainers: Vec::new(),
+            };
 
             let state = SyncState {
                 refs: vec![GitRef {
@@ -743,8 +747,19 @@ impl Backend {
             }
 
             let euc = euc.and_then(|commit: String| Sha1Hash::from_str(&commit).ok());
-            let ann =
-                Self::build_announcement(&repo_id, &name, &description, &owner, &servers, euc);
+            let ann = GitRepositoryAnnouncement {
+                id: repo_id.clone(),
+                name: Some(name.clone()),
+                description: (!description.is_empty()).then(|| description.clone()),
+                web: Vec::new(),
+                clone: servers
+                    .iter()
+                    .filter_map(|relay| grasp_clone_url(relay, &owner, &repo_id))
+                    .collect(),
+                relays: servers.clone(),
+                euc,
+                maintainers: Vec::new(),
+            };
 
             let on_step = &mut Self::push_progress(this.clone(), addr.clone());
             let event = Self::try_announce(&client, &signer, &state, ann, cx, on_step).await?;
@@ -1422,29 +1437,6 @@ impl Backend {
         )
         .await
         .map(|_| ())
-    }
-
-    fn build_announcement(
-        repo_id: &str,
-        name: &str,
-        description: &str,
-        owner: &str,
-        servers: &[RelayUrl],
-        euc: Option<Sha1Hash>,
-    ) -> GitRepositoryAnnouncement {
-        GitRepositoryAnnouncement {
-            id: repo_id.to_owned(),
-            name: Some(name.to_owned()),
-            description: (!description.is_empty()).then(|| description.to_owned()),
-            web: Vec::new(),
-            clone: servers
-                .iter()
-                .filter_map(|relay| grasp_clone_url(relay, owner, repo_id))
-                .collect(),
-            relays: servers.to_vec(),
-            euc,
-            maintainers: Vec::new(),
-        }
     }
 
     /// Announces the repository and pushes its refs to the grasp servers,

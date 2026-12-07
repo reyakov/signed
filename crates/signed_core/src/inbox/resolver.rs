@@ -19,7 +19,7 @@ where
     pub fn notification_root(&self, event: &Event) -> Option<EventId> {
         match event.kind {
             Kind::GitIssue | Kind::GitPullRequest => Some(event.id),
-            Kind::GitPatch => Some(match self.first_e_id(event) {
+            Kind::GitPatch => Some(match self.first_tag_id(event, "e") {
                 Some(parent) => self.resolve_thread_root(parent),
                 None => event.id,
             }),
@@ -28,13 +28,16 @@ where
                 _ => None,
             },
             Kind::GitPullRequestUpdate => self
-                .first_uppercase_e_id(event)
+                .first_tag_id(event, "E")
                 .map(|root| self.resolve_thread_root(root)),
             Kind::GitStatusOpen
             | Kind::GitStatusApplied
             | Kind::GitStatusClosed
-            | Kind::GitStatusDraft => self
-                .nip10_root_id(event)
+            | Kind::GitStatusDraft => event
+                .tags
+                .iter()
+                .find_map(|tag| self.e_tag_with_marker(tag, "root"))
+                .or_else(|| self.first_tag_id(event, "e"))
                 .map(|root| self.resolve_thread_root(root)),
             _ => None,
         }
@@ -82,8 +85,7 @@ where
                 return None;
             }
 
-            let slice = tag.as_slice();
-            let is_mention = slice.len() == 4 && slice[3] == "mention";
+            let is_mention = tag.len() == 4 && tag.get(3) == Some("mention");
 
             if is_mention {
                 return None;
@@ -95,25 +97,6 @@ where
             return Some(id);
         }
 
-        self.first_uppercase_e_id(event)
-    }
-
-    /// Reads the NIP-10 `root` marker, falling back to the first `e` tag.
-    fn nip10_root_id(&self, event: &Event) -> Option<EventId> {
-        event
-            .tags
-            .iter()
-            .find_map(|tag| self.e_tag_with_marker(tag, "root"))
-            .or_else(|| self.first_e_id(event))
-    }
-
-    /// Reads the first lowercase `e` tag id.
-    fn first_e_id(&self, event: &Event) -> Option<EventId> {
-        self.first_tag_id(event, "e")
-    }
-
-    /// Reads the first uppercase `E` tag id.
-    fn first_uppercase_e_id(&self, event: &Event) -> Option<EventId> {
         self.first_tag_id(event, "E")
     }
 
@@ -129,10 +112,8 @@ where
     }
 
     /// Parses a four-value `e` tag carrying the given marker.
-    fn e_tag_with_marker(&self, tag: &Tag, marker: &str) -> Option<EventId> {
-        let slice = tag.as_slice();
-
-        if tag.kind() != "e" || slice.len() != 4 || slice[3] != marker {
+    fn e_tag_with_marker(&self, tag: TagRef<'_>, marker: &str) -> Option<EventId> {
+        if tag.kind() != "e" || tag.len() != 4 || tag.get(3) != Some(marker) {
             return None;
         }
 

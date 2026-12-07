@@ -164,13 +164,6 @@ pub enum ThemeVariant {
 }
 
 impl ThemeVariant {
-    fn from_appearance(appearance: WindowAppearance) -> Self {
-        match appearance {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self::Light,
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self::Dark,
-        }
-    }
-
     /// Classifies a surface by its lightness, for platforms that state no mode.
     pub fn by_lightness(background: Hsla) -> Self {
         if background.l >= 0.5 {
@@ -230,24 +223,6 @@ impl Theme {
         ".SystemUIFont"
     }
 
-    fn from_resolved(resolved: ResolvedTheme) -> Self {
-        Self {
-            variant: resolved.variant,
-            colors: resolved.colors,
-            material: resolved.material,
-            ramps: resolved.ramps,
-            radius: resolved.radius,
-            elevations: resolved.elevations,
-            motion: resolved.motion,
-            scrollbar: resolved.scrollbar,
-            titlebar_height: resolved.titlebar_height,
-            root_font_size: resolved.root_font_size,
-            mono_font: resolved.mono_font,
-            accessibility: resolved.accessibility,
-            window_background: resolved.window_background,
-        }
-    }
-
     /// Installs the engine with the platform source, its watchers, and the initial theme.
     pub fn init(cx: &mut App) {
         Self::init_with(cx, platform_source());
@@ -292,7 +267,10 @@ impl Theme {
 
     /// Synchronizes the theme from the window's appearance.
     pub fn sync_from_window(window: &mut Window, cx: &mut App) {
-        let window_variant = ThemeVariant::from_appearance(window.appearance());
+        let window_variant = match window.appearance() {
+            WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeVariant::Light,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeVariant::Dark,
+        };
         let theme = cx.global::<Theme>();
         let engine = cx.global::<ThemeEngine>();
 
@@ -416,10 +394,6 @@ impl Elevation {
         Self::new([key, Shadow::none()])
     }
 
-    fn layered(key: Shadow, ambient: Shadow) -> Self {
-        Self::new([key, ambient])
-    }
-
     /// How far the shadow layers paint past the element's bounds.
     pub fn bleed(&self) -> Pixels {
         self.layers.iter().fold(px(0.), |bleed, layer| {
@@ -466,14 +440,14 @@ impl Elevations {
         }
 
         Self {
-            popover: Elevation::layered(
+            popover: Elevation::new([
                 Shadow::black(0., 4., 24., 0.12),
                 Shadow::black(0., 1., 1., 0.05),
-            ),
-            dialog: Elevation::layered(
+            ]),
+            dialog: Elevation::new([
                 Shadow::black(0., 8., 40., 0.14),
                 Shadow::black(0., 1., 2., 0.06),
-            ),
+            ]),
             control: Elevation::single(Shadow::black(0., 1., 2., 0.1)),
             pane: Elevation::none(),
         }
@@ -550,7 +524,10 @@ impl ThemeEngine {
     pub(crate) fn reapply(cx: &mut App) {
         let (preset, mode_override, custom, system) = {
             let engine = cx.global::<Self>();
-            let system_appearance = ThemeVariant::from_appearance(cx.window_appearance());
+            let system_appearance = match cx.window_appearance() {
+                WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeVariant::Light,
+                WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeVariant::Dark,
+            };
             let preset = engine.preset.as_ref().map(|(_, def)| def.clone());
             let mode_override = engine.mode_override;
             let custom = engine.custom.clone();
@@ -571,7 +548,21 @@ impl ThemeEngine {
 
         cx.set_reduce_motion(resolved.accessibility.reduce_motion);
 
-        let theme = Theme::from_resolved(resolved);
+        let theme = Theme {
+            variant: resolved.variant,
+            colors: resolved.colors,
+            material: resolved.material,
+            ramps: resolved.ramps,
+            radius: resolved.radius,
+            elevations: resolved.elevations,
+            motion: resolved.motion,
+            scrollbar: resolved.scrollbar,
+            titlebar_height: resolved.titlebar_height,
+            root_font_size: resolved.root_font_size,
+            mono_font: resolved.mono_font,
+            accessibility: resolved.accessibility,
+            window_background: resolved.window_background,
+        };
         let theme_changed = cx.try_global::<Theme>() != Some(&theme);
 
         if theme_changed {

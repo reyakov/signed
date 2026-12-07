@@ -138,13 +138,6 @@ impl Axis {
         }
     }
 
-    fn with_along(self, position: Point<Pixels>, along: Pixels) -> Point<Pixels> {
-        match self {
-            Axis::Vertical => point(position.x, along),
-            Axis::Horizontal => point(along, position.y),
-        }
-    }
-
     fn viewport_along(self, viewport: &Bounds<Pixels>) -> Pixels {
         match self {
             Axis::Vertical => viewport.size.height,
@@ -399,10 +392,6 @@ impl Scrollbar {
         self
     }
 
-    fn state_key(name: &'static str, id: &ElementId) -> ElementId {
-        ElementId::NamedChild(Arc::new(id.clone()), SharedString::from(name))
-    }
-
     /// Pure thumb geometry for an overlay scrollbar.
     fn thumb_geometry(
         viewport: Pixels,
@@ -420,14 +409,6 @@ impl Scrollbar {
         let progress = (-offset / overflow).clamp(0., 1.);
         let travel = track - length;
         (length, travel * progress)
-    }
-
-    /// An overlay scrollbar thumb's style for one paint: `None` hides it.
-    fn thumb_style(color: Hsla, alpha: f32) -> Option<Hsla> {
-        (alpha > 0.0).then_some(Hsla {
-            a: color.a * alpha,
-            ..color
-        })
     }
 
     fn paint(
@@ -464,10 +445,19 @@ impl Scrollbar {
             ScrollbarVisibility::Autohide => true,
         };
 
-        let autohide_state =
-            autohide.then(|| Autohide::new(Self::state_key("autohide", id), window, cx));
+        let autohide_state = autohide.then(|| {
+            Autohide::new(
+                ElementId::NamedChild(Arc::new(id.clone()), SharedString::from("autohide")),
+                window,
+                cx,
+            )
+        });
 
-        let drag = window.use_keyed_state(Self::state_key("thumb-drag", id), cx, |_, _| Drag::None);
+        let drag = window.use_keyed_state(
+            ElementId::NamedChild(Arc::new(id.clone()), SharedString::from("thumb-drag")),
+            cx,
+            |_, _| Drag::None,
+        );
         let dragging = drag.read(cx).is_some();
 
         let alpha = match &autohide_state {
@@ -475,7 +465,12 @@ impl Scrollbar {
             None => 1.0,
         };
 
-        if let Some(color) = Self::thumb_style(color, alpha) {
+        let thumb_color = (alpha > 0.0).then_some(Hsla {
+            a: color.a * alpha,
+            ..color
+        });
+
+        if let Some(color) = thumb_color {
             window.paint_quad(fill(thumb_bounds, color).corner_radii(width / 2.0));
         }
 
@@ -520,7 +515,12 @@ impl Scrollbar {
                         - thumb_length / 2.0)
                         .clamp(Pixels::ZERO, track_length - thumb_length);
                     let offset = -(thumb_start / (track_length - thumb_length)) * max_offset;
-                    handle.set_offset(axis.with_along(handle.offset(), offset));
+                    let position = handle.offset();
+                    let moved = match axis {
+                        Axis::Vertical => point(position.x, offset),
+                        Axis::Horizontal => point(offset, position.y),
+                    };
+                    handle.set_offset(moved);
                     cx.notify(view);
                     offset
                 } else {
@@ -571,7 +571,12 @@ impl Scrollbar {
                 let scale = max_offset / (track_length - thumb_length);
                 let offset = (start_offset - (axis.along(event.position) - start_position) * scale)
                     .clamp(-max_offset, Pixels::ZERO);
-                handle.set_offset(axis.with_along(handle.offset(), offset));
+                let position = handle.offset();
+                let moved = match axis {
+                    Axis::Vertical => point(position.x, offset),
+                    Axis::Horizontal => point(offset, position.y),
+                };
+                handle.set_offset(moved);
                 cx.notify(view);
             }
         });

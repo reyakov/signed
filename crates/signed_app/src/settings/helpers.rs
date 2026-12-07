@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use gpui::{
-    App, AppContext as _, Div, ElementId, Entity, IntoElement, ParentElement as _,
-    PathPromptOptions, SharedString, Styled as _, WeakEntity, Window, div, px,
+    App, AppContext as _, ElementId, Entity, IntoElement, ParentElement as _, PathPromptOptions,
+    SharedString, Styled as _, WeakEntity, Window, div, px,
 };
 use settings::{AppearanceMode, EventFetchingStrategy, SettingsStore};
 use ui::button::{Button, ButtonVariant};
@@ -24,23 +24,6 @@ use crate::shared::log_dropped;
 /// The name of the command line tool's binary.
 const CLI_NAME: &str = "si";
 
-/// The title and description a settings row or block opens with.
-fn setting_header(
-    cx: &App,
-    title: impl Into<SharedString>,
-    description: impl Into<SharedString>,
-) -> Div {
-    v_flex()
-        .gap_1()
-        .child(div().text_sm().font_semibold().child(title.into()))
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().colors.muted_foreground)
-                .child(description.into()),
-        )
-}
-
 /// A settings row with the label and description on the left and the control on the right.
 pub fn setting_row(
     cx: &App,
@@ -52,7 +35,19 @@ pub fn setting_row(
         .w_full()
         .justify_between()
         .gap_4()
-        .child(setting_header(cx, title, description).flex_1().min_w_0())
+        .child(
+            v_flex()
+                .gap_1()
+                .child(div().text_sm().font_semibold().child(title.into()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().colors.muted_foreground)
+                        .child(description.into()),
+                )
+                .flex_1()
+                .min_w_0(),
+        )
         .child(div().w(px(200.)).flex_shrink_0().child(control))
 }
 
@@ -66,7 +61,17 @@ pub fn setting_block(
     v_flex()
         .w_full()
         .gap_3()
-        .child(setting_header(cx, title, description))
+        .child(
+            v_flex()
+                .gap_1()
+                .child(div().text_sm().font_semibold().child(title.into()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().colors.muted_foreground)
+                        .child(description.into()),
+                ),
+        )
         .child(control)
 }
 
@@ -484,25 +489,17 @@ pub(crate) fn cli_install(binary: Option<&Path>, dirs: &[PathBuf]) -> CliInstall
     for dir in dirs {
         let link = dir.join(name);
 
-        if is_cli_link(&link, binary) {
+        #[cfg(windows)]
+        let installed = link.is_file();
+        #[cfg(not(windows))]
+        let installed = std::fs::read_link(&link).is_ok_and(|target| target == binary);
+
+        if installed {
             return CliInstall::Installed(link);
         }
     }
 
     CliInstall::NotInstalled
-}
-
-/// Whether `link` is this app's installed `binary`.
-fn is_cli_link(link: &Path, binary: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        link.is_file()
-    }
-
-    #[cfg(not(windows))]
-    {
-        std::fs::read_link(link).is_ok_and(|target| target == binary)
-    }
 }
 
 /// Installs `binary` into the first folder of `dirs` that accepts it, returning the installed path.
@@ -602,24 +599,23 @@ pub(crate) fn install_cli_button(
         .disabled(matches!(cli, CliInstall::Missing))
         .on_click({
             let this = this.clone();
-            move |_, _, cx| install_cli(&this, cx)
+            move |_, _, cx| {
+                let installed = paths::sibling_binary(CLI_NAME)
+                    .with_context(|| "the `si` binary was not found next to the app")
+                    .and_then(|binary| install_cli_binary(&binary, &cli_install_dirs()));
+
+                log_dropped(this.update(cx, |dialog, cx| {
+                    dialog.cli = current_cli_install();
+
+                    if let Err(error) = &installed {
+                        cx.toast(
+                            Toast::new(format!("Failed to install `si`: {error:#}"))
+                                .icon(IconRole::Warning),
+                        );
+                    }
+
+                    cx.notify();
+                }));
+            }
         })
-}
-
-fn install_cli(this: &WeakEntity<SettingsDialog>, cx: &mut App) {
-    let installed = paths::sibling_binary(CLI_NAME)
-        .with_context(|| "the `si` binary was not found next to the app")
-        .and_then(|binary| install_cli_binary(&binary, &cli_install_dirs()));
-
-    log_dropped(this.update(cx, |dialog, cx| {
-        dialog.refresh_cli();
-
-        if let Err(error) = &installed {
-            cx.toast(
-                Toast::new(format!("Failed to install `si`: {error:#}")).icon(IconRole::Warning),
-            );
-        }
-
-        cx.notify();
-    }));
 }

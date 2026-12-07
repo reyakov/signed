@@ -67,17 +67,19 @@ impl AppRoot {
         subscriptions.push(cx.subscribe_in(
             &backend,
             window,
-            |this, _backend, event, window, cx| {
+            |_this, _backend, event, window, cx| {
                 match event {
                     BackendEvent::PassphraseRequired => {
-                        this.open_passphrase(cx);
+                        let dialog = PassphraseDialog::new(cx);
+                        cx.open_dialog(dialog);
                     }
                     BackendEvent::Error(message) => {
                         cx.toast(Toast::new(message).icon(IconRole::Warning));
                     }
                     BackendEvent::SignerChanged => {
                         cx.defer_in(window, |this, window, cx| {
-                            this.reset_to_explore(window, cx);
+                            this.panels.update(cx, |panels, cx| panels.clear(cx));
+                            ExploreView::open(&this.panels, cx.weak_entity(), window, cx);
                         });
                     }
                     _ => {}
@@ -96,9 +98,11 @@ impl AppRoot {
         let backend_deferred = backend.clone();
         cx.defer_in(window, move |this, window, cx| {
             if backend_deferred.read(cx).passphrase_required() {
-                this.open_passphrase(cx);
+                let dialog = PassphraseDialog::new(cx);
+                cx.open_dialog(dialog);
             }
-            this.reset_to_explore(window, cx);
+            this.panels.update(cx, |panels, cx| panels.clear(cx));
+            ExploreView::open(&this.panels, cx.weak_entity(), window, cx);
         });
 
         Self {
@@ -107,11 +111,6 @@ impl AppRoot {
             appearance: settings.read(cx).settings().appearance,
             _subscriptions: subscriptions,
         }
-    }
-
-    fn open_passphrase(&mut self, cx: &mut Context<Self>) {
-        let dialog = PassphraseDialog::new(cx);
-        cx.open_dialog(dialog);
     }
 
     /// Builds the window root with the app shell inside it.
@@ -138,12 +137,6 @@ impl AppRoot {
     /// The panel stack: the main stack, the split stack, and the divider between them.
     pub fn panels(&self) -> &Entity<PanelStack> {
         &self.panels
-    }
-
-    /// Empties the stack and opens it on the explore panel, where every session starts.
-    fn reset_to_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.panels.update(cx, |panels, cx| panels.clear(cx));
-        ExploreView::open(&self.panels, cx.weak_entity(), window, cx);
     }
 
     /// Opens a repository as the main panel, keyed by its address.
@@ -204,16 +197,6 @@ impl AppRoot {
         }
     }
 
-    /// Opens the explore panel in the main stack.
-    fn open_explore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        ExploreView::open(&self.panels, cx.weak_entity(), window, cx);
-    }
-
-    /// Opens the inbox panel in the main stack.
-    fn open_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        InboxView::open_panel(&self.panels, cx.weak_entity(), window, cx);
-    }
-
     /// Opens a user's profile in the main stack, keyed by their public key.
     pub(crate) fn open_profile(
         &mut self,
@@ -222,13 +205,6 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         ProfileView::open(&self.panels, cx.weak_entity(), public_key, window, cx);
-    }
-
-    /// Opens the dialog that creates a repository.
-    fn open_create_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.titlebar.update(cx, |titlebar, cx| {
-            titlebar.open_create(window, cx);
-        });
     }
 
     /// Opens the dialog that imports an identity from a secret.
@@ -286,7 +262,12 @@ impl Render for AppRoot {
                                             .fully_rounded(true)
                                             .tooltip(Tooltip::text("Explore repositories"))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_explore(window, cx);
+                                                ExploreView::open(
+                                                    &this.panels,
+                                                    cx.weak_entity(),
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .child(repository_switcher),
@@ -306,7 +287,9 @@ impl Render for AppRoot {
                                             .fully_rounded(true)
                                             .tooltip(Tooltip::text("Create repository"))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_create_repository(window, cx);
+                                                this.titlebar.update(cx, |titlebar, cx| {
+                                                    titlebar.open_create(window, cx);
+                                                });
                                             })),
                                     )
                                     .child(
@@ -316,7 +299,12 @@ impl Render for AppRoot {
                                             .fully_rounded(true)
                                             .tooltip(Tooltip::text("Inbox"))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_inbox(window, cx);
+                                                InboxView::open_panel(
+                                                    &this.panels,
+                                                    cx.weak_entity(),
+                                                    window,
+                                                    cx,
+                                                );
                                             })),
                                     )
                                     .when_some(user_menu, |bar, menu| bar.child(menu)),

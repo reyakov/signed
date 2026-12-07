@@ -117,11 +117,28 @@ pub struct HighlightedCode {
     pub lines: Vec<Line>,
 }
 
-/// Highlights `source` with `language`'s tree-sitter grammar, falling back
-/// to plain text when the grammar is unavailable or parsing fails.
+/// Highlights `source` with `language`'s tree-sitter grammar.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn highlight(source: &str, language: Language) -> HighlightedCode {
-    let Some((grammar, query_source)) = grammar_for(language) else {
+    let Some((grammar, query_source)) = (match language {
+        Language::Rust => Some((
+            tree_sitter_rust::LANGUAGE.into(),
+            tree_sitter_rust::HIGHLIGHTS_QUERY,
+        )),
+        Language::TypeScript => Some((
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            tree_sitter_typescript::HIGHLIGHTS_QUERY,
+        )),
+        Language::JavaScript => Some((
+            tree_sitter_javascript::LANGUAGE.into(),
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+        )),
+        Language::Python => Some((
+            tree_sitter_python::LANGUAGE.into(),
+            tree_sitter_python::HIGHLIGHTS_QUERY,
+        )),
+        Language::Plain => None,
+    }) else {
         return plain(source);
     };
 
@@ -191,54 +208,6 @@ pub fn highlight(source: &str, _language: Language) -> HighlightedCode {
 /// Source rendered without any grammar: plain text roles.
 pub(crate) fn plain(source: &str) -> HighlightedCode {
     build_lines(source, &[])
-}
-
-/// The grammar and its highlight query for a language, when compiled in.
-#[cfg(not(target_arch = "wasm32"))]
-fn grammar_for(language: Language) -> Option<(tree_sitter::Language, &'static str)> {
-    match language {
-        Language::Rust => rust_grammar(),
-        Language::TypeScript => typescript_grammar(),
-        Language::JavaScript => javascript_grammar(),
-        Language::Python => python_grammar(),
-        Language::Plain => None,
-    }
-}
-
-/// The Rust grammar.
-#[cfg(not(target_arch = "wasm32"))]
-fn rust_grammar() -> Option<(tree_sitter::Language, &'static str)> {
-    Some((
-        tree_sitter_rust::LANGUAGE.into(),
-        tree_sitter_rust::HIGHLIGHTS_QUERY,
-    ))
-}
-
-/// The TypeScript grammar.
-#[cfg(not(target_arch = "wasm32"))]
-fn typescript_grammar() -> Option<(tree_sitter::Language, &'static str)> {
-    Some((
-        tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        tree_sitter_typescript::HIGHLIGHTS_QUERY,
-    ))
-}
-
-/// The JavaScript grammar.
-#[cfg(not(target_arch = "wasm32"))]
-fn javascript_grammar() -> Option<(tree_sitter::Language, &'static str)> {
-    Some((
-        tree_sitter_javascript::LANGUAGE.into(),
-        tree_sitter_javascript::HIGHLIGHT_QUERY,
-    ))
-}
-
-/// The Python grammar.
-#[cfg(not(target_arch = "wasm32"))]
-fn python_grammar() -> Option<(tree_sitter::Language, &'static str)> {
-    Some((
-        tree_sitter_python::LANGUAGE.into(),
-        tree_sitter_python::HIGHLIGHTS_QUERY,
-    ))
 }
 
 /// Maps a query capture name to a role; unmapped captures render as text.

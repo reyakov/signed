@@ -89,7 +89,7 @@ impl Announcement {
         let mut upstream: Option<Upstream> = None;
 
         for tag in event.tags.iter() {
-            match Nip34Tag::parse(tag.as_slice()) {
+            match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::Name(value)) => name = Some(value),
                 Ok(Nip34Tag::Description(value)) => description = Some(value),
                 Ok(Nip34Tag::Web(urls)) => web.extend(urls),
@@ -101,8 +101,7 @@ impl Announcement {
             }
 
             if upstream.is_none() && tag.kind() == "u" {
-                let values = tag.as_slice();
-                let raw = values.get(1).map(String::as_str).unwrap_or_default();
+                let raw = tag.content().unwrap_or_default();
                 if !raw.is_empty() {
                     upstream = Some(Upstream::parse(raw));
                 }

@@ -101,17 +101,6 @@ impl WindowsSource {
                 .unwrap_or(false),
         }
     }
-
-    /// The native backdrop: Mica on Windows 11, acrylic on Windows 10 1809+.
-    fn window_material(&self) -> Option<gpui::WindowBackgroundAppearance> {
-        match self.registry.current_build {
-            // 22621: Windows 11 22H2, where the DWM backdrop types exist.
-            Some(build) if build >= 22621 => Some(gpui::WindowBackgroundAppearance::MicaBackdrop),
-            // 17763: Windows 10 1809, where acrylic blur-behind exists.
-            Some(build) if build >= 17763 => Some(gpui::WindowBackgroundAppearance::Blurred),
-            _ => None,
-        }
-    }
 }
 
 impl ThemeSource for WindowsSource {
@@ -134,7 +123,15 @@ impl ThemeSource for WindowsSource {
             variant,
             accent,
             accessibility: self.accessibility(),
-            window_background: self.window_material(),
+            window_background: match self.registry.current_build {
+                // 22621: Windows 11 22H2, where the DWM backdrop types exist.
+                Some(build) if build >= 22621 => {
+                    Some(gpui::WindowBackgroundAppearance::MicaBackdrop)
+                }
+                // 17763: Windows 10 1809, where acrylic blur-behind exists.
+                Some(build) if build >= 17763 => Some(gpui::WindowBackgroundAppearance::Blurred),
+                _ => None,
+            },
             source: SourceKind::Windows,
         }
     }

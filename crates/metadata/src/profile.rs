@@ -69,26 +69,6 @@ impl Profile {
             .filter(|about| !about.is_empty())
             .map(SharedString::from)
     }
-
-    /// The newest profile per author from metadata events.
-    fn latest_profiles(events: impl IntoIterator<Item = Event>) -> Vec<Self> {
-        let mut latest: HashMap<PublicKey, (Timestamp, Metadata)> = HashMap::new();
-
-        for event in events {
-            match latest.get(&event.pubkey) {
-                Some((created_at, _)) if *created_at >= event.created_at => {}
-                _ => {
-                    let metadata = Metadata::from_json(&event.content).unwrap_or_default();
-                    latest.insert(event.pubkey, (event.created_at, metadata));
-                }
-            }
-        }
-
-        latest
-            .into_iter()
-            .map(|(public_key, (_, metadata))| Profile::new(public_key, metadata))
-            .collect()
-    }
 }
 
 /// Metadata for these authors may have changed in the local database.
@@ -326,7 +306,24 @@ impl ProfileDirectory {
             let filter = Filter::new().kind(Kind::Metadata).authors(authors);
             let events = client.database().query(filter).await?;
 
-            Ok::<_, anyhow::Error>(Profile::latest_profiles(events))
+            Ok::<_, anyhow::Error>({
+                let mut latest: HashMap<PublicKey, (Timestamp, Metadata)> = HashMap::new();
+
+                for event in events {
+                    match latest.get(&event.pubkey) {
+                        Some((created_at, _)) if *created_at >= event.created_at => {}
+                        _ => {
+                            let metadata = Metadata::from_json(&event.content).unwrap_or_default();
+                            latest.insert(event.pubkey, (event.created_at, metadata));
+                        }
+                    }
+                }
+
+                latest
+                    .into_iter()
+                    .map(|(public_key, (_, metadata))| Profile::new(public_key, metadata))
+                    .collect::<Vec<Profile>>()
+            })
         });
 
         self.tasks.retain(|task| !task.is_ready());
@@ -338,7 +335,18 @@ impl ProfileDirectory {
                     Ok(profiles) => {
                         let found: HashSet<PublicKey> =
                             profiles.iter().map(Profile::public_key).collect();
-                        this.insert_loaded(profiles, cx);
+                        let mut inserted = false;
+
+                        for profile in profiles {
+                            let public_key = profile.public_key();
+                            this.profiles.insert(public_key, profile);
+                            this.with_pending(|pending| pending.remove(&public_key));
+                            inserted = true;
+                        }
+
+                        if inserted {
+                            cx.notify();
+                        }
                         keys.into_iter()
                             .filter(|key| !found.contains(key))
                             .collect()
@@ -362,22 +370,6 @@ impl ProfileDirectory {
             })
             .ok();
         }));
-    }
-
-    // Inserts database results, replacing anything loaded earlier.
-    fn insert_loaded(&mut self, profiles: Vec<Profile>, cx: &mut Context<Self>) {
-        let mut inserted = false;
-
-        for profile in profiles {
-            let public_key = profile.public_key();
-            self.profiles.insert(public_key, profile);
-            self.with_pending(|pending| pending.remove(&public_key));
-            inserted = true;
-        }
-
-        if inserted {
-            cx.notify();
-        }
     }
 
     fn with_pending<R, T>(&self, then: T) -> R

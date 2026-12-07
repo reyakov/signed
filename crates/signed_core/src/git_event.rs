@@ -26,7 +26,7 @@ impl GitEvent for Event {
         let subject = self
             .tags
             .iter()
-            .find_map(|tag| match Nip34Tag::parse(tag.as_slice()) {
+            .find_map(|tag| match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::Subject(subject)) => Some(subject),
                 _ => None,
             });
@@ -46,7 +46,7 @@ impl GitEvent for Event {
     fn current_commit(&self) -> Option<String> {
         self.tags
             .iter()
-            .find_map(|tag| match Nip34Tag::parse(tag.as_slice()) {
+            .find_map(|tag| match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::CurrentCommit(commit)) => Some(commit.to_string()),
                 _ => None,
             })
@@ -56,7 +56,7 @@ impl GitEvent for Event {
     fn merge_base(&self) -> Option<String> {
         self.tags
             .iter()
-            .find_map(|tag| match Nip34Tag::parse(tag.as_slice()) {
+            .find_map(|tag| match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::MergeBase(commit)) => Some(commit.to_string()),
                 _ => None,
             })
@@ -66,7 +66,7 @@ impl GitEvent for Event {
     fn clone_urls(&self) -> Option<Vec<Url>> {
         self.tags
             .iter()
-            .find_map(|tag| match Nip34Tag::parse(tag.as_slice()) {
+            .find_map(|tag| match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::Clone(urls)) => Some(urls),
                 _ => None,
             })
@@ -76,7 +76,7 @@ impl GitEvent for Event {
     fn branch_name(&self) -> Option<String> {
         self.tags
             .iter()
-            .find_map(|tag| match Nip34Tag::parse(tag.as_slice()) {
+            .find_map(|tag| match Nip34Tag::parse(tag.iter()) {
                 Ok(Nip34Tag::BranchName(name)) => Some(name),
                 _ => None,
             })

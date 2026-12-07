@@ -91,7 +91,7 @@ impl SettingsDialog {
             cx.defer(move |cx| {
                 log_dropped(weak.update(cx, |dialog, cx| {
                     dialog.rebuild_rows(cx);
-                    dialog.refresh_cli();
+                    dialog.cli = current_cli_install();
                 }));
             });
 
@@ -153,11 +153,6 @@ impl SettingsDialog {
                 label: SharedString::from(path.display().to_string()),
             })
             .collect();
-    }
-
-    /// Looks up where the `si` command is installed.
-    fn refresh_cli(&mut self) {
-        self.cli = current_cli_install();
     }
 }
 

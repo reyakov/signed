@@ -19,12 +19,53 @@ pub struct Oklch {
 impl Oklch {
     pub fn from_hsla(color: Hsla) -> Self {
         let Rgba { r, g, b, a } = Rgba::from(color);
-        let (l, c, h) = Self::from_rgb(r, g, b);
+        let (l, c, h) = {
+            let (r, g, b) = (Self::linearize(r), Self::linearize(g), Self::linearize(b));
+            let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+            let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+            let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+
+            let (l_, m_, s_) = (Self::cbrt(l), Self::cbrt(m), Self::cbrt(s));
+            let lab_l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
+            let lab_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
+            let lab_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
+
+            let c = (lab_a * lab_a + lab_b * lab_b).sqrt();
+            let mut h = lab_b.atan2(lab_a).to_degrees();
+
+            if h < 0.0 {
+                h += 360.0;
+            }
+
+            (lab_l, c, h)
+        };
         Self { l, c, h, a }
     }
 
     pub fn to_hsla(self) -> Hsla {
-        let (r, g, b) = self.to_rgb();
+        let (r, g, b) = {
+            let hr = self.h.to_radians();
+            let lab_a = self.c * hr.cos();
+            let lab_b = self.c * hr.sin();
+
+            let l_ = self.l + 0.3963377774 * lab_a + 0.2158037573 * lab_b;
+            let m_ = self.l - 0.1055613458 * lab_a - 0.0638541728 * lab_b;
+            let s_ = self.l - 0.0894841775 * lab_a - 1.2914855480 * lab_b;
+
+            let l = l_ * l_ * l_;
+            let m = m_ * m_ * m_;
+            let s = s_ * s_ * s_;
+
+            let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+            let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+            let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+
+            (
+                Self::delinearize(r),
+                Self::delinearize(g),
+                Self::delinearize(b),
+            )
+        };
         Hsla::from(Rgba { r, g, b, a: self.a })
     }
 
@@ -90,52 +131,6 @@ impl Oklch {
         } else {
             black
         }
-    }
-
-    /// Linear sRGB to OKLCH.
-    fn from_rgb(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
-        let (r, g, b) = (Self::linearize(r), Self::linearize(g), Self::linearize(b));
-        let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
-        let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
-        let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
-
-        let (l_, m_, s_) = (Self::cbrt(l), Self::cbrt(m), Self::cbrt(s));
-        let lab_l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-        let lab_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-        let lab_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
-
-        let c = (lab_a * lab_a + lab_b * lab_b).sqrt();
-        let mut h = lab_b.atan2(lab_a).to_degrees();
-
-        if h < 0.0 {
-            h += 360.0;
-        }
-
-        (lab_l, c, h)
-    }
-
-    fn to_rgb(self) -> (f32, f32, f32) {
-        let hr = self.h.to_radians();
-        let lab_a = self.c * hr.cos();
-        let lab_b = self.c * hr.sin();
-
-        let l_ = self.l + 0.3963377774 * lab_a + 0.2158037573 * lab_b;
-        let m_ = self.l - 0.1055613458 * lab_a - 0.0638541728 * lab_b;
-        let s_ = self.l - 0.0894841775 * lab_a - 1.2914855480 * lab_b;
-
-        let l = l_ * l_ * l_;
-        let m = m_ * m_ * m_;
-        let s = s_ * s_ * s_;
-
-        let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
-        let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
-        let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
-
-        (
-            Self::delinearize(r),
-            Self::delinearize(g),
-            Self::delinearize(b),
-        )
     }
 
     fn linearize(c: f32) -> f32 {

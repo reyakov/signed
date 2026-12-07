@@ -3,7 +3,7 @@
 //! and accent; the portal supplements both with the accessibility flags;
 //! `gsettings` covers sessions without a portal.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui::Hsla;
 use notify::{RecursiveMode, Watcher};
@@ -39,21 +39,6 @@ struct GSettingsSnapshot {
 }
 
 impl LinuxSource {
-    fn gnome_snapshot(
-        &self,
-        variant: ThemeVariant,
-        accent: Option<Hsla>,
-        accessibility: crate::theme::system::AccessibilityPreferences,
-    ) -> SystemTheme {
-        SystemTheme {
-            variant,
-            accent,
-            accessibility,
-            window_background: None,
-            source: SourceKind::Gnome,
-        }
-    }
-
     fn portal_snapshot(
         &self,
         variant: ThemeVariant,
@@ -61,19 +46,31 @@ impl LinuxSource {
         accessibility: crate::theme::system::AccessibilityPreferences,
     ) -> SystemTheme {
         if let Some(appearance) = portal_appearance {
-            return self.gnome_snapshot(
-                appearance.variant(variant),
-                appearance.accent,
-                accessibility,
-            );
+            return {
+                let variant = appearance.variant(variant);
+                let accent = appearance.accent;
+                SystemTheme {
+                    variant,
+                    accent,
+                    accessibility,
+                    window_background: None,
+                    source: SourceKind::Gnome,
+                }
+            };
         }
 
         if let Some(gsettings) = self.gsettings {
-            return self.gnome_snapshot(
-                gsettings.variant.unwrap_or(variant),
-                gsettings.accent,
-                accessibility,
-            );
+            return {
+                let variant = gsettings.variant.unwrap_or(variant);
+                let accent = gsettings.accent;
+                SystemTheme {
+                    variant,
+                    accent,
+                    accessibility,
+                    window_background: None,
+                    source: SourceKind::Gnome,
+                }
+            };
         }
 
         SystemTheme::fallback(variant)
@@ -104,8 +101,12 @@ impl ThemeSource for LinuxSource {
                         portal_appearance.map(|appearance| appearance.variant(variant)),
                     );
                     // KWin states the blur protocols; X11 compositors do not.
-                    system.window_background =
-                        wayland_session().then_some(gpui::WindowBackgroundAppearance::Blurred);
+                    system.window_background = {
+                        std::env::var_os("WAYLAND_DISPLAY").is_some()
+                            || std::env::var("XDG_SESSION_TYPE")
+                                .is_ok_and(|session| session == "wayland")
+                    }
+                    .then_some(gpui::WindowBackgroundAppearance::Blurred);
                     system
                 })
                 .unwrap_or_else(|| SystemTheme::fallback(variant)),
@@ -137,7 +138,7 @@ impl ThemeSource for LinuxSource {
                         Ok(_) => ReapplySignal::poke(&file_signal),
                         Err(error) => log::warn!("theme: omarchy watch error: {error}"),
                     },
-                    watch_config(),
+                    notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
                 );
 
                 match watcher {
@@ -167,7 +168,9 @@ impl ThemeSource for LinuxSource {
                         }
                         Err(error) => log::warn!("theme: kde watch error: {error}"),
                     },
-                    watch_config(),
+                    // Content changes only; access events would re-poke the theme
+                    // on every read of a watched file.
+                    notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
                 );
                 match watcher {
                     Ok(mut watcher) => {
@@ -196,29 +199,6 @@ impl ThemeSource for LinuxSource {
 
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
-}
-
-/// Whether the session runs on Wayland, where compositors state blur protocols.
-fn wayland_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|session| session == "wayland")
-}
-
-fn detect(home: &Path, portal_reachable: bool, gsettings_reachable: bool) -> Backend {
-    let omarchy_marker = home
-        .join(".local/state/omarchy/current/theme.name")
-        .exists()
-        || home.join(".local/state/omarchy/current/theme").is_dir()
-        || home.join(".config/omarchy").is_dir();
-    if omarchy_marker {
-        Backend::Omarchy
-    } else if home.join(".config/kdeglobals").exists() {
-        Backend::Kde
-    } else if portal_reachable || gsettings_reachable {
-        Backend::Portal
-    } else {
-        Backend::Fallback
-    }
 }
 
 fn gsettings_value(args: &[&str]) -> Option<String> {
@@ -266,17 +246,30 @@ fn read_gsettings() -> Option<GSettingsSnapshot> {
     Some(GSettingsSnapshot { variant, accent })
 }
 
-/// Content changes only; access events would re-poke the theme on every read of a watched file.
-fn watch_config() -> notify::Config {
-    notify::Config::default().with_event_kinds(notify::EventKindMask::CORE)
-}
-
 pub(crate) fn platform_source() -> Box<dyn ThemeSource> {
     let portal = portal::io::PortalClient::connect();
     let gsettings = read_gsettings();
 
     let backend = home_dir()
-        .map(|home| detect(&home, portal.is_some(), gsettings.is_some()))
+        .map(|home| {
+            let home = &home;
+            let portal_reachable = portal.is_some();
+            let gsettings_reachable = gsettings.is_some();
+            let omarchy_marker = home
+                .join(".local/state/omarchy/current/theme.name")
+                .exists()
+                || home.join(".local/state/omarchy/current/theme").is_dir()
+                || home.join(".config/omarchy").is_dir();
+            if omarchy_marker {
+                Backend::Omarchy
+            } else if home.join(".config/kdeglobals").exists() {
+                Backend::Kde
+            } else if portal_reachable || gsettings_reachable {
+                Backend::Portal
+            } else {
+                Backend::Fallback
+            }
+        })
         .unwrap_or(Backend::Fallback);
 
     Box::new(LinuxSource {

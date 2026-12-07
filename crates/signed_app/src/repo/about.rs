@@ -76,7 +76,18 @@ impl RepoAboutView {
         if let Some(euc) = &announcement.euc {
             rows.push(row(
                 "Earliest Commit",
-                copy_value("about-euc", euc.clone(), cx),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_family(cx.theme().mono_font)
+                            .text_xs()
+                            .min_w_0()
+                            .child(SharedString::from(euc.clone())),
+                    )
+                    .child(ClipboardButton::new("about-euc", euc.clone())),
                 cx,
             ));
         }
@@ -216,21 +227,6 @@ where
         .min_w_0()
         .child(value.into())
         .into_any_element()
-}
-
-fn copy_value(id: &'static str, value: String, cx: &App) -> impl IntoElement {
-    h_flex()
-        .gap_2()
-        .items_center()
-        .min_w_0()
-        .child(
-            div()
-                .font_family(cx.theme().mono_font)
-                .text_xs()
-                .min_w_0()
-                .child(SharedString::from(value.clone())),
-        )
-        .child(ClipboardButton::new(id, value))
 }
 
 fn list(id: &'static str, items: impl IntoIterator<Item = String>, cx: &App) -> impl IntoElement {

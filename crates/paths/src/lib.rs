@@ -44,7 +44,7 @@ static CURRENT_DATA_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
     }
 });
 
-static NOSTR_DIR: LazyLock<PathBuf> = LazyLock::new(|| data_dir().join("nostr"));
+static NOSTR_DIR: LazyLock<PathBuf> = LazyLock::new(|| CURRENT_DATA_DIR.as_path().join("nostr"));
 
 static REPOS_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| std::env::temp_dir().join(APP_NAME_LOWERCASE).join("repos"));
@@ -91,10 +91,6 @@ pub fn user_bin_dir() -> PathBuf {
 
 fn config_dir() -> &'static Path {
     CONFIG_DIR.as_path()
-}
-
-fn data_dir() -> &'static Path {
-    CURRENT_DATA_DIR.as_path()
 }
 
 /// Returns the path to the nostr database directory, LMDB.
