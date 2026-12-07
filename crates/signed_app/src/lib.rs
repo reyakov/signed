@@ -9,5 +9,6 @@ mod repo;
 mod settings;
 mod shared;
 mod titlebar;
+mod updater;
 
 pub use app::AppRoot;
