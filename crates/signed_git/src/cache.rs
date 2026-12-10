@@ -3,20 +3,37 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use anyhow::Result;
+#[cfg(target_arch = "wasm32")]
+use anyhow::anyhow;
+use nostr::prelude::Url;
 use signed_core::{Announcement, RepoAddr};
 
+use crate::{CommitDiff, CommitList, FileCommit, WorktreeSnapshot};
+
+#[cfg(not(target_arch = "wasm32"))]
 use crate::repo::Repo;
+#[cfg(target_arch = "wasm32")]
+use crate::web::WebRepo;
+#[cfg(target_arch = "wasm32")]
+use gpui::http_client::HttpClient;
 
 static GLOBAL: OnceLock<GitCache> = OnceLock::new();
 
-#[derive(Debug, Clone)]
+#[cfg_attr(not(target_arch = "wasm32"), derive(Debug, Clone))]
 pub struct GitCache {
+    #[cfg(not(target_arch = "wasm32"))]
     root: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
     clone_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
+    #[cfg(target_arch = "wasm32")]
+    http: Arc<dyn HttpClient>,
+    #[cfg(target_arch = "wasm32")]
+    mirrors: Mutex<HashMap<PathBuf, Arc<WebRepo>>>,
 }
 
 impl GitCache {
     /// Creates a cache rooted at `root`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -24,15 +41,37 @@ impl GitCache {
         }
     }
 
+    /// Creates a cache that talks to mirrors through `http`.
+    #[cfg(target_arch = "wasm32")]
+    fn new(http: Arc<dyn HttpClient>) -> Self {
+        Self {
+            http,
+            mirrors: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Returns the cache root directory.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn root(&self) -> &Path {
         &self.root
     }
 
     /// Returns the cache path for a repository address.
     pub fn repo_path(&self, addr: &RepoAddr) -> PathBuf {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.root.join(Self::mirror_name(addr))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::mirror_name(addr)
+        }
+    }
+
+    /// The `<owner hex>/<identifier>-<fnv>` part that identifies `addr` inside the cache.
+    pub(crate) fn mirror_name(addr: &RepoAddr) -> PathBuf {
         let identifier = addr.identifier();
-        self.root.join(addr.public_key().to_hex()).join(format!(
+        PathBuf::from(addr.public_key().to_hex()).join(format!(
             "{}-{}",
             Self::sanitize_path_component(identifier),
             {
@@ -47,6 +86,7 @@ impl GitCache {
     }
 
     /// Opens the cached repository, or `None` when it is not cloned yet.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn open(&self, addr: &RepoAddr) -> Result<Option<Repo>> {
         let path = self.repo_path(addr);
         match gix::open(&path) {
@@ -56,7 +96,14 @@ impl GitCache {
         }
     }
 
+    /// Returns the mirror opened for `addr` in this page, or `None` when there is none.
+    #[cfg(target_arch = "wasm32")]
+    pub fn open(&self, addr: &RepoAddr) -> Result<Option<Arc<WebRepo>>> {
+        Ok(self.locked().get(&self.repo_path(addr)).cloned())
+    }
+
     /// Returns the clone lock for `path`, creating it on first use.
+    #[cfg(not(target_arch = "wasm32"))]
     fn clone_lock(&self, path: &Path) -> Arc<Mutex<()>> {
         let mut locks = self
             .clone_locks
@@ -66,6 +113,7 @@ impl GitCache {
     }
 
     /// Returns the cached repository, cloning from one of `clone_urls` on first use.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn ensure_clone<U: AsRef<str>>(&self, addr: &RepoAddr, clone_urls: &[U]) -> Result<Repo> {
         let path = self.repo_path(addr);
 
@@ -93,6 +141,44 @@ impl GitCache {
         }
 
         Repo::clone(clone_urls, &path)
+    }
+
+    /// Returns the mirror of `addr`, contacting the first of `clone_urls` that answers.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn ensure_clone(&self, addr: &RepoAddr, clone_urls: &[Url]) -> Result<Arc<WebRepo>> {
+        if let Some(mirror) = self.open(addr)? {
+            return Ok(mirror);
+        }
+        let mirror = Arc::new(WebRepo::open(Arc::clone(&self.http), clone_urls).await?);
+        let mut mirrors = self.locked();
+        Ok(Arc::clone(
+            mirrors.entry(self.repo_path(addr)).or_insert(mirror),
+        ))
+    }
+
+    /// Re-lists the refs of the mirror at `key`; `true` when HEAD moved.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn refresh(&self, key: &Path) -> Result<bool> {
+        self.mirror(key)?.refresh().await
+    }
+
+    /// The commit `r#ref` of the mirror at `key` points at, or `None` when unadvertised.
+    #[cfg(target_arch = "wasm32")]
+    pub async fn resolve_ref(&self, key: &Path, r#ref: &str) -> Result<Option<FileCommit>> {
+        self.mirror(key)?.resolve_ref(r#ref).await
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn locked(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Arc<WebRepo>>> {
+        self.mirrors.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn mirror(&self, key: &Path) -> Result<Arc<WebRepo>> {
+        self.locked()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| anyhow!("{} is not opened in this page", key.display()))
     }
 
     /// Maps untrusted relay content onto a safe single path component.
@@ -125,9 +211,18 @@ impl GitCache {
     }
 
     /// Installs the process-wide cache rooted at `root`; later calls keep the first one.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn install_global(root: impl Into<PathBuf>) {
         if GLOBAL.set(Self::new(root.into())).is_err() {
             log::warn!("git cache root is already set, keeping the first one");
+        }
+    }
+
+    /// Installs the page-wide cache talking through `http`; later calls keep the first one.
+    #[cfg(target_arch = "wasm32")]
+    pub fn install_global(http: Arc<dyn HttpClient>) {
+        if GLOBAL.set(Self::new(http)).is_err() {
+            log::warn!("git cache is already set, keeping the first one");
         }
     }
 
@@ -146,6 +241,139 @@ impl GitCache {
             "repository".to_owned()
         } else {
             name
+        }
+    }
+
+    /// Makes the repository of `addr` readable and returns the key its content is read through.
+    pub async fn ensure_mirror(&self, addr: &RepoAddr, clone_urls: &[Url]) -> Result<PathBuf> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.ensure_clone(addr, clone_urls)?;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.ensure_clone(addr, clone_urls).await?;
+        }
+        Ok(self.repo_path(addr))
+    }
+
+    /// The worktree or mirror state of the repository at `key`.
+    pub async fn snapshot(&self, key: &Path) -> Result<WorktreeSnapshot> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.snapshot()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.snapshot().await
+        }
+    }
+
+    /// The HEAD commit id of the repository at `key`, or `None` without commits.
+    pub async fn head(&self, key: &Path) -> Result<Option<String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Ok(Repo::open(key)?.head())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            Ok(self.mirror(key)?.head())
+        }
+    }
+
+    /// Lists at most `MAX_LISTED_COMMITS` commits of the repository at `key` plus the real total.
+    pub async fn all_commits(&self, key: &Path) -> Result<CommitList> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.all_commits()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.all_commits().await
+        }
+    }
+
+    /// The commit `id` of the repository at `key`, or `None` when unknown.
+    pub async fn commit(&self, key: &Path, id: &str) -> Result<Option<FileCommit>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.commit(id)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.commit(id).await
+        }
+    }
+
+    /// The change `id` introduces in the repository at `key`.
+    pub async fn commit_diff(&self, key: &Path, id: &str) -> Result<CommitDiff> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.commit_diff(id)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.commit_diff(id).await
+        }
+    }
+
+    /// The tree change from `base` to `tip` in the repository at `key`.
+    pub async fn range_diff(&self, key: &Path, base: &str, tip: &str) -> Result<CommitDiff> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.range_diff(base, tip)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.range_diff(base, tip).await
+        }
+    }
+
+    /// The commits in `base..tip` of the repository at `key`, newest first.
+    pub async fn commit_range(&self, key: &Path, base: &str, tip: &str) -> Result<Vec<FileCommit>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.commit_range(base, tip)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.commit_range(base, tip).await
+        }
+    }
+
+    /// The merge base of `a` and `b` in the repository at `key`, or `None` for unrelated histories.
+    pub async fn merge_base(&self, key: &Path, a: &str, b: &str) -> Result<Option<String>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.merge_base(a, b)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.merge_base(a, b).await
+        }
+    }
+
+    /// Every path in the tree of commit `id` in the repository at `key`, directories first.
+    pub async fn entries_at(&self, key: &Path, id: &str) -> Result<Vec<PathBuf>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.entries_at(id)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.entries_at(id).await
+        }
+    }
+
+    /// The file at `rel` in the tree of commit `id` of the repository at `key`, or `None`.
+    pub async fn read_at(&self, key: &Path, id: &str, rel: &Path) -> Result<Option<Vec<u8>>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Repo::open(key)?.read_at(id, rel)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.mirror(key)?.read_at(id, rel).await
         }
     }
 }

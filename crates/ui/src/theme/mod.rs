@@ -218,9 +218,13 @@ impl Theme {
         cx.global::<Self>()
     }
 
-    /// The system UI family, for chrome surfaces.
+    /// The system UI family, for chrome surfaces; browsers cannot read system fonts, so wasm gets Inter.
     pub fn ui_font(&self) -> &'static str {
-        ".SystemUIFont"
+        if cfg!(target_arch = "wasm32") {
+            "Inter"
+        } else {
+            ".SystemUIFont"
+        }
     }
 
     /// Installs the engine with the platform source, its watchers, and the initial theme.

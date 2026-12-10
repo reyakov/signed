@@ -1,36 +1,47 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, KeyBinding,
     KeyBindingContextPredicate, ParentElement as _, SharedString, Subscription, WeakEntity, Window,
 };
 use metadata::{Profile, ProfileDirectory};
 use nostr::prelude::PublicKey;
-use repository_switcher::RepositoryEntry;
 pub(crate) use repository_switcher::RepositorySwitcher;
+use repository_switcher::{CreateHandler, RepositoryEntry, RescanHandler};
 use signed_core::Announcement;
-use signed_state::{Backend, BackendEvent, LocalReposStore, RepoListStore, ResolvedLocalRepo};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::LocalReposStore;
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::ResolvedLocalRepo;
+use signed_state::{Backend, BackendEvent, RepoListStore};
 use ui::avatar::Avatar;
 use ui::button::{Button, ButtonVariant};
 use ui::command_palette::{Command, CommandPalette, CommandPaletteState};
 use ui::icons::{Icon, IconRole};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::layout::panel::PanelSlot;
 use ui::layout::root::RootContext as _;
 use ui::menu::{Menu, MenuItem};
 
 use crate::app::AppRoot;
 use crate::identity::exit::ExitDialog;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::repo::RepoDetailView;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::repo::dialogs::create::CreateRepoDialog;
 use crate::settings::SettingsDialog;
-use crate::shared::labels::{AnnouncementExt as _, ResolvedLocalRepoExt as _};
+use crate::shared::labels::AnnouncementExt as _;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::shared::labels::ResolvedLocalRepoExt as _;
 use crate::shared::log_dropped;
 
 mod repository_switcher;
 
 /// The key context the repository shortcuts bind against.
 pub(crate) const REPOSITORY_KEY_CONTEXT: &str = "Signed";
+#[cfg(not(target_arch = "wasm32"))]
 const CREATE_KEYSTROKE: &str = "secondary-n";
 const REPOSITORY_KEYSTROKES: [&str; 9] = [
     "secondary-1",
@@ -62,10 +73,13 @@ pub struct TitlebarView {
     /// User's announced repositories.
     announcements: Arc<Vec<Announcement>>,
     /// Local repositories found by the scan that are not announced yet.
+    #[cfg(not(target_arch = "wasm32"))]
     local_repos: Arc<Vec<ResolvedLocalRepo>>,
     /// Profiles rendered by the repository switcher.
     directory: Entity<ProfileDirectory>,
     repository_switcher: Entity<RepositorySwitcher>,
+    /// Opens the create-repository dialog; `None` where the platform has no local worktree.
+    on_create: Option<CreateHandler>,
     user_menu_open: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -79,6 +93,7 @@ impl TitlebarView {
     ) -> Self {
         let backend = Backend::global(cx);
         let repos = RepoListStore::global(cx);
+        #[cfg(not(target_arch = "wasm32"))]
         let local = LocalReposStore::global(cx);
         let directory = ProfileDirectory::new(cx);
         let weak = cx.weak_entity();
@@ -87,6 +102,30 @@ impl TitlebarView {
         cx.open_palette(palette);
 
         let mut subscriptions = Vec::new();
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let on_create: Option<CreateHandler> = Some(Rc::new({
+            let weak = weak.clone();
+            move |window: &mut Window, cx: &mut App| {
+                log_dropped(weak.update(cx, |this, cx| {
+                    this.create_repository(window, cx);
+                }));
+            }
+        }));
+
+        #[cfg(target_arch = "wasm32")]
+        let on_create: Option<CreateHandler> = None;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let on_rescan: Option<RescanHandler> = Some(Rc::new(|cx: &mut App| {
+            let local_repos = LocalReposStore::global(cx);
+            local_repos.update(cx, |store, cx| {
+                store.rescan(cx);
+            });
+        }));
+
+        #[cfg(target_arch = "wasm32")]
+        let on_rescan: Option<RescanHandler> = None;
 
         let repository_switcher = cx.new(|cx| {
             RepositorySwitcher::new(
@@ -99,22 +138,14 @@ impl TitlebarView {
                         }));
                     }
                 },
-                {
-                    let weak = weak.clone();
-                    move |window, cx| {
-                        log_dropped(weak.update(cx, |this, cx| {
-                            this.create_repository(window, cx);
-                        }));
-                    }
-                },
-                |cx| {
-                    let local_repos = LocalReposStore::global(cx);
-                    local_repos.update(cx, |store, cx| {
-                        store.rescan(cx);
-                    });
-                },
                 cx,
             )
+            .when_some(on_create.clone(), |switcher, on_create| {
+                switcher.on_create(on_create)
+            })
+            .when_some(on_rescan, |switcher, on_rescan| {
+                switcher.on_rescan(on_rescan)
+            })
         });
 
         subscriptions.push(cx.subscribe(&backend, |this, _backend, event, cx| {
@@ -137,6 +168,7 @@ impl TitlebarView {
             }
         }));
 
+        #[cfg(not(target_arch = "wasm32"))]
         subscriptions.push(cx.observe(&local, |this, _local, cx| {
             if this.refresh(cx) {
                 cx.notify();
@@ -153,9 +185,11 @@ impl TitlebarView {
             weak,
             app,
             announcements: Arc::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             local_repos: Arc::new(Vec::new()),
             directory,
             repository_switcher,
+            on_create,
             user_menu_open: false,
             _subscriptions: subscriptions,
         }
@@ -182,14 +216,18 @@ impl TitlebarView {
                 CommandPalette::new(
                     "command-palette",
                     {
-                        let mut commands = vec![
+                        let mut commands = Vec::new();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        commands.extend([
                             Command::new("create-repo", "Create repository")
                                 .icon(Icon::named(IconRole::Plus)),
                             Command::new("rescan-repos", "Rescan for local repositories")
                                 .icon(Icon::named(IconRole::Refresh)),
+                        ]);
+                        commands.push(
                             Command::new("open-settings", "Settings")
                                 .icon(Icon::named(IconRole::Settings)),
-                        ];
+                        );
                         if check_updates {
                             commands.push(
                                 Command::new("check-for-updates", "Check for updates")
@@ -202,36 +240,44 @@ impl TitlebarView {
                     },
                     matcher,
                 )
-                .on_execute(move |command, window, cx| match command.id.as_ref() {
-                    "create-repo" => {
-                        log_dropped(weak.update(cx, |this, cx| {
-                            this.open_create(window, cx);
-                        }));
-                    }
-                    "rescan-repos" => {
-                        let local_repos = LocalReposStore::global(cx);
-                        local_repos.update(cx, |store, cx| store.rescan(cx));
-                    }
-                    "open-settings" => {
-                        log_dropped(weak.update(cx, |_this, cx| {
-                            let dialog = SettingsDialog::new(cx);
-                            cx.open_dialog(dialog);
-                        }));
-                    }
-                    "exit" => {
-                        log_dropped(weak.update(cx, |_this, cx| {
-                            let dialog = ExitDialog::new(cx);
-                            cx.open_dialog(dialog);
-                        }));
-                    }
-                    "check-for-updates" => {
-                        log_dropped(weak.update(cx, |this, cx| {
-                            log_dropped(this.app.update(cx, |root, cx| {
-                                root.check_for_updates(cx);
+                .on_execute(move |command, window, cx| {
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = window;
+
+                    match command.id.as_ref() {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        "create-repo" => {
+                            log_dropped(weak.update(cx, |this, cx| {
+                                this.open_create(window, cx);
                             }));
-                        }));
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        "rescan-repos" => {
+                            let local_repos = LocalReposStore::global(cx);
+                            local_repos.update(cx, |store, cx| store.rescan(cx));
+                        }
+                        "open-settings" => {
+                            log_dropped(weak.update(cx, |_this, cx| {
+                                let dialog = SettingsDialog::new(cx);
+                                cx.open_dialog(dialog);
+                            }));
+                        }
+                        "exit" => {
+                            log_dropped(weak.update(cx, |_this, cx| {
+                                let dialog = ExitDialog::new(cx);
+                                cx.open_dialog(dialog);
+                            }));
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        "check-for-updates" => {
+                            log_dropped(weak.update(cx, |this, cx| {
+                                log_dropped(this.app.update(cx, |root, cx| {
+                                    root.check_for_updates(cx);
+                                }));
+                            }));
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }),
                 window,
                 cx,
@@ -243,28 +289,38 @@ impl TitlebarView {
         let backend = Backend::global(cx);
         let user = backend.read(cx).current_user();
 
-        let (announcements, local_repos) = {
+        let announcements = {
             let repo_list = RepoListStore::global(cx).read(cx);
 
-            let announcements = user
-                .as_ref()
+            user.as_ref()
                 .map(|user| repo_list.announcements_of(user))
-                .unwrap_or_default();
+                .unwrap_or_default()
+        };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_repos = {
+            let repo_list = RepoListStore::global(cx).read(cx);
             let local = LocalReposStore::global(cx).read(cx);
-            let local_repos =
-                LocalReposStore::resolve(&local.repos, &repo_list.announcements, &announcements);
-
-            (announcements, local_repos)
+            LocalReposStore::resolve(&local.repos, &repo_list.announcements, &announcements)
         };
 
         let announcements_changed = *self.announcements != announcements;
+        #[cfg(not(target_arch = "wasm32"))]
         let local_changed = *self.local_repos != local_repos;
+        #[cfg(target_arch = "wasm32")]
+        let local_changed = false;
 
         self.announcements = Arc::new(announcements);
-        self.local_repos = Arc::new(local_repos);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.local_repos = Arc::new(local_repos);
+        }
 
+        #[cfg(not(target_arch = "wasm32"))]
         let mut profiles: Vec<PublicKey> = user.into_iter().collect();
+        #[cfg(target_arch = "wasm32")]
+        let profiles: Vec<PublicKey> = user.into_iter().collect();
+        #[cfg(not(target_arch = "wasm32"))]
         profiles.extend(
             self.local_repos
                 .iter()
@@ -293,7 +349,10 @@ impl TitlebarView {
     }
 
     fn repository_entries(&self) -> Vec<RepositoryEntry> {
+        #[cfg(not(target_arch = "wasm32"))]
         let mut entries = Vec::with_capacity(self.announcements.len() + self.local_repos.len());
+        #[cfg(target_arch = "wasm32")]
+        let mut entries = Vec::with_capacity(self.announcements.len());
 
         for (index, announcement) in self.announcements.iter().enumerate() {
             let label = announcement
@@ -311,6 +370,7 @@ impl TitlebarView {
             });
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
         for (local_index, entry) in self.local_repos.iter().enumerate() {
             let owner = entry.nip34.as_ref().and_then(|binding| binding.owner);
             let label = entry.name();
@@ -331,6 +391,10 @@ impl TitlebarView {
         self.repository_switcher.clone()
     }
 
+    pub(crate) fn on_create(&self) -> Option<CreateHandler> {
+        self.on_create.clone()
+    }
+
     pub(crate) fn activate_shortcut(
         &mut self,
         index: usize,
@@ -343,6 +407,7 @@ impl TitlebarView {
         self.activate(index, window, cx);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn create_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.repository_switcher.update(cx, |switcher, cx| {
             switcher.close(cx);
@@ -350,33 +415,35 @@ impl TitlebarView {
         self.open_create(window, cx);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let view = CreateRepoDialog::new(self.app.clone(), window, cx);
         cx.open_dialog(view);
     }
 
     fn activate(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(announcement) = self.announcements.get(index) {
-            let addr = announcement.addr();
-            let result = self.app.update(cx, |root, cx| {
-                root.open_repo_panel(&addr, Some(announcement), window, cx);
-            });
-            log_dropped(result);
-            return;
-        }
+        let Some(announcement) = self.announcements.get(index).cloned() else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(entry) = index
+                .checked_sub(self.announcements.len())
+                .and_then(|local| self.local_repos.get(local))
+                .cloned()
+            {
+                self.open_local_entry(entry, window, cx);
+            }
 
-        let Some(entry) = index
-            .checked_sub(self.announcements.len())
-            .and_then(|local| self.local_repos.get(local))
-            .cloned()
-        else {
             return;
         };
 
-        self.open_local_entry(entry, window, cx);
+        let addr = announcement.addr();
+        let result = self.app.update(cx, |root, cx| {
+            root.open_repo_panel(&addr, Some(&announcement), window, cx);
+        });
+        log_dropped(result);
     }
 
     /// A local repository opens as the announced repository when its binding matches one.
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_local_entry(
         &mut self,
         entry: ResolvedLocalRepo,
@@ -530,7 +597,7 @@ impl TitlebarView {
             }
         };
 
-        let bindings = REPOSITORY_KEYSTROKES
+        let shortcuts = REPOSITORY_KEYSTROKES
             .into_iter()
             .enumerate()
             .map(|(index, keystroke)| {
@@ -542,7 +609,10 @@ impl TitlebarView {
                     None,
                     cx,
                 )
-            })
+            });
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let bindings = shortcuts
             .chain(std::iter::once(KeyBinding::load(
                 CREATE_KEYSTROKE,
                 Box::new(CreateRepository),
@@ -552,6 +622,8 @@ impl TitlebarView {
                 cx,
             )))
             .collect::<Result<Vec<_>, _>>();
+        #[cfg(target_arch = "wasm32")]
+        let bindings = shortcuts.collect::<Result<Vec<_>, _>>();
 
         let bindings = match bindings {
             Ok(bindings) => bindings,

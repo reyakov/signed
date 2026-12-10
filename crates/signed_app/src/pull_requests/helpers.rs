@@ -1,13 +1,25 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
 use gpui::{SharedString, WeakEntity};
+#[cfg(not(target_arch = "wasm32"))]
 use nostr::prelude::PublicKey;
-use signed_core::{Announcement, RepoAddr, RepoStatus};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_core::Announcement;
+#[cfg(not(target_arch = "wasm32"))]
+use signed_core::RepoAddr;
+use signed_core::RepoStatus;
+#[cfg(not(target_arch = "wasm32"))]
 use ui::menu::MenuItem;
+#[cfg(not(target_arch = "wasm32"))]
 use utils::middle_truncate;
 
+#[cfg(not(target_arch = "wasm32"))]
 use super::NewPullRequestView;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::shared::labels::AnnouncementExt as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,12 +53,14 @@ impl PullRequestFilter {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub struct ForkCompare {
     pub announcement: Announcement,
     pub namespace: String,
     pub mirror_path: PathBuf,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ForkCompare {
     pub fn base_ref(name: &str) -> String {
         format!("refs/remotes/origin/{name}")
@@ -57,14 +71,17 @@ impl ForkCompare {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn shorten_owner(owner: &PublicKey) -> String {
     owner.to_hex().chars().take(10).collect()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn truncate_label(label: &str) -> SharedString {
     SharedString::from(middle_truncate(label, 18, 0))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn source_menu_items(
     view: WeakEntity<NewPullRequestView>,
     associated: Arc<Vec<PathBuf>>,

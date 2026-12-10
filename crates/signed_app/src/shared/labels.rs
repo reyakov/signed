@@ -5,7 +5,9 @@ use gpui::{App, Entity, SharedString};
 use metadata::ProfileDirectory;
 use nostr::prelude::{PublicKey, RelayUrl, ToBech32};
 use signed_core::{Announcement, RepoAddr};
-use signed_state::{RepoStore, ResolvedLocalRepo};
+use signed_state::RepoStore;
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::ResolvedLocalRepo;
 
 /// Display labels for repository announcements.
 pub trait AnnouncementExt {
@@ -76,12 +78,14 @@ impl ShortIdExt for str {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The panel-stack key of a locally resolved repository.
 pub trait ResolvedLocalRepoExt {
     /// The announced repository's key, or the local path's when unannounced.
     fn panel_key(&self) -> SharedString;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ResolvedLocalRepoExt for ResolvedLocalRepo {
     fn panel_key(&self) -> SharedString {
         match self.announcement.as_ref() {

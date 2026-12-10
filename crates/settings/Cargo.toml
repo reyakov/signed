@@ -6,13 +6,17 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
-paths = { path = "../paths" }
-
 gpui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+paths = { path = "../paths" }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+utils = { path = "../utils" }
 
 [lints]
 workspace = true

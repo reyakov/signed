@@ -5,6 +5,7 @@ use nostr::prelude::*;
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{
     DiffStatus, GitCache, LocalRepo, Nip34Binding, Nip34Kind, Nip34Metadata, PatchParser, Repo,
+    WorktreeSnapshot,
 };
 
 #[test]
@@ -1041,7 +1042,7 @@ fn entries_at_lists_a_commits_files_directories_first() {
     assert_eq!(entries, expected);
     assert_eq!(repo.entries().expect("entries"), expected);
     assert_eq!(
-        Repo::pick_readme(&entries).as_deref(),
+        WorktreeSnapshot::pick_readme(&entries).as_deref(),
         Some(Path::new("readme.md"))
     );
 }

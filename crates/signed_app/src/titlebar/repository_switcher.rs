@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::prelude::FluentBuilder as _;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
     SharedString, StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, Window,
@@ -24,8 +24,8 @@ use super::{CreateRepository, REPOSITORY_KEY_CONTEXT, SwitchRepository};
 use crate::shared::log_dropped;
 
 type OpenHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-type CreateHandler = Rc<dyn Fn(&mut Window, &mut App)>;
-type RescanHandler = Rc<dyn Fn(&mut App)>;
+pub(super) type CreateHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(super) type RescanHandler = Rc<dyn Fn(&mut App)>;
 
 /// One row of the repository switcher.
 #[derive(Clone)]
@@ -40,12 +40,12 @@ pub(super) struct RepositoryEntry {
 
 impl RepositoryEntry {
     pub(super) fn avatar(&self, directory: &Entity<ProfileDirectory>, cx: &App) -> Avatar {
-        let mut avatar = Avatar::new(self.key.clone());
-        if let Some(owner) = self.owner {
-            let profile = directory.read(cx).profile(&owner, cx);
-            avatar = avatar.name(profile.name()).picture(profile.picture());
-        }
-        avatar.small()
+        Avatar::new(self.key.clone())
+            .when_some(self.owner, |avatar, owner| {
+                let profile = directory.read(cx).profile(&owner, cx);
+                avatar.name(profile.name()).picture(profile.picture())
+            })
+            .small()
     }
 }
 
@@ -56,8 +56,8 @@ pub(crate) struct RepositorySwitcher {
     entries: Arc<Vec<RepositoryEntry>>,
     open: bool,
     on_open: OpenHandler,
-    on_create: CreateHandler,
-    on_rescan: RescanHandler,
+    on_create: Option<CreateHandler>,
+    on_rescan: Option<RescanHandler>,
     scroll_handle: UniformListScrollHandle,
 }
 
@@ -65,8 +65,6 @@ impl RepositorySwitcher {
     pub(super) fn new(
         directory: Entity<ProfileDirectory>,
         on_open: impl Fn(usize, &mut Window, &mut App) + 'static,
-        on_create: impl Fn(&mut Window, &mut App) + 'static,
-        on_rescan: impl Fn(&mut App) + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
         let search = InputState::new(cx);
@@ -77,10 +75,20 @@ impl RepositorySwitcher {
             entries: Arc::new(Vec::new()),
             open: false,
             on_open: Rc::new(on_open),
-            on_create: Rc::new(on_create),
-            on_rescan: Rc::new(on_rescan),
+            on_create: None,
+            on_rescan: None,
             scroll_handle: UniformListScrollHandle::new(),
         }
+    }
+
+    pub(super) fn on_create(mut self, on_create: CreateHandler) -> Self {
+        self.on_create = Some(on_create);
+        self
+    }
+
+    pub(super) fn on_rescan(mut self, on_rescan: RescanHandler) -> Self {
+        self.on_rescan = Some(on_rescan);
+        self
     }
 
     pub(super) fn set_entries(&mut self, entries: Vec<RepositoryEntry>, cx: &mut Context<Self>) {
@@ -95,6 +103,9 @@ impl RepositorySwitcher {
         }
     }
 }
+
+// RepositorySwitcher is a view, not an element, adopt the combinators explicitly.
+impl FluentBuilder for RepositorySwitcher {}
 
 impl Render for RepositorySwitcher {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -184,8 +195,9 @@ impl Render for RepositorySwitcher {
                             .bg(colors.muted)
                             .border_color(colors.muted),
                     )
-                    .map(|this| {
-                        if visible.is_empty() {
+                    .when_else(
+                        visible.is_empty(),
+                        |this| {
                             this.child(
                                 div()
                                     .p_3()
@@ -194,7 +206,8 @@ impl Render for RepositorySwitcher {
                                     .text_sm()
                                     .child("No repositories found"),
                             )
-                        } else {
+                        },
+                        |this| {
                             this.child(
                                 uniform_list(
                                     "repo-switcher-list",
@@ -252,45 +265,49 @@ impl Render for RepositorySwitcher {
                                 .h(list_height)
                                 .w_full(),
                             )
-                        }
-                    })
+                        },
+                    )
                     .child(Separator::horizontal())
-                    .child(
-                        Button::new("repo-switcher-create")
-                            .variant(ButtonVariant::Ghost)
-                            .side(ButtonSide::Left)
-                            .full_width(true)
-                            .icon(Icon::named(IconRole::CirclePlus))
-                            .child(div().flex_1().child("Create Repository"))
-                            .when_some(
-                                Kbd::binding_for_action(
-                                    &CreateRepository,
-                                    Some(REPOSITORY_KEY_CONTEXT),
-                                    window,
-                                ),
-                                |button, hint| button.child(hint),
-                            )
-                            .on_click(move |_, window, cx| {
-                                log_dropped(create_weak.update(cx, |this, cx| {
-                                    this.close(cx);
-                                }));
-                                on_create(window, cx);
-                            }),
-                    )
-                    .child(
-                        Button::new("repo-switcher-rescan")
-                            .variant(ButtonVariant::Ghost)
-                            .side(ButtonSide::Left)
-                            .full_width(true)
-                            .icon(Icon::named(IconRole::Refresh))
-                            .label("Rescan Repositories")
-                            .on_click(move |_, _, cx| {
-                                log_dropped(rescan_weak.update(cx, |this, cx| {
-                                    this.close(cx);
-                                }));
-                                on_rescan(cx);
-                            }),
-                    )
+                    .when_some(on_create, |this, on_create| {
+                        this.child(
+                            Button::new("repo-switcher-create")
+                                .variant(ButtonVariant::Ghost)
+                                .side(ButtonSide::Left)
+                                .full_width(true)
+                                .icon(Icon::named(IconRole::CirclePlus))
+                                .child(div().flex_1().child("Create Repository"))
+                                .when_some(
+                                    Kbd::binding_for_action(
+                                        &CreateRepository,
+                                        Some(REPOSITORY_KEY_CONTEXT),
+                                        window,
+                                    ),
+                                    |button, hint| button.child(hint),
+                                )
+                                .on_click(move |_, window, cx| {
+                                    log_dropped(create_weak.update(cx, |this, cx| {
+                                        this.close(cx);
+                                    }));
+                                    on_create(window, cx);
+                                }),
+                        )
+                    })
+                    .when_some(on_rescan, |this, on_rescan| {
+                        this.child(
+                            Button::new("repo-switcher-rescan")
+                                .variant(ButtonVariant::Ghost)
+                                .side(ButtonSide::Left)
+                                .full_width(true)
+                                .icon(Icon::named(IconRole::Refresh))
+                                .label("Rescan Repositories")
+                                .on_click(move |_, _, cx| {
+                                    log_dropped(rescan_weak.update(cx, |this, cx| {
+                                        this.close(cx);
+                                    }));
+                                    on_rescan(cx);
+                                }),
+                        )
+                    })
             })
     }
 }

@@ -1,12 +1,17 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::{Context, Result};
 use nostr_gossip_memory::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use nostr_lmdb::prelude::*;
 use nostr_sdk::prelude::*;
 
 use crate::signer::UniversalSigner;
+#[cfg(target_arch = "wasm32")]
+use crate::web_database;
 
 pub struct NostrBackend {
     pub client: Client,
@@ -14,6 +19,7 @@ pub struct NostrBackend {
 }
 
 impl NostrBackend {
+    #[cfg(not(target_arch = "wasm32"))]
     pub async fn open(db_path: impl AsRef<Path>) -> Result<Self> {
         let db_path = db_path.as_ref();
         let signer = UniversalSigner::new(Keys::generate());
@@ -21,6 +27,12 @@ impl NostrBackend {
             .await
             .context("failed to open nostr database")?;
         Ok(Self::with_database(signer, database))
+    }
+
+    /// Opens the browser backend on the database `web_database::open` prepared.
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_web() -> Self {
+        Self::with_database(UniversalSigner::new(Keys::generate()), web_database::take())
     }
 
     fn with_database<D>(signer: UniversalSigner, database: D) -> Self

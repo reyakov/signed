@@ -2,17 +2,19 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
     IntoElement, ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, div, list, px, rems, uniform_list,
+    ScrollHandle, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, list, px,
+    rems, uniform_list,
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::{EventId, Kind, Url};
 use signed_core::{GitEvent, PullRequest, RepoAddr};
-use signed_git::{FileCommit, GitCache, PatchParser};
+use signed_git::GitCache;
+use signed_git::{FileCommit, PatchParser};
 use signed_state::{Backend, RepoStore};
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant, GroupedBadge};
@@ -31,7 +33,8 @@ use utils::relative_time;
 
 use crate::app::AppRoot;
 use crate::pull_requests::dialogs::update::UpdatePrDialog;
-use crate::shared::commit_diff::{CommitDiffView, DiffPane};
+use crate::shared::commit_diff::CommitDiffView;
+use crate::shared::commit_diff::DiffPane;
 use crate::shared::labels::{ProfileDirectoryExt as _, ShortIdExt as _};
 use crate::shared::log_dropped;
 use crate::shared::widgets::status_badge;
@@ -260,11 +263,11 @@ impl PullRequestDetailView {
 
         let PrBinding {
             patch,
+            has_patch_link,
             tip,
             base,
             clone_urls,
             addr,
-            has_patch_link,
             ..
         } = binding;
 
@@ -298,45 +301,32 @@ impl PullRequestDetailView {
             let git = if use_nostr {
                 None
             } else {
-                let addr = addr.clone();
-                let clone_urls = clone_urls.clone();
-                let base = base.clone();
-                let tip = tip.clone();
-
                 Some(
                     cx.background_spawn(async move {
-                        let repo = GitCache::global().ensure_clone(&addr, &clone_urls)?;
-                        let gix_repo = repo.inner();
-
-                        let workdir = gix_repo
-                            .workdir()
-                            .ok_or_else(|| anyhow::anyhow!("repository has no worktree"))?
-                            .to_path_buf();
-
+                        let cache = GitCache::global();
+                        let key = cache.ensure_mirror(&addr, &clone_urls).await?;
+                        let head = cache
+                            .head(&key)
+                            .await?
+                            .ok_or_else(|| anyhow::anyhow!("the repository has no commits"))?;
                         let tip =
                             tip.ok_or_else(|| anyhow::anyhow!("pull request has no tip commit"))?;
 
                         let base = match base {
                             Some(base) => base,
                             None => {
-                                let head = gix_repo.head_id()?;
-                                let tip_id = gix_repo.rev_parse_single(tip.as_bytes())?;
-
-                                gix_repo
-                                    .merge_base(tip_id, head)?
-                                    .ok_or_else(|| {
-                                        anyhow::anyhow!("Tip and HEAD share no merge base")
-                                    })?
-                                    .to_string()
+                                cache.merge_base(&key, &tip, &head).await?.ok_or_else(|| {
+                                    anyhow::anyhow!("Tip and HEAD share no merge base")
+                                })?
                             }
                         };
 
-                        let diff = repo.range_diff(&base, &tip)?;
-                        let commits = repo
-                            .commit_range(&base, &tip)?
-                            .into_iter()
-                            .map(|commit| {
-                                let (insertions, deletions) = match repo.commit_diff(&commit.id) {
+                        let diff = cache.range_diff(&key, &base, &tip).await?;
+
+                        let mut rows = Vec::new();
+                        for commit in cache.commit_range(&key, &base, &tip).await? {
+                            let (insertions, deletions) =
+                                match cache.commit_diff(&key, &commit.id).await {
                                     Ok(diff) => (
                                         diff.files.iter().map(|file| file.insertions).sum(),
                                         diff.files.iter().map(|file| file.deletions).sum(),
@@ -349,11 +339,10 @@ impl PullRequestDetailView {
                                         (0, 0)
                                     }
                                 };
-                                CommitRow::new(commit, insertions, deletions)
-                            })
-                            .collect::<Vec<_>>();
+                            rows.push(CommitRow::new(commit, insertions, deletions));
+                        }
 
-                        Ok::<_, anyhow::Error>((diff, commits, workdir))
+                        Ok::<_, anyhow::Error>((diff, rows, key))
                     })
                     .await,
                 )
@@ -474,13 +463,18 @@ impl PullRequestDetailView {
                 )
             })
             .when(count > 0, |this| {
-                this.child(v_flex().max_h(px(320.)).min_h_0().child(uniform_list(
-                    "pr-commits",
-                    count,
-                    cx.processor(|this, range: Range<usize>, _window, cx| {
-                        range.map(|index| this.render_commit(index, cx)).collect()
-                    }),
-                )))
+                this.child(
+                    v_flex().max_h(px(320.)).min_h_0().child(
+                        uniform_list(
+                            "pr-commits",
+                            count,
+                            cx.processor(|this, range: Range<usize>, _window, cx| {
+                                range.map(|index| this.render_commit(index, cx)).collect()
+                            }),
+                        )
+                        .with_sizing_behavior(ListSizingBehavior::Infer),
+                    ),
+                )
             })
     }
 
@@ -495,7 +489,7 @@ impl PullRequestDetailView {
         let worktree = self.worktree.clone();
         let theme = cx.theme();
 
-        h_flex()
+        let element = h_flex()
             .id(row.id.clone())
             .px_2()
             .h_12()
@@ -525,13 +519,15 @@ impl PullRequestDetailView {
                 row.stats_id.clone(),
                 row.insertions,
                 row.deletions,
-            ))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if let Some(worktree) = worktree.clone() {
-                    this.open_commit_diff(worktree, &row_id, window, cx);
-                }
-            }))
-            .into_any_element()
+            ));
+
+        let element = element.on_click(cx.listener(move |this, _, window, cx| {
+            if let Some(worktree) = worktree.clone() {
+                this.open_commit_diff(worktree, &row_id, window, cx);
+            }
+        }));
+
+        element.into_any_element()
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -1,16 +1,22 @@
 mod helpers;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::Task;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, AppContext as _, Context, ElementId, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Task, Window, px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Subscription, Window, px,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use helpers::{
+    CliInstall, cli_description, crafting_folder_selector, current_cli_install,
+    default_folder_selector, install_cli_button, scan_paths_editor,
 };
 use helpers::{
-    CliInstall, appearance_select, cli_description, crafting_folder_selector, current_cli_install,
-    default_folder_selector, event_fetching_select, grasp_servers_editor, install_cli_button,
-    scan_paths_editor, setting_block, setting_row,
+    appearance_select, event_fetching_select, grasp_servers_editor, setting_block, setting_row,
 };
 use settings::SettingsStore;
 use ui::alert::{Alert, AlertSeverity};
@@ -32,6 +38,7 @@ pub(crate) struct ServerRow {
     pub(crate) host: SharedString,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// One scan path row, with its label built when settings change.
 #[derive(Clone)]
 pub(crate) struct PathRow {
@@ -43,14 +50,19 @@ pub(crate) struct PathRow {
 pub struct SettingsDialog {
     handle: DialogHandle,
     grasp_input: Entity<InputState>,
+    #[cfg(not(target_arch = "wasm32"))]
     default_folder: Entity<InputState>,
+    #[cfg(not(target_arch = "wasm32"))]
     crafting_folder: Entity<InputState>,
     /// Grasp server rows, rebuilt when the settings change.
     servers: Vec<ServerRow>,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Scan path rows, rebuilt when the settings change.
     scan_paths: Vec<PathRow>,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Where the `si` command is installed.
     cli: CliInstall,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Prompts this dialog started, cancelled when it drops.
     tasks: Vec<Task<()>>,
     /// Rebuilds the rows when the settings change.
@@ -60,20 +72,24 @@ pub struct SettingsDialog {
 impl SettingsDialog {
     pub fn new(cx: &mut App) -> Entity<Self> {
         let store = SettingsStore::global(cx);
+        #[cfg(not(target_arch = "wasm32"))]
         let settings = store.read(cx).settings().clone();
         let grasp_input = InputState::new(cx);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let folder = settings
             .create_repository
             .default_folder
             .clone()
             .unwrap_or_else(paths::desktop_dir);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let default_folder = InputState::builder()
             .text(folder.to_string_lossy())
             .read_only()
             .build(cx);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let crafting_path = settings
             .crafting
             .clone_folder
@@ -81,6 +97,7 @@ impl SettingsDialog {
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_default();
 
+        #[cfg(not(target_arch = "wasm32"))]
         let crafting_folder = InputState::builder()
             .text(crafting_path)
             .read_only()
@@ -91,18 +108,26 @@ impl SettingsDialog {
             cx.defer(move |cx| {
                 log_dropped(weak.update(cx, |dialog, cx| {
                     dialog.rebuild_rows(cx);
-                    dialog.cli = current_cli_install();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        dialog.cli = current_cli_install();
+                    }
                 }));
             });
 
             Self {
                 handle: DialogHandle::new(true),
                 grasp_input,
+                #[cfg(not(target_arch = "wasm32"))]
                 default_folder,
+                #[cfg(not(target_arch = "wasm32"))]
                 crafting_folder,
                 servers: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
                 scan_paths: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
                 cli: CliInstall::Missing,
+                #[cfg(not(target_arch = "wasm32"))]
                 tasks: Vec::new(),
                 _subscription: None,
             }
@@ -140,19 +165,72 @@ impl SettingsDialog {
             })
             .collect();
 
-        self.scan_paths = settings
-            .local_repos
-            .scan_paths
-            .iter()
-            .map(|path| PathRow {
-                id: ElementId::from((
-                    ElementId::from("settings-remove-path"),
-                    SharedString::from(path.display().to_string()),
-                )),
-                path: path.clone(),
-                label: SharedString::from(path.display().to_string()),
-            })
-            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.scan_paths = settings
+                .local_repos
+                .scan_paths
+                .iter()
+                .map(|path| PathRow {
+                    id: ElementId::from((
+                        ElementId::from("settings-remove-path"),
+                        SharedString::from(path.display().to_string()),
+                    )),
+                    path: path.clone(),
+                    label: SharedString::from(path.display().to_string()),
+                })
+                .collect();
+        }
+    }
+
+    /// The rows that configure the local folders and the command line tool.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_local_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        const SCAN_DESC: &str = "Directories scanned for local git repositories.";
+        const FOLDER_DESC: &str = "The folder for newly created repositories.";
+        const CRAFTING_FOLDER_DESC: &str =
+            "The folder repositories are cloned into when you start crafting.";
+
+        let this = cx.weak_entity();
+
+        vec![
+            Separator::horizontal().into_any_element(),
+            setting_block(
+                cx,
+                "Crafting Folder",
+                CRAFTING_FOLDER_DESC,
+                crafting_folder_selector(&self.crafting_folder, &this),
+            )
+            .into_any_element(),
+            setting_block(
+                cx,
+                "Scan Directories",
+                SCAN_DESC,
+                scan_paths_editor(&this, &self.scan_paths, cx),
+            )
+            .into_any_element(),
+            setting_block(
+                cx,
+                "Default Folder",
+                FOLDER_DESC,
+                default_folder_selector(&self.default_folder, &this),
+            )
+            .into_any_element(),
+            Separator::horizontal().into_any_element(),
+            setting_row(
+                cx,
+                "Command Line Tool",
+                cli_description(&self.cli),
+                install_cli_button(&this, &self.cli),
+            )
+            .into_any_element(),
+        ]
+    }
+
+    /// The browser has no local folders or command line tool to configure.
+    #[cfg(target_arch = "wasm32")]
+    fn render_local_settings(&self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
+        Vec::new()
     }
 }
 
@@ -163,18 +241,10 @@ impl Render for SettingsDialog {
         const FETCH_DESC: &str = "Curated fetches events from relays in the repository's announcement. Uncensored also fetches from every maintainer's relays.";
         const GRASP_DESC: &str =
             "Servers used to host your git repositories via the Grasp protocol";
-        const SCAN_DESC: &str = "Directories scanned for local git repositories.";
-        const FOLDER_DESC: &str = "The folder for newly created repositories.";
-        const CRAFTING_FOLDER_DESC: &str =
-            "The folder repositories are cloned into when you start crafting.";
 
         let grasp_input = self.grasp_input.clone();
-        let default_folder = self.default_folder.clone();
-        let crafting_folder = self.crafting_folder.clone();
         let servers = self.servers.clone();
-        let scan_paths = self.scan_paths.clone();
-        let cli = self.cli.clone();
-        let this = cx.weak_entity();
+        let local_settings = self.render_local_settings(cx);
 
         Dialog::new("settings-dialog")
             .handle(self.handle.clone())
@@ -216,32 +286,7 @@ impl Render for SettingsDialog {
                         GRASP_DESC,
                         grasp_servers_editor(&grasp_input, &servers, cx),
                     ))
-                    .child(Separator::horizontal())
-                    .child(setting_block(
-                        cx,
-                        "Crafting Folder",
-                        CRAFTING_FOLDER_DESC,
-                        crafting_folder_selector(&crafting_folder, &this),
-                    ))
-                    .child(setting_block(
-                        cx,
-                        "Scan Directories",
-                        SCAN_DESC,
-                        scan_paths_editor(&this, &scan_paths, cx),
-                    ))
-                    .child(setting_block(
-                        cx,
-                        "Default Folder",
-                        FOLDER_DESC,
-                        default_folder_selector(&default_folder, &this),
-                    ))
-                    .child(Separator::horizontal())
-                    .child(setting_row(
-                        cx,
-                        "Command Line Tool",
-                        cli_description(&cli),
-                        install_cli_button(&this, &cli),
-                    ))
+                    .children(local_settings)
             })
     }
 }

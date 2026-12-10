@@ -10,17 +10,30 @@ signed_core = { path = "../signed_core" }
 nostr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-log.workspace = true
 anyhow.workspace = true
 jiff.workspace = true
+gix-date = "0.19"
+diffy = "0.5"
+log.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 gix = { workspace = true, features = ["revision", "blob-diff"] }
 gix-worktree = "0.60"
 gix-worktree-state = "0.38"
-diffy = "0.5"
 ignore = "0.4"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+flate2.workspace = true
+sha1.workspace = true
+gix-imara-diff.workspace = true
+gpui.workspace = true
+futures.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+flate2.workspace = true
+sha1.workspace = true
+gix-imara-diff.workspace = true
 
 [lints]
 workspace = true

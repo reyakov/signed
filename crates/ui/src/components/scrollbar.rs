@@ -15,7 +15,7 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{
     App, Bounds, DispatchPhase, ElementId, Entity, EntityId, Hitbox, HitboxBehavior, Hsla,
@@ -23,6 +23,7 @@ use gpui::{
     Point, RenderOnce, ScrollEvent, ScrollHandle, SharedString, Styled as _, Task,
     UniformListScrollHandle, Window, canvas, fill, point,
 };
+use web_time::Instant;
 
 use crate::components::common::ResultLogErr as _;
 use crate::theme::{ActiveTheme as _, SCROLLBAR_AUTOHIDE_DELAY, SCROLLBAR_FADE_DURATION};

@@ -32,6 +32,7 @@ pub mod spinner;
 pub mod status_dot;
 pub mod switch;
 pub mod tabs;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod terminal;
 pub mod toast;
 pub mod toggle;

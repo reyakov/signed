@@ -48,15 +48,18 @@ impl FileCommit {
     }
 
     /// Converts a gix commit including its message body.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_commit(commit: &gix::Commit<'_>) -> anyhow::Result<Self> {
         Self::from_commit_with_description(commit, true)
     }
 
     /// Converts a gix commit, skipping the message body since lists never show it.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_commit_summary(commit: &gix::Commit<'_>) -> anyhow::Result<Self> {
         Self::from_commit_with_description(commit, false)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Converts a gix commit, optionally skipping the message body.
     fn from_commit_with_description(
         commit: &gix::Commit<'_>,
@@ -81,25 +84,25 @@ impl FileCommit {
             },
             String::from_utf8_lossy(author.name).trim().to_string(),
             time.seconds,
-            Self::format_date(time),
+            Self::format_date(time.seconds, time.offset),
             commit.parent_ids().map(|id| id.to_string()).collect(),
         ))
     }
 
-    /// Formats a gix time as "Nov 21, 2026 at 4:40 AM GMT+7" in the commit's own offset.
-    pub(crate) fn format_date(time: gix::date::Time) -> String {
-        let Ok(timestamp) = jiff::Timestamp::from_second(time.seconds) else {
+    /// Formats a commit time as "Nov 21, 2026 at 4:40 AM GMT+7" in the commit's own offset.
+    pub(crate) fn format_date(seconds: i64, offset: i32) -> String {
+        let Ok(timestamp) = jiff::Timestamp::from_second(seconds) else {
             return String::new();
         };
 
-        let Ok(offset) = jiff::tz::Offset::from_seconds(time.offset) else {
+        let Ok(zone) = jiff::tz::Offset::from_seconds(offset) else {
             return String::new();
         };
 
-        let datetime = offset.to_datetime(timestamp);
+        let datetime = zone.to_datetime(timestamp);
         let label = datetime.strftime("%b %-d, %Y at %-I:%M %p").to_string();
 
-        format!("{label} {}", Self::gmt_label(time.offset))
+        format!("{label} {}", Self::gmt_label(offset))
     }
 
     /// The GMT offset label for a seconds offset, e.g. "GMT", "GMT+7", "GMT-5:30".

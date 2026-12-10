@@ -174,17 +174,14 @@ impl TreeItem {
             .aria_position_in_set(position_in_set)
             .aria_size_of_set(size_of_set)
             .when(self.expandable, |row| row.aria_expanded(self.expanded))
-            .map(|row| {
-                if disabled {
-                    row
-                } else if selected {
-                    row.bg(theme.colors.muted_hover)
-                } else {
-                    row.hover(|row| row.bg(theme.colors.muted))
-                }
-            })
             .when(!disabled, |row| {
-                row.cursor_pointer().on_click({
+                row.when_else(
+                    selected,
+                    |row| row.bg(theme.colors.muted_hover),
+                    |row| row.hover(|row| row.bg(theme.colors.muted)),
+                )
+                .cursor_pointer()
+                .on_click({
                     let on_change = on_change.clone();
                     let on_disclosure = on_disclosure.clone();
                     let expandable = self.expandable;
@@ -274,14 +271,15 @@ impl TreeItemSeed {
             rows: &mut Vec<TreeItem>,
         ) {
             let is_expanded = expanded.contains(&seed.id);
+            let has_children = !seed.children.is_empty();
+
             let mut item = TreeItem::new(seed.id.clone(), seed.label.clone())
                 .depth(depth)
-                .expandable(!seed.children.is_empty())
-                .expanded(is_expanded);
-
-            if !seed.children.is_empty() {
-                item = item.icon(Icon::named(IconRole::Folder));
-            }
+                .expandable(has_children)
+                .expanded(is_expanded)
+                .when(has_children, |item| {
+                    item.icon(Icon::named(IconRole::Folder))
+                });
 
             item.position_in_set = position;
             item.size_of_set = siblings;

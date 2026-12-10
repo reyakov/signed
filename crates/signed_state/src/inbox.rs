@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Error;
-use gpui::{AppContext, Context, Task};
+use gpui::{Context, Task};
 use nostr_sdk::prelude::*;
 use signed_core::{Deletions, Filters, GitEvent, InboxItem, InboxReadState, inbox};
 
+use crate::IoSpawn as _;
 use crate::backend::Backend;
 
 #[derive(Default)]
@@ -34,7 +35,7 @@ impl Inbox {
         cx.notify();
 
         let backend = Backend::global(cx).downgrade();
-        let work = cx.background_spawn(async move { Self::load_state(&client, me).await });
+        let work = cx.spawn_io(async move { Self::load_state(&client, me).await });
 
         cx.spawn(async move |this, cx| {
             let loaded = work.await;
@@ -86,7 +87,7 @@ impl Inbox {
 
         let state = self.state.clone();
 
-        let task: Task<Result<(), Error>> = cx.background_spawn(async move {
+        let task: Task<Result<(), Error>> = cx.spawn_io(async move {
             if let Err(error) = Self::save_state(&client, me, &state).await {
                 log::warn!("failed to save inbox state: {error}");
             }

@@ -220,7 +220,9 @@ impl ResolvedTheme {
 
     /// The platform's monospace family, for code surfaces.
     fn mono_font() -> &'static str {
-        if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "wasm32") {
+            "Lilex"
+        } else if cfg!(target_os = "macos") {
             "Menlo"
         } else if cfg!(target_os = "windows") {
             "Consolas"

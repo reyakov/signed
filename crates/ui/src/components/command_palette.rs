@@ -28,8 +28,8 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    MouseButton, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
+    App, Context, ElementId, Entity, InteractiveElement as _, IntoElement, KeyBinding, MouseButton,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
     StyleRefinement, Styled as _, Subscription, UniformListScrollHandle, Window, actions, deferred,
     div, relative, rems, uniform_list,
 };
@@ -390,97 +390,6 @@ impl Render for CommandPaletteState {
         let state = cx.entity();
         let query_focus = self.query.read(cx).focus_handle();
 
-        let rows: AnyElement = if self.matches.is_empty() {
-            EmptyState::compact("No matches", cx).into_any_element()
-        } else {
-            let matches = self.matches.clone();
-            let highlight = self.highlight;
-            let state = state.clone();
-            let rows_id = id.clone();
-            let radius_sm = radius.sm;
-            let foreground = colors.foreground;
-            let muted_foreground = colors.muted_foreground;
-
-            // Rows are `min_h_8`, so the uniform row height is two rems.
-            let row_height = rems(2.0).to_pixels(window.rem_size());
-            let count = matches.len();
-            let list_height = (row_height * count as f32).min(POPUP_MAX_HEIGHT);
-
-            uniform_list((rows_id.clone(), "rows"), count, move |range, _, cx| {
-                range
-                    .map(|row| {
-                        let Some(command) = matches.get(row) else {
-                            return div().into_any_element();
-                        };
-
-                        let highlighted = highlight == Some(row);
-                        let row_index = row;
-
-                        h_flex()
-                            .id((ElementId::from(command.id.clone()), "command"))
-                            .debug_selector({
-                                let id = rows_id.clone();
-                                move || format!("{id}-command-{row}")
-                            })
-                            .role(Role::ListBoxOption)
-                            .aria_label(command.label.clone())
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .min_h_8()
-                            .text_sm()
-                            .line_height(relative(1.0))
-                            .rounded(radius_sm)
-                            .highlighted_row(cx, highlighted, false)
-                            .on_mouse_move({
-                                let state = state.clone();
-                                move |_, _window, cx| {
-                                    if state.read(cx).highlight != Some(row_index) {
-                                        state.update(cx, |state, cx| {
-                                            state.highlight = Some(row_index);
-                                            cx.notify();
-                                        });
-                                    }
-                                }
-                            })
-                            .on_click({
-                                let state = state.clone();
-                                move |_, window, cx| {
-                                    state.update(cx, |state, cx| {
-                                        state.choose_row(row_index, window, cx)
-                                    });
-                                }
-                            })
-                            .when_some(command.icon.clone(), |row, icon| {
-                                row.child(icon.size(rems(1.0)).color(foreground))
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(command.label.clone()),
-                            )
-                            .when_some(command.hint.clone(), |row, hint| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_xs()
-                                        .text_color(muted_foreground)
-                                        .child(hint),
-                                )
-                            })
-                            .into_any_element()
-                    })
-                    .collect()
-            })
-            .track_scroll(&self.rows_scroll)
-            .h(list_height)
-            .into_any_element()
-        };
-
         deferred(
             div()
                 .absolute()
@@ -550,7 +459,125 @@ impl Render for CommandPaletteState {
                             Input::new((id.clone(), "query"), self.query.clone())
                                 .placeholder(self.placeholder.clone()),
                         )
-                        .child(rows)
+                        .when_else(
+                            self.matches.is_empty(),
+                            |panel| panel.child(EmptyState::compact("No matches", cx)),
+                            |panel| {
+                                let matches = self.matches.clone();
+                                let highlight = self.highlight;
+                                let state = state.clone();
+                                let rows_id = id.clone();
+                                let radius_sm = radius.sm;
+                                let foreground = colors.foreground;
+                                let muted_foreground = colors.muted_foreground;
+
+                                // Rows are `min_h_8`, so the uniform row height is two rems.
+                                let row_height = rems(2.0).to_pixels(window.rem_size());
+                                let count = matches.len();
+                                let list_height = (row_height * count as f32).min(POPUP_MAX_HEIGHT);
+
+                                panel.child(
+                                    uniform_list(
+                                        (rows_id.clone(), "rows"),
+                                        count,
+                                        move |range, _, cx| {
+                                            range
+                                                .map(|row| {
+                                                    let Some(command) = matches.get(row) else {
+                                                        return div().into_any_element();
+                                                    };
+
+                                                    let highlighted = highlight == Some(row);
+                                                    let row_index = row;
+
+                                                    h_flex()
+                                                        .id((
+                                                            ElementId::from(command.id.clone()),
+                                                            "command",
+                                                        ))
+                                                        .debug_selector({
+                                                            let id = rows_id.clone();
+                                                            move || format!("{id}-command-{row}")
+                                                        })
+                                                        .role(Role::ListBoxOption)
+                                                        .aria_label(command.label.clone())
+                                                        .gap_2()
+                                                        .px_2()
+                                                        .py_1()
+                                                        .min_h_8()
+                                                        .text_sm()
+                                                        .line_height(relative(1.0))
+                                                        .rounded(radius_sm)
+                                                        .highlighted_row(cx, highlighted, false)
+                                                        .on_mouse_move({
+                                                            let state = state.clone();
+                                                            move |_, _window, cx| {
+                                                                if state.read(cx).highlight
+                                                                    != Some(row_index)
+                                                                {
+                                                                    state.update(
+                                                                        cx,
+                                                                        |state, cx| {
+                                                                            state.highlight =
+                                                                                Some(row_index);
+                                                                            cx.notify();
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                        })
+                                                        .on_click({
+                                                            let state = state.clone();
+                                                            move |_, window, cx| {
+                                                                state.update(cx, |state, cx| {
+                                                                    state.choose_row(
+                                                                        row_index, window, cx,
+                                                                    )
+                                                                });
+                                                            }
+                                                        })
+                                                        .when_some(
+                                                            command.icon.clone(),
+                                                            |row, icon| {
+                                                                row.child(
+                                                                    icon.size(rems(1.0))
+                                                                        .color(foreground),
+                                                                )
+                                                            },
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .overflow_hidden()
+                                                                .whitespace_nowrap()
+                                                                .text_ellipsis()
+                                                                .child(command.label.clone()),
+                                                        )
+                                                        .when_some(
+                                                            command.hint.clone(),
+                                                            |row, hint| {
+                                                                row.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .text_xs()
+                                                                        .text_color(
+                                                                            muted_foreground,
+                                                                        )
+                                                                        .child(hint),
+                                                                )
+                                                            },
+                                                        )
+                                                        .into_any_element()
+                                                })
+                                                .collect()
+                                        },
+                                    )
+                                    .track_scroll(&self.rows_scroll)
+                                    .h(list_height),
+                                )
+                            },
+                        )
                         .child(focus_capture(query_focus.clone(), move |window, cx| {
                             !query_focus.contains_focused(window, cx)
                         })),

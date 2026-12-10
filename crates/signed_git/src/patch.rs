@@ -47,7 +47,7 @@ impl PatchParser {
 
                 let time = message
                     .header("Date")
-                    .and_then(|value| gix::date::parse(value.trim(), None).ok());
+                    .and_then(|value| gix_date::parse(value.trim(), None).ok());
 
                 let commit = FileCommit::new(
                     message.id.to_string(),
@@ -61,7 +61,8 @@ impl PatchParser {
                         .map(Self::name_from_address)
                         .unwrap_or_default(),
                     time.map(|time| time.seconds).unwrap_or(0),
-                    time.map(FileCommit::format_date).unwrap_or_default(),
+                    time.map(|time| FileCommit::format_date(time.seconds, time.offset))
+                        .unwrap_or_default(),
                     Vec::new(),
                 );
 

@@ -1,14 +1,15 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use flume::Sender;
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Subscription, Task,
 };
 use nostr_sdk::prelude::*;
-use signed_state::{Backend, BackendEvent, sync_bootstrap_only};
+use signed_state::{Backend, BackendEvent, IoSpawn as _, sync_bootstrap_only};
 use utils::shorten_pubkey;
+use web_time::Instant;
 
 const BATCH_TIMEOUT: Duration = Duration::from_millis(500);
 const REQUEST_CHUNK: usize = 100;
@@ -301,7 +302,7 @@ impl ProfileDirectory {
         let client = backend.read(cx).client();
         let query_keys = keys.clone();
 
-        let work = cx.background_spawn(async move {
+        let work = cx.spawn_io(async move {
             let authors = query_keys.iter().copied();
             let filter = Filter::new().kind(Kind::Metadata).authors(authors);
             let events = client.database().query(filter).await?;

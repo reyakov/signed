@@ -71,11 +71,43 @@ impl CardData {
 
         Self {
             ix,
-            id: SharedString::from(format!("repo-card:{}", announcement.id)),
+            id: SharedString::from(format!("repo-card:{}", announcement.event_id)),
             name: announcement.display_name(),
             description: SharedString::from(announcement.description()),
             activity,
             fork_label,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, SecretKey, Tags};
+
+    /// A repository announcement with the identifier `repo`.
+    fn announcement(created_at: u64) -> Announcement {
+        let secret = "0000000000000000000000000000000000000000000000000000000000000001";
+        let keys = Keys::new(SecretKey::from_hex(secret).expect("valid secret key"));
+        let tags = Tags::parse([["d", "repo"]]).expect("valid tags");
+        let event = EventBuilder::new(Kind::GitRepoAnnouncement)
+            .tags(tags)
+            .custom_created_at(Timestamp::from(created_at))
+            .finalize(&keys)
+            .expect("signed event");
+
+        Announcement::from_event(&event).expect("repository announcement")
+    }
+
+    #[test]
+    fn cards_of_announcements_sharing_an_identifier_have_distinct_ids() {
+        let announcements = [announcement(100), announcement(200)];
+        let cards: Vec<CardData> = announcements
+            .iter()
+            .enumerate()
+            .map(|(ix, announcement)| CardData::new(ix, announcement, &announcements, None))
+            .collect();
+
+        assert_ne!(cards[0].id, cards[1].id);
     }
 }

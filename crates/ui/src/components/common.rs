@@ -13,9 +13,10 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyView, App, BoxShadow, Div, ElementId, FocusHandle, FontWeight, Pixels, Refineable as _,
-    Rems, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, rems,
+    AnyView, App, BoxShadow, Div, ElementId, FocusHandle, FontWeight, IntoElement, Pixels,
+    Refineable as _, Rems, StatefulInteractiveElement, StyleRefinement, Styled, Window, div, rems,
 };
 
 use crate::theme::{ActiveTheme as _, Size};
@@ -95,33 +96,32 @@ pub trait StyledExt: Styled + Sized {
     #[must_use]
     fn selectable_row(self, cx: &App, selected: bool, disabled: bool) -> Self
     where
-        Self: StatefulInteractiveElement,
+        Self: StatefulInteractiveElement + IntoElement,
     {
         let theme = cx.theme();
-        if disabled {
-            self
-        } else if selected {
-            self.bg(theme.ramps.primary.base)
-        } else {
-            self.hover(|row| row.bg(theme.colors.muted))
-        }
+        self.when(!disabled, |row| {
+            row.when_else(
+                selected,
+                |row| row.bg(theme.ramps.primary.base),
+                |row| row.hover(|row| row.bg(theme.colors.muted)),
+            )
+        })
     }
 
-    /// A row that highlights under the pointer, for lists driven by mouse move
-    /// instead of selection.
+    /// A row that highlights under the pointer, for lists driven by mouse move instead of selection.
     #[must_use]
     fn highlighted_row(self, cx: &App, highlighted: bool, disabled: bool) -> Self
     where
-        Self: StatefulInteractiveElement,
+        Self: StatefulInteractiveElement + IntoElement,
     {
         let theme = cx.theme();
-        if disabled {
-            self
-        } else if highlighted {
-            self.bg(theme.colors.muted)
-        } else {
-            self.hover(|row| row.bg(theme.colors.muted))
-        }
+        self.when(!disabled, |row| {
+            row.when_else(
+                highlighted,
+                |row| row.bg(theme.colors.muted),
+                |row| row.hover(|row| row.bg(theme.colors.muted)),
+            )
+        })
     }
 }
 

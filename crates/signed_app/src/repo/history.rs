@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -10,13 +11,14 @@ use gpui::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
     UniformListScrollHandle, WeakEntity, Window, div, uniform_list,
 };
-use signed_git::{CommitList, FileCommit, Repo};
+use signed_git::{CommitList, FileCommit, GitCache};
 use signed_state::RepoStore;
 use ui::alert::{Alert, AlertSeverity, AlertStyle};
 use ui::avatar::Avatar;
 use ui::button::{Button, ButtonVariant};
 use ui::common::{Sizable as _, h_flex, v_flex};
 use ui::empty_state::EmptyState;
+#[cfg(not(target_arch = "wasm32"))]
 use ui::icons::{Icon, IconRole};
 use ui::layout::panel::PanelSlot;
 use ui::scrollbar::Scrollbar;
@@ -55,6 +57,7 @@ pub struct RepoHistoryView {
     commits: Arc<Vec<FileCommit>>,
     rows: Arc<Vec<HistoryRow>>,
     /// Commit ids that exist in a local checkout but not on Nostr.
+    #[cfg(not(target_arch = "wasm32"))]
     ahead: Arc<HashMap<String, PathBuf>>,
     /// The last load failure, shown instead of the empty list.
     error: Option<SharedString>,
@@ -78,6 +81,7 @@ impl RepoHistoryView {
             loading_all_commits: false,
             commits: Arc::new(Vec::new()),
             rows: Arc::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
             ahead: Arc::new(HashMap::new()),
             error: None,
             scroll_handle: UniformListScrollHandle::new(),
@@ -89,6 +93,7 @@ impl RepoHistoryView {
         self.worktree = path;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn set_ahead(&mut self, ahead: HashMap<String, PathBuf>, cx: &mut Context<Self>) {
         let next = Arc::new(ahead);
         if *self.ahead != *next {
@@ -97,6 +102,7 @@ impl RepoHistoryView {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn worktree(&self) -> Option<&Path> {
         self.worktree.as_deref()
     }
@@ -126,7 +132,8 @@ impl RepoHistoryView {
         let task: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    Repo::open(&worktree).and_then(|repo| repo.all_commits())
+                    let cache = GitCache::global();
+                    cache.all_commits(&worktree).await
                 })
                 .await;
 
@@ -196,7 +203,7 @@ impl RepoHistoryView {
                             CommitDiffView::new(
                                 worktree.clone(),
                                 commit_id.clone(),
-                                true,
+                                !cfg!(target_arch = "wasm32"),
                                 window,
                                 cx,
                             )
@@ -281,9 +288,12 @@ impl Render for RepoHistoryView {
         let browse_commit = Rc::new(cx.processor(|this, commit_id: SharedString, window, cx| {
             this.browse_commit(&commit_id, window, cx);
         }));
+        #[cfg(not(target_arch = "wasm32"))]
         let detail = self.detail.clone();
 
+        #[cfg(not(target_arch = "wasm32"))]
         let pushing = self.store.read(cx).pushing;
+        #[cfg(not(target_arch = "wasm32"))]
         let ahead = Arc::clone(&self.ahead);
 
         v_flex()
@@ -309,11 +319,12 @@ impl Render for RepoHistoryView {
                                     let open_commit = open_commit.clone();
                                     let browse_commit = browse_commit.clone();
 
+                                    #[cfg(not(target_arch = "wasm32"))]
                                     let ahead = ahead
                                         .get(commit.id.as_str())
                                         .map(|path| (commit.id.to_string(), path.clone()));
 
-                                    h_flex()
+                                    let row = h_flex()
                                         .id(row_id.clone())
                                         .px_4()
                                         .h_12()
@@ -379,45 +390,45 @@ impl Render for RepoHistoryView {
                                                 .text_color(cx.theme().colors.muted_foreground)
                                                 .whitespace_nowrap()
                                                 .child(commit.age.clone()),
-                                        )
-                                        .when_some(ahead, |row, (ahead_id, path)| {
-                                            let path = path.clone();
-                                            let target = ahead_id.clone();
-                                            let detail = detail.clone();
-                                            let tooltip = SharedString::from(format!(
-                                                "Sync up to {}",
-                                                commit.short
-                                            ));
+                                        );
 
-                                            row.child(
-                                                Button::new(("sync-commit", ix))
-                                                    .label("Sync")
-                                                    .icon(Icon::named(IconRole::ArrowUp))
-                                                    .variant(ButtonVariant::Secondary)
-                                                    .small()
-                                                    .loading(pushing)
-                                                    .disabled(pushing)
-                                                    .tooltip(Tooltip::text(tooltip))
-                                                    .on_click(move |_, window, cx| {
-                                                        cx.stop_propagation();
-                                                        log_dropped(detail.update(
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let row = row.when_some(ahead, |row, (ahead_id, path)| {
+                                        let path = path.clone();
+                                        let target = ahead_id.clone();
+                                        let detail = detail.clone();
+                                        let tooltip = SharedString::from(format!(
+                                            "Sync up to {}",
+                                            commit.short
+                                        ));
+
+                                        row.child(
+                                            Button::new(("sync-commit", ix))
+                                                .label("Sync")
+                                                .icon(Icon::named(IconRole::ArrowUp))
+                                                .variant(ButtonVariant::Secondary)
+                                                .small()
+                                                .loading(pushing)
+                                                .disabled(pushing)
+                                                .tooltip(Tooltip::text(tooltip))
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    log_dropped(detail.update(cx, |this, cx| {
+                                                        this.sync_checkout_commit(
+                                                            path.clone(),
+                                                            target.clone(),
+                                                            window,
                                                             cx,
-                                                            |this, cx| {
-                                                                this.sync_checkout_commit(
-                                                                    path.clone(),
-                                                                    target.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ));
-                                                    }),
-                                            )
-                                        })
-                                        .on_click(move |_, window, cx| {
-                                            open_commit(row_id.clone(), window, cx);
-                                        })
-                                        .into_any_element()
+                                                        );
+                                                    }));
+                                                }),
+                                        )
+                                    });
+
+                                    row.on_click(move |_, window, cx| {
+                                        open_commit(row_id.clone(), window, cx);
+                                    })
+                                    .into_any_element()
                                 })
                                 .collect()
                         })

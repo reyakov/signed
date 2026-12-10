@@ -3,10 +3,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Error;
-use gpui::{App, AppContext, Context, Entity, Global, Subscription};
+use gpui::{App, Context, Entity, Global, Subscription};
 use nostr_sdk::prelude::*;
 use signed_core::{Announcement, Deletions, Filters, RepoAddr, filters};
 
+use crate::IoSpawn as _;
 use crate::backend::{Backend, BackendEvent};
 use crate::refresh::{RefreshGate, RefreshRequest};
 
@@ -149,15 +150,13 @@ impl RepoListStore {
         let backend = Backend::global(cx);
         let client = backend.read(cx).client();
 
-        let work = cx.background_spawn(async move {
+        let work = cx.spawn_io(async move {
             let filter = Filters::all_announcements();
             let events = client.database().query(filter).await?;
 
             let deletion_events = client.database().query(Filters::deletions()).await?;
             let deletions = Deletions::from_events(deletion_events);
 
-            // Dedup and sort off the main thread; only the final list crosses
-            // back into the entity.
             let mut by_repo: HashMap<RepoAddr, Announcement> = HashMap::new();
 
             for event in events {

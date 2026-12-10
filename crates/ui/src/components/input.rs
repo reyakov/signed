@@ -24,7 +24,7 @@
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -32,11 +32,12 @@ use gpui::{
     ContentMask, Context, CursorStyle, DefiniteLength, DispatchPhase, ElementId, Entity,
     EntityInputHandler, EventEmitter, Font, HitboxBehavior, InteractiveElement as _, IntoElement,
     KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement as _, Pixels, RenderOnce, Role, ScrollDelta, ScrollEvent, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, TextAlign,
-    TextRun, UTF16Selection, Window, WrappedLine, actions, canvas, div, fill, point, px,
+    OperatingSystem, ParentElement as _, Pixels, RenderOnce, Role, ScrollDelta, ScrollEvent,
+    SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
+    TextAlign, TextRun, UTF16Selection, Window, WrappedLine, actions, canvas, div, fill, point, px,
 };
 use unicode_segmentation::UnicodeSegmentation;
+use web_time::Instant;
 
 use crate::components::button::{Button, ButtonVariant};
 use crate::components::common::{ControlSizing, Sizable, StyledExt as _, h_flex};
@@ -130,8 +131,8 @@ actions!(
 
 /// The keybindings [`InputState::bind_keys`] registers on the application.
 ///
-/// A `None` field leaves its action unbound. Start from [`InputBindings::default`]
-/// to rebind one action and keep the platform defaults.
+/// A `None` field leaves its action unbound. Start from [`InputBindings::mac`] or
+/// [`InputBindings::other`] to rebind one action and keep the platform defaults.
 #[derive(Clone, Debug)]
 pub(crate) struct InputBindings {
     pub escape: Option<KeyBinding>,
@@ -167,13 +168,12 @@ pub(crate) struct InputBindings {
     pub redo: Option<KeyBinding>,
 }
 
-impl Default for InputBindings {
-    /// The platform-specific defaults: cmd on macOS, ctrl elsewhere.
-    fn default() -> Self {
+impl InputBindings {
+    /// The macOS defaults: `cmd` for the editing commands and `alt` for word motions.
+    fn mac() -> Self {
         let context = Some(INPUT_CONTEXT);
 
-        #[cfg(target_os = "macos")]
-        let bindings = Self {
+        Self {
             escape: Some(KeyBinding::new("escape", Escape, context)),
             submit: Some(KeyBinding::new("enter", Submit, context)),
             secondary_submit: Some(KeyBinding::new("cmd-enter", SecondarySubmit, context)),
@@ -209,10 +209,14 @@ impl Default for InputBindings {
             paste: Some(KeyBinding::new("cmd-v", Paste, context)),
             undo: Some(KeyBinding::new("cmd-z", Undo, context)),
             redo: Some(KeyBinding::new("cmd-shift-z", Redo, context)),
-        };
+        }
+    }
 
-        #[cfg(not(target_os = "macos"))]
-        let bindings = Self {
+    /// The defaults on every other system: `ctrl` for both.
+    fn other() -> Self {
+        let context = Some(INPUT_CONTEXT);
+
+        Self {
             escape: Some(KeyBinding::new("escape", Escape, context)),
             submit: Some(KeyBinding::new("enter", Submit, context)),
             secondary_submit: Some(KeyBinding::new("ctrl-enter", SecondarySubmit, context)),
@@ -252,15 +256,13 @@ impl Default for InputBindings {
             paste: Some(KeyBinding::new("ctrl-v", Paste, context)),
             undo: Some(KeyBinding::new("ctrl-z", Undo, context)),
             redo: Some(KeyBinding::new("ctrl-shift-z", Redo, context)),
-        };
-
-        bindings
+        }
     }
 }
 
 impl InputBindings {
     /// Collects the table into keybindings.
-    pub(crate) fn into_bindings(self) -> Vec<KeyBinding> {
+    pub(crate) fn into_bindings(self, mac: bool) -> Vec<KeyBinding> {
         let mut bindings: Vec<KeyBinding> = [
             self.escape,
             self.submit,
@@ -298,8 +300,7 @@ impl InputBindings {
         .flatten()
         .collect();
 
-        #[cfg(target_os = "macos")]
-        {
+        if mac {
             let context = Some(INPUT_CONTEXT);
             bindings.extend([
                 KeyBinding::new("cmd-left", Home, context),
@@ -1763,7 +1764,13 @@ impl InputState {
 
     /// Registers the input keybindings on the application, once at startup.
     pub fn bind_keys(cx: &mut App) {
-        cx.bind_keys(InputBindings::default().into_bindings());
+        let mac = cx.platform_info().os == OperatingSystem::Mac;
+        let bindings = if mac {
+            InputBindings::mac()
+        } else {
+            InputBindings::other()
+        };
+        cx.bind_keys(bindings.into_bindings(mac));
     }
 }
 

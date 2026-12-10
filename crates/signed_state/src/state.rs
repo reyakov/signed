@@ -1,15 +1,28 @@
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
-use anyhow::{Error, anyhow, bail};
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::bail;
+use anyhow::{Error, anyhow};
+#[cfg(not(target_arch = "wasm32"))]
 use gpui::{AppContext, AsyncApp};
 use nostr::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use nostr_sdk::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
 use signed_core::Announcement;
+#[cfg(not(target_arch = "wasm32"))]
 use signed_git::Repo;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::backend::Backend;
-use crate::push::{GraspServer, PushOutcome, grasp_base_url};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::push::GraspServer;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::push::PushOutcome;
+use crate::push::grasp_base_url;
 
 /// How much to push to the grasp servers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -152,6 +165,7 @@ impl SyncState {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Reads the refs and head of a local repository, ready to push.
     pub fn from_repo(path: &Path) -> Result<Self, Error> {
         let repo = Repo::open(path)?;
@@ -172,6 +186,7 @@ impl SyncState {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Reconciles the local repository with the grasp servers, fetching missing refs.
     pub async fn reconcile(
         &mut self,
@@ -287,6 +302,7 @@ impl SyncState {
         Self::build(repo_id, &self.refs, self.head.as_deref())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Push the state event and objects to the grasp servers, calling `on_step` for each step.
     pub async fn push_to_grasps<P>(
         &self,
@@ -445,6 +461,7 @@ impl SyncState {
         Ok(outcome)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Announces the repository and pushes state and objects; the caller signs, so it can retract.
     pub async fn announce_and_push<P>(
         &self,

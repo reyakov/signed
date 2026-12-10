@@ -1,26 +1,39 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::io::ErrorKind;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context as _;
 use gpui::{
-    App, AppContext as _, ElementId, Entity, IntoElement, ParentElement as _, PathPromptOptions,
-    SharedString, Styled as _, WeakEntity, Window, div, px,
+    App, ElementId, Entity, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
+    div, px,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AppContext as _, PathPromptOptions, WeakEntity};
 use settings::{AppearanceMode, EventFetchingStrategy, SettingsStore};
 use ui::button::{Button, ButtonVariant};
 use ui::common::{StyledExt as _, h_flex, v_flex};
 use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::layout::root::RootContext as _;
 use ui::select::{Select, SelectOption};
 use ui::theme::ActiveTheme as _;
+#[cfg(not(target_arch = "wasm32"))]
 use ui::toast::Toast;
 use ui::tooltip::Tooltip;
 
-use crate::settings::{PathRow, ServerRow, SettingsDialog};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::settings::PathRow;
+use crate::settings::ServerRow;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::settings::SettingsDialog;
 use crate::shared::labels::ServerInputExt as _;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::shared::log_dropped;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The name of the command line tool's binary.
 const CLI_NAME: &str = "si";
 
@@ -204,6 +217,7 @@ pub fn grasp_servers_editor(
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn scan_paths_editor(
     this: &WeakEntity<SettingsDialog>,
     scan_paths: &[PathRow],
@@ -248,6 +262,7 @@ pub fn scan_paths_editor(
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn default_folder_selector(
     default_folder: &Entity<InputState>,
     this: &WeakEntity<SettingsDialog>,
@@ -272,6 +287,7 @@ pub fn default_folder_selector(
         )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn crafting_folder_selector(
     crafting_folder: &Entity<InputState>,
     this: &WeakEntity<SettingsDialog>,
@@ -325,6 +341,7 @@ fn add_server(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     input.update(cx, |input, cx| input.set_value("", window, cx));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn add_scan_path(this: &WeakEntity<SettingsDialog>, cx: &mut App) {
     let prompt = cx.prompt_for_paths(PathPromptOptions {
         files: false,
@@ -365,6 +382,7 @@ fn add_scan_path(this: &WeakEntity<SettingsDialog>, cx: &mut App) {
     .ok();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn choose_default_folder(
     default_folder: &Entity<InputState>,
     this: &WeakEntity<SettingsDialog>,
@@ -407,6 +425,7 @@ fn choose_default_folder(
     .ok();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn choose_crafting_folder(
     crafting_folder: &Entity<InputState>,
     this: &WeakEntity<SettingsDialog>,
@@ -449,6 +468,7 @@ fn choose_crafting_folder(
     .ok();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Where the `si` command is installed.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum CliInstall {
@@ -458,6 +478,7 @@ pub(crate) enum CliInstall {
     Installed(PathBuf),
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The folders `si` is installed into in order of preference, the first one that accepts it.
 fn cli_install_dirs() -> Vec<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -468,6 +489,7 @@ fn cli_install_dirs() -> Vec<PathBuf> {
     vec![PathBuf::from("/usr/local/bin"), paths::user_bin_dir()]
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Where the `si` command built with this app is installed.
 pub(crate) fn current_cli_install() -> CliInstall {
     cli_install(
@@ -476,6 +498,7 @@ pub(crate) fn current_cli_install() -> CliInstall {
     )
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Whether `binary` is installed, given the folders it may live in.
 pub(crate) fn cli_install(binary: Option<&Path>, dirs: &[PathBuf]) -> CliInstall {
     let Some(binary) = binary else {
@@ -502,6 +525,7 @@ pub(crate) fn cli_install(binary: Option<&Path>, dirs: &[PathBuf]) -> CliInstall
     CliInstall::NotInstalled
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Installs `binary` into the first folder of `dirs` that accepts it, returning the installed path.
 pub(crate) fn install_cli_binary(binary: &Path, dirs: &[PathBuf]) -> anyhow::Result<PathBuf> {
     let mut failure = None;
@@ -520,6 +544,7 @@ pub(crate) fn install_cli_binary(binary: &Path, dirs: &[PathBuf]) -> anyhow::Res
     Err(failure.into())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Links `binary` into `dir`, creating the folder when it does not exist yet.
 fn install_into(binary: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     let name = binary
@@ -539,6 +564,7 @@ fn install_into(binary: &Path, dir: &Path) -> std::io::Result<PathBuf> {
     Ok(link)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Points `link` at `binary`, replacing a previous install and leaving any other file untouched.
 fn replace_link(binary: &Path, link: &Path) -> std::io::Result<()> {
     if let Ok(metadata) = link.symlink_metadata() {
@@ -566,6 +592,7 @@ fn replace_link(binary: &Path, link: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The description of the command line tool row for the current install state.
 pub(crate) fn cli_description(cli: &CliInstall) -> SharedString {
     match cli {
@@ -583,6 +610,7 @@ pub(crate) fn cli_description(cli: &CliInstall) -> SharedString {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The button of the command line tool row.
 pub(crate) fn install_cli_button(
     this: &WeakEntity<SettingsDialog>,

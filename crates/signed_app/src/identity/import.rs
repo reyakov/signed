@@ -5,6 +5,8 @@ use gpui::{
 };
 use signed_state::Backend;
 use ui::button::Button;
+#[cfg(target_arch = "wasm32")]
+use ui::button::ButtonVariant;
 use ui::common::v_flex;
 use ui::dialog::{Dialog, DialogHandle};
 use ui::field::Field;
@@ -192,15 +194,37 @@ impl Render for ImportDialog {
                 let state = action_state.clone();
                 let handle = action_close.clone();
 
-                vec![
+                let mut actions = Vec::new();
+
+                #[cfg(target_arch = "wasm32")]
+                if action_state.read(cx).stage == Stage::Credential {
+                    let action_state = action_state.clone();
+                    let action_close = action_close.clone();
+
+                    actions.push(
+                        Button::new("use-extension")
+                            .label("Use browser extension")
+                            .variant(ButtonVariant::Secondary)
+                            .disabled(busy)
+                            .on_click(move |_, _, cx| {
+                                use_extension(&action_state, &action_close, cx)
+                            })
+                            .into_any_element(),
+                    );
+                }
+
+                actions.push(
                     Button::new("import-identity")
                         .label(label)
                         .loading(busy)
                         .disabled(busy)
                         .on_click(move |_, _, cx| {
                             submit(&secret, &pass, &repass, &state, &handle, cx);
-                        }),
-                ]
+                        })
+                        .into_any_element(),
+                );
+
+                actions
             })
     }
 }
@@ -339,6 +363,24 @@ fn import_ncryptsec(
     let task = backend.update(cx, |backend, cx| {
         backend.import_ncryptsec(&ncryptsec, &pass, cx)
     });
+    finish_import(task, state, handle, cx);
+}
+
+/// Signs in with the browser extension, closing the dialog on success.
+#[cfg(target_arch = "wasm32")]
+fn use_extension(state: &Entity<ImportState>, handle: &DialogHandle, cx: &mut App) {
+    if state.read(cx).busy {
+        return;
+    }
+
+    state.update(cx, |state, cx| {
+        state.busy = true;
+        state.error = None;
+        cx.notify();
+    });
+
+    let backend = Backend::global(cx);
+    let task = backend.update(cx, |backend, cx| backend.connect_extension(cx));
     finish_import(task, state, handle, cx);
 }
 

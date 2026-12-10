@@ -4,17 +4,21 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Axis, Context, Entity, EventEmitter, Hsla,
-    InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity,
-    Window, div, list, px, rems,
+    AnyElement, App, Axis, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px, rems,
 };
-use signed_git::{CommitDiff, DiffLineKind, FileCommit, FileDiff, Repo};
+use gpui::{AppContext as _, Hsla, Subscription, Task};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_git::Repo;
+use signed_git::{CommitDiff, DiffLineKind, FileDiff};
+use signed_git::{FileCommit, GitCache};
 use ui::avatar::Avatar;
 use ui::badge::GroupedBadge;
 use ui::button::{Button, ButtonVariant};
 use ui::clipboard::ClipboardButton;
-use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use ui::common::StyledExt as _;
+use ui::common::{Sizable as _, h_flex, v_flex};
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
 use ui::layout::panel::Panel;
@@ -29,6 +33,7 @@ use ui::tooltip::Tooltip;
 use ui::tree::{Tree, TreeItem, TreeItemSeed};
 use utils::relative_time_secs;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::shared::labels::ShortIdExt as _;
 
 const GUTTER_WIDTH: f32 = 44.;
@@ -214,6 +219,7 @@ impl DiffPane {
         cx.notify();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.diff = None;
         self.files = Arc::default();
@@ -500,11 +506,14 @@ impl DiffPane {
                     .max_h(rems(24.))
                     .min_h_0()
                     .occlude()
-                    .child(list(self.flow.clone(), move |ix, _window, cx| {
-                        rows.get(ix)
-                            .map(|row| row.render(&files, &view, wrap, cx))
-                            .unwrap_or_else(|| div().into_any_element())
-                    })),
+                    .child(
+                        list(self.flow.clone(), move |ix, _window, cx| {
+                            rows.get(ix)
+                                .map(|row| row.render(&files, &view, wrap, cx))
+                                .unwrap_or_else(|| div().into_any_element())
+                        })
+                        .with_sizing_behavior(ListSizingBehavior::Infer),
+                    ),
             )
     }
 }
@@ -705,7 +714,7 @@ pub struct CommitDiffView {
     error: Option<SharedString>,
     pane: Entity<DiffPane>,
     tasks: Vec<Task<Result<(), anyhow::Error>>>,
-    _download_subscription: Subscription,
+    _download_subscription: Option<Subscription>,
 }
 
 impl CommitDiffView {
@@ -718,9 +727,15 @@ impl CommitDiffView {
     ) -> Self {
         let pane = cx.new(|cx| DiffPane::new(downloadable, cx));
 
-        let subscription = cx.subscribe(&pane, |this, _, DiffPaneEvent::DownloadCommit, cx| {
-            this.download_patch(cx);
-        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let subscription = Some(cx.subscribe(
+            &pane,
+            |this, _, DiffPaneEvent::DownloadCommit, cx| {
+                this.download_patch(cx);
+            },
+        ));
+        #[cfg(target_arch = "wasm32")]
+        let subscription = None;
 
         cx.defer_in(window, |this, window, cx| {
             this.load(window, cx);
@@ -763,15 +778,17 @@ impl CommitDiffView {
                 .background_spawn({
                     let worktree = worktree.clone();
                     let id = id.clone();
-                    async move { Repo::open(&worktree).and_then(|repo| repo.commit(&id)) }
+                    async move {
+                        let cache = GitCache::global();
+                        cache.commit(&worktree, &id).await
+                    }
                 })
                 .await;
 
             let diff = cx
-                .background_spawn({
-                    let worktree = worktree.clone();
-                    let id = id.clone();
-                    async move { Repo::open(&worktree).and_then(|repo| repo.commit_diff(&id)) }
+                .background_spawn(async move {
+                    let cache = GitCache::global();
+                    cache.commit_diff(&worktree, &id).await
                 })
                 .await;
 
@@ -813,6 +830,7 @@ impl CommitDiffView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn download_patch(&mut self, cx: &mut Context<Self>) {
         let worktree = self.worktree.clone();
         let id = self.commit.id.clone();

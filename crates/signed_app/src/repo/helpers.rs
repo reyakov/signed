@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Error;
 use gpui::{IntoElement, ParentElement as _, SharedString, Styled as _, div};
-use signed_git::{FileCommit, Repo, WorktreeSnapshot};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_git::Repo;
+use signed_git::{FileCommit, GitCache, WorktreeSnapshot};
 use ui::clipboard::CopyRow;
 use ui::common::{StyledExt as _, v_flex};
 use ui::tree::TreeItemSeed;
@@ -21,13 +23,11 @@ pub(super) struct RepoData {
 }
 
 impl RepoData {
-    /// Snapshots the repository and derives the explorer's tree rows.
-    pub(super) fn load(repo: &Repo) -> Result<Self, Error> {
-        let snapshot = repo.snapshot()?;
-        let worktree = repo.workdir().map(Path::to_path_buf);
+    /// Derives the explorer's tree rows from a mirror snapshot.
+    pub(super) fn from_snapshot(snapshot: WorktreeSnapshot, worktree: Option<PathBuf>) -> Self {
         let tree = TreeItemSeed::from_paths(&snapshot.entries);
 
-        Ok(Self {
+        Self {
             tree,
             entries: snapshot.entries,
             readme_path: snapshot.readme_path,
@@ -37,9 +37,12 @@ impl RepoData {
             tags: snapshot.tags,
             current_branch: snapshot.current_branch,
             head_commit: snapshot.head_commit,
-        })
+        }
     }
+}
 
+#[cfg(not(target_arch = "wasm32"))]
+impl RepoData {
     /// Snapshots the worktree and derives the explorer's tree rows and paths.
     pub(super) fn snapshot(
         worktree: PathBuf,
@@ -70,13 +73,13 @@ impl CommitTree {
         paths
     }
 
-    /// Lists the tree and README of `commit` in the repository at `worktree`.
-    pub(super) fn snapshot(worktree: &Path, commit: &str) -> Result<Self, Error> {
-        let repo = Repo::open(worktree)?;
-        let entries = repo.entries_at(commit)?;
-        let readme_path = Repo::pick_readme(&entries);
+    /// Lists the tree and README of `commit` in the repository at `key`.
+    pub(super) async fn load(key: &Path, commit: &str) -> Result<Self, Error> {
+        let cache = GitCache::global();
+        let entries = cache.entries_at(key, commit).await?;
+        let readme_path = WorktreeSnapshot::pick_readme(&entries);
         let readme = match &readme_path {
-            Some(path) => repo.read_at(commit, path)?,
+            Some(path) => cache.read_at(key, commit, path).await?,
             None => None,
         };
 

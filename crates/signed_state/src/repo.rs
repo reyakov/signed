@@ -1,23 +1,41 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 
-use anyhow::{Error, bail};
-use gpui::{App, AppContext, Context, EventEmitter, Subscription, Task};
+use anyhow::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::bail;
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::App;
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::AppContext;
+use gpui::{Context, EventEmitter, Subscription, Task};
 use nostr::event::IntoEventBuilder;
 use nostr_sdk::prelude::*;
 use settings::{EventFetchingStrategy, SettingsStore};
 use signed_core::{Announcement, Deletions, Filters, PullRequest, RepoAddr, RepoStatus, filters};
-use signed_git::{Nip34Binding, Repo, RepoSyncStatus};
+use signed_git::Nip34Binding;
+#[cfg(not(target_arch = "wasm32"))]
+use signed_git::{Repo, RepoSyncStatus};
 
+use crate::IoSpawn as _;
 use crate::backend::{Backend, BackendEvent};
 use crate::bootstrap::user_grasp_list_servers;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::checkouts::CheckoutsStore;
 use crate::patch_series::{MAX_PATCH_EVENT_BYTES, PatchSeries};
-use crate::push::{PushOutcome, grasp_base_url, grasp06_prs_url, pr_clone_urls};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::push::PushOutcome;
+use crate::push::{grasp_base_url, grasp06_prs_url, pr_clone_urls};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::repos::RepoListStore;
-use crate::state::{GitRef, SyncState};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::state::GitRef;
+use crate::state::SyncState;
 
 /// Statuses of the tracked checkouts changed.
 #[derive(Debug, Clone)]
@@ -27,6 +45,7 @@ pub enum RepoStoreEvent {
 
 impl EventEmitter<RepoStoreEvent> for RepoStore {}
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A checkout compared against the repository state published on Nostr.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckoutSyncStatus {
@@ -34,7 +53,9 @@ pub struct CheckoutSyncStatus {
     pub status: RepoSyncStatus,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 const SYNC_POLL: Duration = Duration::from_secs(180);
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_SYNC_CHECKOUTS: usize = 8;
 
 #[derive(Default)]
@@ -51,6 +72,7 @@ pub struct RepoStore {
     pub loaded: bool,
     pub head: Option<String>,
     // Refs of the latest state event, for sync detection.
+    #[cfg(not(target_arch = "wasm32"))]
     pub state_refs: Vec<GitRef>,
     pub issues: Vec<Event>,
     pub patches: Vec<Event>,
@@ -63,6 +85,7 @@ pub struct RepoStore {
     pub last_push_warning: Option<String>,
     pub pushing: bool,
     pub cloning: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub sync_statuses: Vec<CheckoutSyncStatus>,
     // Avoids re-subscribing and re-fetching on every refresh.
     repo_relays: HashSet<RelayUrl>,
@@ -73,6 +96,7 @@ pub struct RepoStore {
     tasks: Vec<Task<Result<(), Error>>>,
     // The latest refresh; assigning it cancels the previous one.
     refresh_task: Option<Task<Result<(), Error>>>,
+    #[cfg(not(target_arch = "wasm32"))]
     sync_poll: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -81,8 +105,10 @@ impl RepoStore {
     pub fn new(addr: RepoAddr, hint: Option<Announcement>, cx: &mut Context<Self>) -> Self {
         let weak = cx.weak_entity();
         let subscription = Self::subscribe_backend(cx);
+        #[cfg(not(target_arch = "wasm32"))]
         let global = CheckoutsStore::global(cx);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let checkouts_subscription = cx.observe(&global, |this, _, cx| {
             this.refresh(cx);
         });
@@ -96,6 +122,7 @@ impl RepoStore {
             let result = weak.update(cx, |this, cx| {
                 this.subscribe_remote(cx);
                 this.connect_announced_relays(&announced_relays, cx);
+                #[cfg(not(target_arch = "wasm32"))]
                 this.start_sync_poll(cx);
                 this.refresh(cx);
             });
@@ -108,11 +135,15 @@ impl RepoStore {
         Self {
             addr: Some(addr),
             announcement: hint,
+            #[cfg(not(target_arch = "wasm32"))]
             _subscriptions: vec![subscription, checkouts_subscription],
+            #[cfg(target_arch = "wasm32")]
+            _subscriptions: vec![subscription],
             ..Self::default()
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_local(path: PathBuf, nip34: Option<Nip34Binding>) -> Self {
         Self {
             path: Some(path),
@@ -122,6 +153,7 @@ impl RepoStore {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_worktree(
         addr: RepoAddr,
         announcement: Announcement,
@@ -139,13 +171,21 @@ impl RepoStore {
         self.loaded = false;
 
         if self._subscriptions.is_empty() {
-            self._subscriptions = vec![
-                Self::subscribe_backend(cx),
-                cx.observe(&CheckoutsStore::global(cx), |this, _, cx| {
-                    this.refresh(cx);
-                }),
-            ];
-            self.start_sync_poll(cx);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self._subscriptions = vec![
+                    Self::subscribe_backend(cx),
+                    cx.observe(&CheckoutsStore::global(cx), |this, _, cx| {
+                        this.refresh(cx);
+                    }),
+                ];
+                self.start_sync_poll(cx);
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            {
+                self._subscriptions = vec![Self::subscribe_backend(cx)];
+            }
         }
 
         self.subscribe_remote(cx);
@@ -319,10 +359,12 @@ impl RepoStore {
 
         let backend = Backend::global(cx);
         let client = backend.read(cx).client();
+        #[cfg(not(target_arch = "wasm32"))]
         let signed_in = backend.read(cx).current_user().is_some();
+        #[cfg(not(target_arch = "wasm32"))]
         let checkout_paths = CheckoutsStore::global(cx).read(cx).associations_of(&addr);
 
-        let work = cx.background_spawn(async move {
+        let work = cx.spawn_io(async move {
             let (announcements, states, activity, deletion_events) = async {
                 let db = client.database();
                 let announcements = db.query(addr.announcement_filter()).await?;
@@ -368,6 +410,7 @@ impl RepoStore {
             let mut seen_comments: HashSet<EventId> = comments.iter().map(|e| e.id).collect();
             let mut seen_statuses: HashSet<EventId> = statuses.iter().map(|e| e.id).collect();
             let mut comments_by_root: HashMap<EventId, Vec<Event>> = HashMap::new();
+            #[cfg(not(target_arch = "wasm32"))]
             let mut sync_statuses = Vec::new();
 
             let roots = issues
@@ -434,6 +477,7 @@ impl RepoStore {
             let status_by_root =
                 Self::resolve_statuses(&issues, &patches, &pull_requests, &statuses, &maintainers);
 
+            #[cfg(not(target_arch = "wasm32"))]
             if signed_in && let Some(state) = &state {
                 let remote_refs: Vec<(String, String)> = state
                     .refs
@@ -453,29 +497,36 @@ impl RepoStore {
                 }
             }
 
-            Ok::<_, Error>((
-                announcement,
-                state,
-                issues,
-                patches,
-                pull_requests,
-                status_by_root,
-                comments_by_root,
-                sync_statuses,
-            ))
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Ok::<_, Error>((
+                    announcement,
+                    state,
+                    issues,
+                    patches,
+                    pull_requests,
+                    status_by_root,
+                    comments_by_root,
+                    sync_statuses,
+                ))
+            }
+
+            #[cfg(target_arch = "wasm32")]
+            {
+                Ok::<_, Error>((
+                    announcement,
+                    state,
+                    issues,
+                    patches,
+                    pull_requests,
+                    status_by_root,
+                    comments_by_root,
+                ))
+            }
         });
 
         let task = cx.spawn(async move |this, cx| {
-            let (
-                announcement,
-                state,
-                issues,
-                patches,
-                pull_requests,
-                status_by_root,
-                comments_by_root,
-                sync_statuses,
-            ) = match work.await {
+            let data = match work.await {
                 Ok(data) => data,
                 Err(e) => {
                     return this.update(cx, |this, cx| {
@@ -485,15 +536,45 @@ impl RepoStore {
                 }
             };
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let (
+                announcement,
+                state,
+                issues,
+                patches,
+                pull_requests,
+                status_by_root,
+                comments_by_root,
+                sync_statuses,
+            ) = data;
+
+            #[cfg(target_arch = "wasm32")]
+            let (
+                announcement,
+                state,
+                issues,
+                patches,
+                pull_requests,
+                status_by_root,
+                comments_by_root,
+            ) = data;
+
             this.update(cx, |this, cx| {
                 let keep_hint = announcement.is_none() && !this.loaded;
                 let first_pass = !this.loaded;
 
-                let state_changed = state.as_ref().is_some_and(|state| {
-                    this.head.as_deref() != state.head.as_deref() || this.state_refs != state.refs
-                });
+                let state_changed = state
+                    .as_ref()
+                    .is_some_and(|state| this.head.as_deref() != state.head.as_deref());
+                #[cfg(not(target_arch = "wasm32"))]
+                let state_changed = state_changed
+                    || state
+                        .as_ref()
+                        .is_some_and(|state| this.state_refs != state.refs);
 
+                #[cfg(not(target_arch = "wasm32"))]
                 let sync_changed = this.sync_statuses != sync_statuses;
+                #[cfg(not(target_arch = "wasm32"))]
                 if sync_changed {
                     this.sync_statuses = sync_statuses;
                     cx.emit(RepoStoreEvent::SyncStatusesChanged);
@@ -506,8 +587,10 @@ impl RepoStore {
                     || this.patches != patches
                     || this.pull_requests != pull_requests
                     || this.comments_by_root != comments_by_root
-                    || this.status_by_root != status_by_root
-                    || sync_changed;
+                    || this.status_by_root != status_by_root;
+
+                #[cfg(not(target_arch = "wasm32"))]
+                let changed = changed || sync_changed;
 
                 if !keep_hint {
                     this.announcement = announcement;
@@ -531,7 +614,10 @@ impl RepoStore {
 
                 if let Some(state) = state {
                     this.head = state.head;
-                    this.state_refs = state.refs;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        this.state_refs = state.refs;
+                    }
                 }
 
                 this.issues = issues;
@@ -675,7 +761,7 @@ impl RepoStore {
         patch: String,
         draft: bool,
         merge_base: Option<String>,
-        push_from: Option<PathBuf>,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))] push_from: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), Error>> {
         self.last_error = None;
@@ -727,8 +813,10 @@ impl RepoStore {
         let owner = addr.public_key();
         let euc = self.announcement.as_ref().and_then(|a| a.euc.clone());
         let repo_id = addr.identifier().to_owned();
+        #[cfg(not(target_arch = "wasm32"))]
         let base_npub = owner.to_bech32().unwrap_or_else(|error| match error {});
 
+        #[cfg(not(target_arch = "wasm32"))]
         let push_relays = self
             .announcement
             .as_ref()
@@ -777,7 +865,7 @@ impl RepoStore {
             let author_servers = {
                 let query_client = client.clone();
                 let published = cx
-                    .background_spawn(
+                    .spawn_io(
                         async move { user_grasp_list_servers(&query_client, user).await },
                     )
                     .await;
@@ -802,6 +890,7 @@ impl RepoStore {
                 targets
             };
 
+            #[cfg(not(target_arch = "wasm32"))]
             let base_targets: Vec<(String, String)> = {
                 let mut targets = Vec::new();
                 for relay in &push_relays {
@@ -852,12 +941,13 @@ impl RepoStore {
             })?;
 
             let event = cx
-                .background_spawn({
+                .spawn_io({
                     let signer = signer.clone();
                     async move { builder.finalize_async(&signer).await }
                 })
                 .await?;
 
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = push_from.as_ref() {
                 let tip = current_commit.to_string();
                 let reference = format!("refs/nostr/{}", event.id.to_hex());
@@ -922,6 +1012,7 @@ impl RepoStore {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[expect(clippy::too_many_arguments, reason = "mirrors the PR event")]
     pub fn open_pull_request_from_refs(
         &mut self,
@@ -1135,6 +1226,7 @@ impl RepoStore {
         self.track_task(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn action_announcement(&self, cx: &App) -> Option<Announcement> {
         let addr = self.addr.as_ref()?;
         self.announcement.clone().or_else(|| {
@@ -1147,6 +1239,7 @@ impl RepoStore {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn push_repository(&mut self, cx: &mut Context<Self>) -> Task<Result<(), Error>> {
         if self.pushing {
             return Task::ready(Err(anyhow::anyhow!(
@@ -1163,6 +1256,7 @@ impl RepoStore {
         self.run_push(push, cx)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Republishes the mirror and deletes grasp refs the mirror does not have.
     pub fn reset_repository(&mut self, cx: &mut Context<Self>) -> Task<Result<(), Error>> {
         if self.pushing {
@@ -1181,6 +1275,7 @@ impl RepoStore {
         self.run_push(push, cx)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn push_checkout_commit(
         &mut self,
         path: PathBuf,
@@ -1217,6 +1312,7 @@ impl RepoStore {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn run_push(
         &mut self,
         push: Task<Result<PushOutcome, Error>>,
@@ -1258,6 +1354,7 @@ impl RepoStore {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Commit ids missing on Nostr, mapped to their checkout; restricted to `checkout` if known.
     pub fn ahead_commits(&self, checkout: Option<&Path>) -> HashMap<String, PathBuf> {
         let selected: Vec<&CheckoutSyncStatus> = match checkout.and_then(|path| {
@@ -1285,6 +1382,7 @@ impl RepoStore {
         commits
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Re-reads the checkouts every three minutes; commits can land on disk without an event.
     fn start_sync_poll(&mut self, cx: &mut Context<Self>) {
         if self.sync_poll.is_some() {
@@ -1322,6 +1420,7 @@ impl RepoStore {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     // A user-chosen folder outside the cache; remembered as a checkout.
     pub fn clone_to_folder(
         &mut self,

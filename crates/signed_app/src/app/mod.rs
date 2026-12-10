@@ -5,6 +5,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use gpui_updater::{UpdateStatus, Updater};
 use nostr::prelude::{EventId, PublicKey};
 use settings::{AppearanceMode, SettingsStore};
@@ -16,6 +17,7 @@ use ui::icons::IconRole;
 use ui::layout::panel::{PanelSlot, PanelStack};
 use ui::layout::root::{Root, RootContext as _};
 use ui::layout::titlebar::Titlebar;
+#[cfg(not(target_arch = "wasm32"))]
 use ui::menu::{Menu, MenuItem};
 use ui::theme::{ThemeEngine, ThemeVariant};
 use ui::toast::Toast;
@@ -33,6 +35,7 @@ use crate::pull_requests::PullRequestDetailView;
 use crate::repo::RepoDetailView;
 use crate::shared::log_dropped;
 use crate::titlebar::{CreateRepository, REPOSITORY_KEY_CONTEXT, SwitchRepository, TitlebarView};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::updater::ReleaseSource;
 
 /// An item of a repository to open from outside its detail panel.
@@ -45,11 +48,15 @@ pub enum RepoItem {
 pub struct AppRoot {
     panels: Entity<PanelStack>,
     titlebar: Entity<TitlebarView>,
+    #[cfg(not(target_arch = "wasm32"))]
     /// `None` where the app must not update itself, such as a development build.
     updater: Option<Entity<Updater>>,
+    #[cfg(not(target_arch = "wasm32"))]
     updater_menu_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Set once the user opens the update menu or asks for a check.
     updater_alerts: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Whether the next settled status answers a check the user asked for.
     updater_result_pending: bool,
     appearance: AppearanceMode,
@@ -61,9 +68,15 @@ impl AppRoot {
         TitlebarView::bind_keys(cx);
 
         let app = cx.weak_entity();
+        #[cfg(not(target_arch = "wasm32"))]
         let updates = ReleaseSource::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        let check_updates = updates.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let check_updates = false;
+
         let panels = cx.new(|cx| PanelStack::new("signed-panel", cx));
-        let titlebar = cx.new(|cx| TitlebarView::new(app.clone(), updates.is_some(), window, cx));
+        let titlebar = cx.new(|cx| TitlebarView::new(app.clone(), check_updates, window, cx));
         let empty = cx.new(|_| PlaceholderView::new("Select a repository"));
 
         panels.update(cx, |panels, cx| {
@@ -106,6 +119,7 @@ impl AppRoot {
             }
         }));
 
+        #[cfg(not(target_arch = "wasm32"))]
         let updater = updates.map(|(source, config)| {
             let updater = cx.new(|cx| Updater::new(source, config, cx));
             subscriptions.push(cx.observe(&updater, |this, updater, cx| {
@@ -130,9 +144,13 @@ impl AppRoot {
         Self {
             panels,
             titlebar,
+            #[cfg(not(target_arch = "wasm32"))]
             updater,
+            #[cfg(not(target_arch = "wasm32"))]
             updater_menu_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
             updater_alerts: false,
+            #[cfg(not(target_arch = "wasm32"))]
             updater_result_pending: false,
             appearance: settings.read(cx).settings().appearance,
             _subscriptions: subscriptions,
@@ -245,6 +263,7 @@ impl AppRoot {
         cx.open_dialog(dialog);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Checks for updates on the user's request and reports the outcome as a toast.
     pub(crate) fn check_for_updates(&mut self, cx: &mut Context<Self>) {
         let Some(updater) = &self.updater else {
@@ -277,6 +296,7 @@ impl AppRoot {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Toasts the outcome of a check the user asked for.
     fn report_check(&mut self, updater: &Entity<Updater>, cx: &mut Context<Self>) {
         if !self.updater_result_pending {
@@ -302,6 +322,7 @@ impl AppRoot {
         cx.toast(toast);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// The titlebar's update control.
     fn render_updater(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let updater = self.updater.as_ref()?;
@@ -427,8 +448,39 @@ impl AppRoot {
                 .into_any_element(),
         )
     }
+
+    /// The browser cannot update itself.
+    #[cfg(target_arch = "wasm32")]
+    fn render_updater(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    /// The titlebar's create-repository control.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_create_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(
+            Button::new("add-repo")
+                .icon(IconRole::Plus)
+                .variant(ButtonVariant::Ghost)
+                .fully_rounded(true)
+                .tooltip(Tooltip::text("Create repository"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.titlebar.update(cx, |titlebar, cx| {
+                        titlebar.open_create(window, cx);
+                    });
+                }))
+                .into_any_element(),
+        )
+    }
+
+    /// The browser has no local worktree to create a repository in.
+    #[cfg(target_arch = "wasm32")]
+    fn render_create_button(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        None
+    }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The download's completion as a percentage, or an ellipsis while the size is unknown.
 fn download_progress(downloaded: u64, total: Option<u64>) -> String {
     match total {
@@ -445,6 +497,10 @@ impl Render for AppRoot {
             .titlebar
             .update(cx, |titlebar, cx| titlebar.render_user_menu(cx));
 
+        let on_create = self.titlebar.read(cx).on_create();
+        let updater = self.render_updater(cx);
+        let create_button = self.render_create_button(cx);
+
         div()
             .relative()
             .size_full()
@@ -458,11 +514,9 @@ impl Render for AppRoot {
                     }));
                 });
             }))
-            .on_action(cx.listener(|this, _: &CreateRepository, window, cx| {
-                this.titlebar.update(cx, |titlebar, cx| {
-                    titlebar.create_repository(window, cx);
-                });
-            }))
+            .when_some(on_create, |shell, on_create| {
+                shell.on_action(move |_: &CreateRepository, window, cx| on_create(window, cx))
+            })
             .child(
                 v_flex()
                     .size_full()
@@ -497,19 +551,8 @@ impl Render for AppRoot {
                             .suffix(
                                 h_flex()
                                     .gap_1()
-                                    .children(self.render_updater(cx))
-                                    .child(
-                                        Button::new("add-repo")
-                                            .icon(IconRole::Plus)
-                                            .variant(ButtonVariant::Ghost)
-                                            .fully_rounded(true)
-                                            .tooltip(Tooltip::text("Create repository"))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.titlebar.update(cx, |titlebar, cx| {
-                                                    titlebar.open_create(window, cx);
-                                                });
-                                            })),
-                                    )
+                                    .when_some(updater, |bar, updater| bar.child(updater))
+                                    .when_some(create_button, |bar, button| bar.child(button))
                                     .child(
                                         Button::new("open-inbox")
                                             .icon(IconRole::Bell)

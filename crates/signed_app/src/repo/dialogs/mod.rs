@@ -1,11 +1,17 @@
+#[cfg(not(target_arch = "wasm32"))]
 pub mod create;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod grasp_servers;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod init;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod reset;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::SharedString;
 use gpui::{
-    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString,
-    Styled as _, WeakEntity, Window, div,
+    App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
+    WeakEntity, Window, div,
 };
 use ui::button::{Button, ButtonVariant};
 use ui::dialog::{Dialog, DialogHandle};
@@ -14,12 +20,14 @@ use ui::theme::ActiveTheme as _;
 use crate::repo::RepoDetailView;
 use crate::shared::log_dropped;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A sync failed; explains why.
 pub struct SyncErrorDialog {
     handle: DialogHandle,
     message: SharedString,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SyncErrorDialog {
     pub fn new(message: SharedString, cx: &mut App) -> Entity<Self> {
         cx.new(|_| Self {
@@ -29,6 +37,7 @@ impl SyncErrorDialog {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Render for SyncErrorDialog {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let close = self.handle.clone();

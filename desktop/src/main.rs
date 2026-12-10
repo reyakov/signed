@@ -3,40 +3,10 @@ use std::sync::Arc;
 use gpui::*;
 use gpui_platform::application;
 use settings::SettingsStore;
-use signed_app::AppRoot;
+use signed_app::{AppAssets, AppRoot};
 use ui::theme::{ActiveTheme as _, Theme};
 
 actions!(signed, [Quit]);
-
-/// Embeds app artwork and serves it plus the ui crate's icon set.
-#[derive(rust_embed::RustEmbed)]
-#[folder = "assets"]
-#[exclude = "*.DS_Store"]
-struct AppAssets;
-
-impl AssetSource for AppAssets {
-    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if let Some(name) = path.strip_prefix("icons/") {
-            return Ok(ui::Assets::get(name).map(|file| file.data));
-        }
-        Ok(Self::get(path).map(|file| file.data))
-    }
-
-    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        let mut files: Vec<SharedString> = ui::Assets::iter()
-            .map(|name| SharedString::from(format!("icons/{name}")))
-            .filter(|file| file.starts_with(path))
-            .collect();
-
-        files.extend(
-            Self::iter()
-                .filter(|file| file.starts_with(path))
-                .map(SharedString::from),
-        );
-
-        Ok(files)
-    }
-}
 
 fn main() {
     tracing_subscriber::fmt::init();

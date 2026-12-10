@@ -1,25 +1,38 @@
-use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Error;
+use gpui::StyleRefinement;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription,
-    SystemNotification, Task, WeakEntity, Window, div, px,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{PathPromptOptions, SystemNotification};
 use metadata::ProfileDirectory;
-use nostr::prelude::{PublicKey, Url};
+use nostr::prelude::PublicKey;
+#[cfg(not(target_arch = "wasm32"))]
+use nostr::prelude::Url;
+#[cfg(not(target_arch = "wasm32"))]
 use settings::SettingsStore;
 use signed_core::{Announcement, RepoAddr};
-use signed_git::{FileCommit, GitCache, Repo};
-use signed_state::{
-    Backend, BackendEvent, CheckoutsStore, LocalReposStore, Nip34Binding, Nip34Kind,
-    PushStepStatus, RefreshGate, RefreshRequest, RepoListStore, RepoStore,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_git::Repo;
+use signed_git::{FileCommit, GitCache};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::BackendEvent;
+use signed_state::{Backend, RepoListStore, RepoStore};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::{CheckoutsStore, LocalReposStore, Nip34Binding, Nip34Kind, PushStepStatus};
+use signed_state::{RefreshGate, RefreshRequest};
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
 use ui::badge::Badge;
@@ -28,7 +41,9 @@ use ui::clipboard::CopyRow;
 use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::dropdown_menu::DropdownMenu;
 use ui::icons::{Icon, IconRole};
-use ui::layout::panel::{Panel, PanelSlot, SplitSide};
+#[cfg(not(target_arch = "wasm32"))]
+use ui::layout::panel::PanelSlot;
+use ui::layout::panel::{Panel, SplitSide};
 use ui::layout::root::RootContext as _;
 use ui::menu::MenuItem;
 use ui::popover::Popover;
@@ -43,13 +58,16 @@ pub mod files;
 pub mod helpers;
 pub mod history;
 pub mod refs;
+#[cfg(not(target_arch = "wasm32"))]
 mod terminal;
 
 use about::RepoAboutView;
 use files::{OpenCommitHandler, RepoFilesView};
-use helpers::{CommitTree, RepoData, clone_group};
+use helpers::clone_group;
+use helpers::{CommitTree, RepoData};
 use history::RepoHistoryView;
 use refs::RefSwitcher;
+#[cfg(not(target_arch = "wasm32"))]
 use terminal::{CraftingTarget, RepoTerminalPanel, resolve_crafting_target};
 use utils::relative_time_secs;
 
@@ -57,10 +75,10 @@ use crate::app::AppRoot;
 use crate::issues::IssuesView;
 use crate::pull_requests::PullRequestsView;
 use crate::repo::dialogs::DeleteRepositoryDialog;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::repo::dialogs::init::InitRepoDialog;
-use crate::shared::labels::{
-    AnnouncementExt, AnnouncementsExt as _, RepoStoreExt as _, ShortIdExt as _,
-};
+use crate::shared::labels::ShortIdExt as _;
+use crate::shared::labels::{AnnouncementExt, AnnouncementsExt as _, RepoStoreExt as _};
 use crate::shared::log_dropped;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,12 +182,14 @@ pub struct RepoDetailView {
     tasks: Vec<Task<Result<(), Error>>>,
     /// Profiles rendered by the header and maintainers.
     pub(super) directory: Entity<ProfileDirectory>,
+    #[cfg(not(target_arch = "wasm32"))]
     /// Only a commit sync reports push steps; republish stays silent.
     sync_progress: bool,
     /// Folds mirror refreshes requested while one is running.
     mirror_refresh: RefreshGate,
     pub(super) repo_menu_open: bool,
     pub(super) clone_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     terminal_panel: Option<WeakEntity<RepoTerminalPanel>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -186,6 +206,7 @@ impl RepoDetailView {
         Self::new_common(workspace, store, window, cx)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new_local(
         workspace: WeakEntity<AppRoot>,
         local_path: PathBuf,
@@ -197,6 +218,7 @@ impl RepoDetailView {
         Self::new_common(workspace, store, window, cx)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// A local repository whose detected binding matches an announcement.
     pub fn new_local_announced(
         workspace: WeakEntity<AppRoot>,
@@ -241,6 +263,7 @@ impl RepoDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let backend = Backend::global(cx);
         let weak = cx.weak_entity();
 
@@ -254,6 +277,7 @@ impl RepoDetailView {
 
         let mut subscriptions = vec![];
 
+        #[cfg(not(target_arch = "wasm32"))]
         subscriptions.push(cx.subscribe(&backend, |this, _, event, cx| {
             let BackendEvent::PushProgress { addr, status } = event else {
                 return;
@@ -320,23 +344,25 @@ impl RepoDetailView {
             refs,
             tasks: Vec::new(),
             directory: ProfileDirectory::new(cx),
+            #[cfg(not(target_arch = "wasm32"))]
             sync_progress: false,
             mirror_refresh: RefreshGate::default(),
             repo_menu_open: false,
             clone_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
             terminal_panel: None,
             _subscriptions: subscriptions,
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn apply_announcement(
         &mut self,
         announcement: Announcement,
         cx: &mut Context<Self>,
     ) {
-        let path = self.store.read(cx).path.clone();
-
-        if let Some(path) = path {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.store.read(cx).path.clone() {
             let store = LocalReposStore::global(cx);
             store.update(cx, |store, cx| {
                 store.remove(&path, cx);
@@ -358,21 +384,19 @@ impl RepoDetailView {
     ) {
         self._subscriptions
             .push(cx.observe_in(store, window, |this, store, window, cx| {
-                {
-                    let owner = this
-                        .store
-                        .read(cx)
-                        .announcement
-                        .as_ref()
-                        .map(|announcement| announcement.owner);
+                let owner = this
+                    .store
+                    .read(cx)
+                    .announcement
+                    .as_ref()
+                    .map(|announcement| announcement.owner);
 
-                    let nip05 = owner
-                        .map(|owner| this.directory.read(cx).profile(&owner, cx))
-                        .and_then(|profile| profile.metadata().nip05.clone())
-                        .filter(|nip05| !nip05.trim().is_empty());
+                let nip05 = owner
+                    .map(|owner| this.directory.read(cx).profile(&owner, cx))
+                    .and_then(|profile| profile.metadata().nip05.clone())
+                    .filter(|nip05| !nip05.trim().is_empty());
 
-                    AboutModel::sync(&mut this.header, &this.store, nip05.as_deref(), cx);
-                }
+                AboutModel::sync(&mut this.header, &this.store, nip05.as_deref(), cx);
                 this.track_profiles(cx);
                 if !this.repo_started && store.read(cx).announcement.is_some() {
                     this.load_repo(window, cx);
@@ -388,6 +412,7 @@ impl RepoDetailView {
 
                 cx.notify();
             }));
+        #[cfg(not(target_arch = "wasm32"))]
         self._subscriptions.push(cx.subscribe_in(
             store,
             window,
@@ -423,6 +448,7 @@ impl RepoDetailView {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Commits list a local checkout with unpushed commits, so they can be synced one by one.
     fn history_source(&self, displayed: &Path, cx: &App) -> PathBuf {
         let store = self.store.read(cx);
@@ -453,6 +479,7 @@ impl RepoDetailView {
             .unwrap_or_else(|| displayed.to_path_buf())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn sync_history_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(displayed) = self.worktree.clone() else {
             return;
@@ -486,6 +513,7 @@ impl RepoDetailView {
         });
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Points the commit list at its source again, reloading a mirror whose HEAD moved.
     fn reload_history_source(&mut self, mirror_head_moved: bool, cx: &mut Context<Self>) {
         let Some(displayed) = self.worktree.clone() else {
@@ -514,35 +542,14 @@ impl RepoDetailView {
         self.track_profiles(cx);
         cx.notify();
 
-        let (announcement, local_path) = {
-            let store = self.store.read(cx);
-            (store.announcement.clone(), store.path.clone())
-        };
+        let announcement = self.store.read(cx).announcement.clone();
+        #[cfg(not(target_arch = "wasm32"))]
+        let local_path = self.store.read(cx).path.clone();
 
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(local_path) = local_path {
             self.repo_started = true;
-
-            let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
-                let data = cx
-                    .background_spawn(async move {
-                        let repo = Repo::open(&local_path)?;
-                        RepoData::load(&repo)
-                    })
-                    .await;
-
-                this.update_in(cx, |this, window, cx| {
-                    match data {
-                        Ok(data) => this.apply_repo_data(data, window, cx),
-                        Err(error) => this.error = Some(error.to_string().into()),
-                    }
-                    this.loading = false;
-                    cx.notify();
-                })?;
-
-                Ok(())
-            });
-
-            self.tasks.push(task);
+            self.load_local_repo(local_path, window, cx);
             return;
         }
 
@@ -551,15 +558,63 @@ impl RepoDetailView {
         };
 
         self.repo_started = true;
+        self.load_mirror(announcement, window, cx);
+    }
 
+    /// Shows the local repository at `local_path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_local_repo(
+        &mut self,
+        local_path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
+            let data = cx
+                .background_spawn(async move {
+                    let repo = Repo::open(&local_path)?;
+                    Ok::<_, Error>(RepoData::from_snapshot(
+                        repo.snapshot()?,
+                        repo.workdir().map(Path::to_path_buf),
+                    ))
+                })
+                .await;
+
+            this.update_in(cx, |this, window, cx| {
+                match data {
+                    Ok(data) => this.apply_repo_data(data, window, cx),
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+                this.loading = false;
+                cx.notify();
+            })?;
+
+            Ok(())
+        });
+
+        self.tasks.push(task);
+    }
+
+    /// Shows the announced repository from its cached mirror, cloning it on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_mirror(
+        &mut self,
+        announcement: Announcement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let addr = announcement.addr();
         let clone_urls: Vec<Url> = announcement.clone.clone();
 
         let disk = {
             let addr = addr.clone();
             cx.background_spawn(async move {
-                match GitCache::global().open(&addr)? {
-                    Some(repo) => Ok(Some(RepoData::load(&repo)?)),
+                let cache = GitCache::global();
+                match cache.open(&addr)? {
+                    Some(repo) => Ok::<_, Error>(Some(RepoData::from_snapshot(
+                        repo.snapshot()?,
+                        repo.workdir().map(Path::to_path_buf),
+                    ))),
                     None => Ok(None),
                 }
             })
@@ -575,8 +630,12 @@ impl RepoDetailView {
                     let addr = addr.clone();
                     let clone_urls = clone_urls.clone();
                     cx.background_spawn(async move {
-                        let repo = GitCache::global().ensure_clone(&addr, &clone_urls)?;
-                        RepoData::load(&repo)
+                        let cache = GitCache::global();
+                        let repo = cache.ensure_clone(&addr, &clone_urls)?;
+                        Ok::<_, Error>(RepoData::from_snapshot(
+                            repo.snapshot()?,
+                            repo.workdir().map(Path::to_path_buf),
+                        ))
                     })
                     .await
                 }
@@ -604,6 +663,49 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    /// Shows the announced repository from its in-memory mirror, contacting it on first use.
+    #[cfg(target_arch = "wasm32")]
+    fn load_mirror(
+        &mut self,
+        announcement: Announcement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let addr = announcement.addr();
+        let urls = announcement.clone.clone();
+
+        let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
+            let cache = GitCache::global();
+            let had_mirror = cache.open(&addr).is_ok_and(|mirror| mirror.is_some());
+            let data = async {
+                let key = cache.ensure_mirror(&addr, &urls).await?;
+                let snapshot = cache.snapshot(&key).await?;
+                Ok::<_, Error>(RepoData::from_snapshot(snapshot, Some(key)))
+            }
+            .await;
+
+            this.update_in(cx, |this, window, cx| {
+                match data {
+                    Ok(data) => this.apply_repo_data(data, window, cx),
+                    Err(error) => this.error = Some(error.to_string().into()),
+                }
+
+                this.loading = false;
+                cx.notify();
+
+                // The mirror's refs may have moved since this page opened it.
+                if had_mirror && !this.store.read(cx).pushing {
+                    this.refresh_mirror(window, cx);
+                }
+            })?;
+
+            Ok(())
+        });
+
+        self.tasks.push(task);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// Fetches the mirror and fast-forwards its branches, showing the caught-up state.
     fn refresh_mirror(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.mirror_refresh.request() != RefreshRequest::Schedule {
@@ -685,6 +787,56 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    /// Re-lists the mirror's refs and shows the new HEAD when it moved.
+    #[cfg(target_arch = "wasm32")]
+    fn refresh_mirror(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.mirror_refresh.request() != RefreshRequest::Schedule {
+            return;
+        }
+
+        let Some(key) = self.worktree.clone() else {
+            return;
+        };
+
+        self.mirror_refresh.begin();
+
+        let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
+            let cache = GitCache::global();
+            let moved = match cache.refresh(&key).await {
+                Ok(moved) => moved,
+                Err(error) => {
+                    log::warn!("failed to refresh the mirror: {error:#}");
+                    false
+                }
+            };
+            let snapshot = if moved {
+                cache.snapshot(&key).await.ok()
+            } else {
+                None
+            };
+
+            this.update_in(cx, |this, window, cx| {
+                let again = this.mirror_refresh.finish();
+
+                if let Some(snapshot) = snapshot {
+                    this.apply_repo_data(
+                        RepoData::from_snapshot(snapshot, Some(key.clone())),
+                        window,
+                        cx,
+                    );
+                }
+
+                if again {
+                    this.refresh_mirror(window, cx);
+                }
+            })?;
+
+            Ok(())
+        });
+
+        self.tasks.push(task);
+    }
+
     fn apply_repo_data(&mut self, data: RepoData, window: &mut Window, cx: &mut Context<Self>) {
         let RepoData {
             tree,
@@ -703,6 +855,10 @@ impl RepoDetailView {
             return;
         };
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let pinned: Option<FileCommit> = None;
+        #[cfg(target_arch = "wasm32")]
+        let pinned = head_commit.clone();
         self.worktree = Some(worktree.clone());
         self.head_commit = head_commit;
         self.browsed_commit = None;
@@ -710,12 +866,15 @@ impl RepoDetailView {
 
         self.files.update(cx, |files, cx| {
             files.set_worktree(worktree.clone());
-            files.pin_commit(None);
+            files.pin_commit(pinned);
             files.apply_entries(tree, CommitTree::sorted_paths(&entries), cx);
             files.set_readme(readme_path.as_deref(), readme.as_deref(), cx);
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let history_source = self.history_source(&worktree, cx);
+        #[cfg(target_arch = "wasm32")]
+        let history_source = worktree.clone();
 
         self.history.update(cx, |history, cx| {
             history.set_worktree(Some(history_source));
@@ -743,12 +902,23 @@ impl RepoDetailView {
         self.refs.show_commit(commit.id.short_id(), window, cx);
         cx.notify();
 
+        self.show_commit_tree(commit, source, window, cx);
+    }
+
+    /// Lists the tree of `commit` in the repository at `source` and shows it.
+    fn show_commit_tree(
+        &mut self,
+        commit: FileCommit,
+        source: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let loaded_id = commit.id.clone();
         let shown = source.clone();
 
         let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
             let result = cx
-                .background_spawn(async move { CommitTree::snapshot(&source, &loaded_id) })
+                .background_spawn(async move { CommitTree::load(&source, &loaded_id).await })
                 .await;
 
             this.update_in(cx, |this, window, cx| {
@@ -771,8 +941,17 @@ impl RepoDetailView {
                         files.set_readme(tree.readme_path.as_deref(), tree.readme.as_deref(), cx);
                     }),
                     Err(error) => {
-                        this.error = Some(error.to_string().into());
-                        this.reload_worktree(window, cx);
+                        let message: SharedString = error.to_string().into();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        {
+                            this.error = Some(message);
+                            this.reload_worktree(window, cx);
+                        }
+                        #[cfg(target_arch = "wasm32")]
+                        {
+                            this.load_repo(window, cx);
+                            this.error = Some(message);
+                        }
                     }
                 }
 
@@ -785,6 +964,7 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn start_crafting(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.clone_open = false;
         cx.notify();
@@ -869,6 +1049,7 @@ impl RepoDetailView {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn clone_and_open_terminal(
         &mut self,
         addr: RepoAddr,
@@ -904,6 +1085,7 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_terminal_split(
         &mut self,
         addr: &RepoAddr,
@@ -959,6 +1141,7 @@ impl RepoDetailView {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn switch_ref<T>(&mut self, kind: RefKind, name: T, window: &mut Window, cx: &mut Context<Self>)
     where
         T: Into<SharedString>,
@@ -1052,6 +1235,93 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    /// Shows the tree `r#ref` points at; nothing is checked out in the browser.
+    #[cfg(target_arch = "wasm32")]
+    fn switch_ref<T>(&mut self, kind: RefKind, name: T, window: &mut Window, cx: &mut Context<Self>)
+    where
+        T: Into<SharedString>,
+    {
+        if self.refs.switching_ref {
+            return;
+        }
+
+        let Some(key) = self.worktree.clone() else {
+            return;
+        };
+
+        let name: SharedString = name.into();
+        let previous_branch = self.refs.branch_select.read(cx).selected().cloned();
+        let previous_tag = self.refs.tag_select.read(cx).selected().cloned();
+        self.refs.commit_label = None;
+
+        match kind {
+            RefKind::Branch => {
+                self.refs
+                    .tag_select
+                    .update(cx, |state, cx| state.set_selected_silent(None, window, cx));
+            }
+            RefKind::Tag => {
+                self.refs
+                    .branch_select
+                    .update(cx, |state, cx| state.set_selected_silent(None, window, cx));
+            }
+        }
+
+        self.refs.switching_ref = true;
+        cx.notify();
+
+        let r#ref = match kind {
+            RefKind::Branch => format!("refs/heads/{name}"),
+            RefKind::Tag => format!("refs/tags/{name}"),
+        };
+
+        let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
+            let resolved = GitCache::global().resolve_ref(&key, &r#ref).await;
+
+            this.update_in(cx, |this, window, cx| {
+                this.refs.switching_ref = false;
+
+                match resolved {
+                    Ok(Some(commit)) => {
+                        this.active_section = RepoSection::Files;
+                        this.browsed_commit = Some(commit.clone());
+                        this.show_commit_tree(commit, key, window, cx);
+                    }
+                    Ok(None) => {
+                        this.error = Some(format!("{name} is not on the mirror").into());
+                        this.restore_ref_selection(&previous_branch, &previous_tag, window, cx);
+                    }
+                    Err(error) => {
+                        this.error = Some(format!("Failed to open {name}: {error:#}").into());
+                        this.restore_ref_selection(&previous_branch, &previous_tag, window, cx);
+                    }
+                }
+
+                cx.notify();
+            })?;
+
+            Ok(())
+        });
+
+        self.tasks.push(task);
+    }
+
+    /// Puts both ref selectors back to what they showed.
+    #[cfg(target_arch = "wasm32")]
+    fn restore_ref_selection(
+        &self,
+        branch: &Option<SharedString>,
+        tag: &Option<SharedString>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.refs
+            .restore_selection(&self.refs.branch_select, branch, window, cx);
+        self.refs
+            .restore_selection(&self.refs.tag_select, tag, window, cx);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     /// Reloads the worktree, ending a browsed commit.
     fn reload_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(worktree) = self.worktree.clone() else {
@@ -1108,6 +1378,7 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Refresh the file explorer and previews after the mirror caught up with the remote.
     fn catch_up_worktree(&mut self, cx: &mut Context<Self>) {
         let Some(worktree) = self.worktree.clone() else {
@@ -1142,6 +1413,7 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn push_repository(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
         cx.notify();
@@ -1150,6 +1422,7 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn sync_checkout_commit(
         &mut self,
         path: PathBuf,
@@ -1233,6 +1506,7 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn reset_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(announcement) = self.announcement(cx).cloned() else {
             return;
@@ -1396,13 +1670,15 @@ impl RepoDetailView {
                     );
                 }
 
-                entries.push(SidebarEntry::header("Files"));
+                {
+                    entries.push(SidebarEntry::header("Files"));
 
-                entries.push(SidebarEntry::custom(
-                    files
-                        .clone()
-                        .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
-                ));
+                    entries.push(SidebarEntry::custom(
+                        files
+                            .clone()
+                            .cached(StyleRefinement::default().flex_1().min_h_0().w_full()),
+                    ));
+                }
 
                 entries
             })
@@ -1450,6 +1726,7 @@ impl RepoDetailView {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// The owner and identifier a local repository is already bound to.
     fn bound_repo_label(&self, binding: &Nip34Binding, cx: &App) -> impl IntoElement {
         let profile = binding
@@ -1526,6 +1803,7 @@ impl RepoDetailView {
     }
 
     pub(super) fn render_about(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        #[cfg(not(target_arch = "wasm32"))]
         if self.store.read(cx).addr().is_none() {
             return self.render_init_banner(cx).into_any_element();
         }
@@ -1627,7 +1905,7 @@ impl RepoDetailView {
                                     .disabled(cloning)
                             })
                             .content(move |_, cx| {
-                                v_flex()
+                                let content = v_flex()
                                     .w(px(440.))
                                     .p_3()
                                     .gap_4()
@@ -1667,28 +1945,12 @@ impl RepoDetailView {
                                                     command.clone(),
                                                 )
                                             })),
-                                    )
-                                    .child(
-                                        h_flex().justify_end().child(
-                                            Button::new("start-crafting")
-                                                .icon(Icon::named(IconRole::Terminal))
-                                                .label("Start Crafting")
-                                                .on_click({
-                                                    let weak = weak_craft.clone();
-                                                    move |_, window, cx| {
-                                                        if let Err(error) =
-                                                            weak.update(cx, |this, cx| {
-                                                                this.start_crafting(window, cx);
-                                                            })
-                                                        {
-                                                            log::warn!(
-                                                                "failed to start crafting: {error}"
-                                                            );
-                                                        }
-                                                    }
-                                                }),
-                                        ),
-                                    )
+                                    );
+
+                                content.when_some(
+                                    Self::render_craft_action(&weak_craft),
+                                    |content, action| content.child(action),
+                                )
                             }),
                     )
                     .child(
@@ -1718,26 +1980,35 @@ impl RepoDetailView {
                                 })];
 
                                 if owner {
-                                    items.push(MenuItem::new("Republish").handler({
-                                        let weak = weak_menu_items.clone();
-                                        move |window, cx| {
-                                            if let Err(error) = weak.update(cx, |this, cx| {
-                                                this.push_repository(window, cx);
-                                            }) {
-                                                log::warn!("failed to republish: {error}");
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    {
+                                        items.push(MenuItem::new("Republish").handler({
+                                            let weak = weak_menu_items.clone();
+                                            move |window, cx| {
+                                                if let Err(error) = weak.update(cx, |this, cx| {
+                                                    this.push_repository(window, cx);
+                                                }) {
+                                                    log::warn!("failed to republish: {error}");
+                                                }
                                             }
-                                        }
-                                    }));
-                                    items.push(MenuItem::new("Reset remote to local").handler({
-                                        let weak = weak_menu_items.clone();
-                                        move |window, cx| {
-                                            if let Err(error) = weak.update(cx, |this, cx| {
-                                                this.reset_remote(window, cx);
-                                            }) {
-                                                log::warn!("failed to reset remote: {error}");
-                                            }
-                                        }
-                                    }));
+                                        }));
+                                        items.push(MenuItem::new("Reset remote to local").handler(
+                                            {
+                                                let weak = weak_menu_items.clone();
+                                                move |window, cx| {
+                                                    if let Err(error) =
+                                                        weak.update(cx, |this, cx| {
+                                                            this.reset_remote(window, cx);
+                                                        })
+                                                    {
+                                                        log::warn!(
+                                                            "failed to reset remote: {error}"
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        ));
+                                    }
                                     items.push(MenuItem::separator());
                                     items.push(MenuItem::new("Delete").destructive(true).handler(
                                         {
@@ -1763,6 +2034,38 @@ impl RepoDetailView {
             .into_any_element()
     }
 
+    /// The button that starts crafting, which needs a local clone.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_craft_action(weak: &WeakEntity<Self>) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .justify_end()
+                .child(
+                    Button::new("start-crafting")
+                        .icon(Icon::named(IconRole::Terminal))
+                        .label("Start Crafting")
+                        .on_click({
+                            let weak = weak.clone();
+                            move |_, window, cx| {
+                                if let Err(error) = weak.update(cx, |this, cx| {
+                                    this.start_crafting(window, cx);
+                                }) {
+                                    log::warn!("failed to start crafting: {error}");
+                                }
+                            }
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The browser cannot clone a repository to craft in.
+    #[cfg(target_arch = "wasm32")]
+    fn render_craft_action(_weak: &WeakEntity<Self>) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn render_init_banner(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let binding = self
             .store
@@ -1822,17 +2125,25 @@ impl RepoDetailView {
             .items_center()
             .justify_between()
             .child(self.render_maintainers(cx))
-            .child(
-                h_flex()
-                    .justify_end()
-                    .flex_none()
-                    .gap_2()
-                    .when_some(self.render_last_commit(cx), |this, commit| {
-                        this.child(commit)
-                    })
-                    .child(self.refs.branch_select.clone())
-                    .child(self.refs.tag_select.clone()),
-            )
+            .when_some(self.render_checkout_controls(cx), |this, controls| {
+                this.child(controls)
+            })
+    }
+
+    /// The last commit and the ref selects of the local checkout.
+    fn render_checkout_controls(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        Some(
+            h_flex()
+                .justify_end()
+                .flex_none()
+                .gap_2()
+                .when_some(self.render_last_commit(cx), |this, commit| {
+                    this.child(commit)
+                })
+                .child(self.refs.branch_select.clone())
+                .child(self.refs.tag_select.clone())
+                .into_any_element(),
+        )
     }
 
     fn render_last_commit(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -1978,11 +2289,10 @@ impl Panel for RepoDetailView {
                     .map(|announcement| announcement.owner)
             });
 
-        let mut avatar = Avatar::new(key);
-        if let Some(owner) = owner {
+        let avatar = Avatar::new(key).when_some(owner, |avatar, owner| {
             let profile = self.directory.read(cx).profile(&owner, cx);
-            avatar = avatar.name(profile.name()).picture(profile.picture());
-        }
+            avatar.name(profile.name()).picture(profile.picture())
+        });
 
         Some(avatar.small().into_any_element())
     }

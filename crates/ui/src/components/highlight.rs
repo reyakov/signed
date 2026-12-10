@@ -1,4 +1,4 @@
-//! Highlights source text into role-styled lines with tree-sitter grammars.
+//! Highlights source text into role-styled lines with tree-sitter grammars, or syntect on the web.
 //! Roles are resolved to theme colors at render time, so a theme change
 //! re-colors code without re-parsing it.
 //!
@@ -13,20 +13,33 @@
 //! }
 //! ```
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::collections::HashMap;
 use std::path::Path;
+#[cfg(target_arch = "wasm32")]
+use std::sync::OnceLock;
 
 use gpui::SharedString;
+#[cfg(target_arch = "wasm32")]
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
 #[cfg(not(target_arch = "wasm32"))]
 use tree_sitter::StreamingIterator as _;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::components::common::ResultLogErr;
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
     static HIGHLIGHTERS: RefCell<HashMap<Language, Option<Highlighter>>> =
         RefCell::new(HashMap::new());
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static SYNTAXES: OnceLock<SyntaxSet> = const { OnceLock::new() };
+    static ROLE_PREFIXES: OnceLock<Vec<(Scope, Role)>> = const { OnceLock::new() };
 }
 
 /// A language source can highlight as.
@@ -199,10 +212,113 @@ pub fn highlight(source: &str, language: Language) -> HighlightedCode {
     })
 }
 
-/// Highlights `source` as plain text; the web target has no grammars.
+/// The web highlighter is a backtracking regex engine on the foreground thread, so large files stay plain.
 #[cfg(target_arch = "wasm32")]
-pub fn highlight(source: &str, _language: Language) -> HighlightedCode {
-    plain(source)
+const MAX_HIGHLIGHTED_BYTES: usize = 64 * 1024;
+
+/// Highlights `source` with syntect's regex grammars, the web build's stand-in for tree-sitter.
+#[cfg(target_arch = "wasm32")]
+pub fn highlight(source: &str, language: Language) -> HighlightedCode {
+    let extension = match language {
+        Language::Rust => "rs",
+        Language::TypeScript => "ts",
+        Language::JavaScript => "js",
+        Language::Python => "py",
+        Language::Plain => return plain(source),
+    };
+    if source.len() > MAX_HIGHLIGHTED_BYTES {
+        return plain(source);
+    }
+
+    SYNTAXES.with(|syntaxes| {
+        let syntaxes = syntaxes.get_or_init(SyntaxSet::load_defaults_newlines);
+        let Some(syntax) = syntaxes.find_syntax_by_extension(extension) else {
+            return plain(source);
+        };
+
+        let mut state = ParseState::new(syntax);
+        let mut stack = ScopeStack::new();
+        let mut role_at = vec![None; source.len()];
+        let mut offset = 0;
+
+        for line in source.split_inclusive('\n') {
+            let text = line.strip_suffix('\n').unwrap_or(line);
+            let Ok(ops) = state.parse_line(text, syntaxes) else {
+                return plain(source);
+            };
+
+            // Each operation reports the role of the text that precedes it.
+            let mut previous = 0;
+            for (position, op) in ops {
+                fill_role(
+                    &mut role_at,
+                    offset + previous..offset + position,
+                    role_for_stack(&stack),
+                );
+                if stack.apply(&op).is_err() {
+                    return plain(source);
+                }
+                previous = position;
+            }
+            fill_role(
+                &mut role_at,
+                offset + previous..offset + text.len(),
+                role_for_stack(&stack),
+            );
+            offset += line.len();
+        }
+
+        build_lines(source, &role_at)
+    })
+}
+
+/// Paints `range` of `role_at`; positions outside the source are ignored.
+#[cfg(target_arch = "wasm32")]
+fn fill_role(role_at: &mut [Option<Role>], range: std::ops::Range<usize>, role: Option<Role>) {
+    if let Some(slots) = role_at.get_mut(range) {
+        slots.fill(role);
+    }
+}
+
+/// The role of the innermost scope that some scope prefix maps.
+#[cfg(target_arch = "wasm32")]
+fn role_for_stack(stack: &ScopeStack) -> Option<Role> {
+    ROLE_PREFIXES.with(|prefixes| {
+        let prefixes = prefixes.get_or_init(|| {
+            [
+                ("constant.character.escape", Role::Escape),
+                ("string", Role::String),
+                ("comment", Role::Comment),
+                ("constant.numeric", Role::Number),
+                ("constant", Role::Constant),
+                ("keyword.operator", Role::Operator),
+                ("keyword", Role::Keyword),
+                ("variable.function", Role::Function),
+                ("support.function", Role::Function),
+                ("entity.name.function", Role::Function),
+                ("storage.type", Role::Type),
+                ("support.type", Role::Type),
+                ("support.class", Role::Type),
+                ("entity.name.type", Role::Type),
+                ("entity.name.class", Role::Type),
+                ("entity.name.interface", Role::Type),
+                ("entity.name.tag", Role::Tag),
+                ("variable.other.property", Role::Property),
+                ("variable.other.member", Role::Property),
+                ("punctuation", Role::Punctuation),
+            ]
+            .into_iter()
+            .filter_map(|(prefix, role)| Some((Scope::new(prefix).ok()?, role)))
+            .collect()
+        });
+
+        stack.as_slice().iter().rev().find_map(|scope| {
+            prefixes
+                .iter()
+                .find(|(prefix, _)| prefix.is_prefix_of(*scope))
+                .map(|(_, role)| *role)
+        })
+    })
 }
 
 /// Source rendered without any grammar: plain text roles.
@@ -210,6 +326,7 @@ pub(crate) fn plain(source: &str) -> HighlightedCode {
     build_lines(source, &[])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Maps a query capture name to a role; unmapped captures render as text.
 fn role_for_capture(name: &str) -> Option<Role> {
     match name.split('.').next()? {

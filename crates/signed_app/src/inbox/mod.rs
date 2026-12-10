@@ -11,7 +11,9 @@ use gpui::{
 use metadata::ProfileDirectory;
 use nostr::prelude::{Event, EventId, Kind, PublicKey, Timestamp};
 use signed_core::{InboxItem, InboxReadState, RepoAddr};
-use signed_state::{Backend, BackendEvent, Inbox, RefreshGate, RefreshRequest, RepoListStore};
+use signed_state::{
+    Backend, BackendEvent, Inbox, IoSpawn as _, RefreshGate, RefreshRequest, RepoListStore,
+};
 use ui::alert::{Alert, AlertSeverity, AlertStyle};
 use ui::button::Button;
 use ui::common::{StyledExt as _, h_flex, v_flex};
@@ -214,17 +216,18 @@ impl InboxView {
 
     fn run_refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh.begin();
+
         let backend = Backend::global(cx);
-        let (me, client) = {
-            let backend = backend.read(cx);
-            (backend.current_user(), backend.client())
-        };
+        let client = backend.read(cx).client();
+        let me = backend.read(cx).current_user();
+
         let Some(me) = me else {
             self.refresh.abort();
             return;
         };
+
         let state = self.state.clone();
-        let work = cx.background_spawn(async move { Inbox::query(&client, me, &state).await });
+        let work = cx.spawn_io(async move { Inbox::query(&client, me, &state).await });
 
         self.tasks.push(cx.spawn(async move |this, cx| {
             let (threads, _unread_count) = match work.await {
@@ -244,16 +247,21 @@ impl InboxView {
                     this.refresh.abort();
                     return false;
                 }
+
                 this.threads = Arc::new(threads);
                 this.error = None;
                 this.rebuild(cx);
                 cx.notify();
+
                 this.refresh.finish()
             })?;
 
             if again {
-                this.update(cx, |this, cx| this.refresh(cx))?;
+                this.update(cx, |this, cx| {
+                    this.refresh(cx);
+                })?;
             }
+
             Ok(())
         }));
     }
@@ -269,6 +277,7 @@ impl InboxView {
                 let known = sections
                     .iter()
                     .any(|section| section.address.as_ref() == Some(&address));
+
                 if !known {
                     sections.push(InboxSection {
                         address: Some(address),
@@ -398,15 +407,18 @@ impl InboxView {
         let Some(address) = address else {
             return;
         };
+
         let item = match kind {
             Some(Kind::GitIssue) => RepoItem::Issue(root),
             Some(Kind::GitPullRequest) => RepoItem::PullRequest(root),
             Some(Kind::GitPatch) => RepoItem::Patch,
             _ => return,
         };
+
         let result = self.workspace.update(cx, |root, cx| {
             root.open_repo_item(&address, None, item, window, cx);
         });
+
         log_dropped(result);
     }
 

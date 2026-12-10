@@ -12,6 +12,7 @@ pub use icons::{Assets, Icon, IconRole};
 /// Initializes the theme and every key binding the UI layer owns.
 pub fn init(cx: &mut App) {
     theme::Theme::init(cx);
+    #[cfg(not(target_arch = "wasm32"))]
     components::terminal::TerminalView::bind_keys(cx);
     components::input::InputState::bind_keys(cx);
     components::combobox::Combobox::<()>::bind_keys(cx);

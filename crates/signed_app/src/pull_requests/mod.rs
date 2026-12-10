@@ -13,11 +13,15 @@ use signed_core::{GitEvent, RepoStatus};
 use signed_state::RepoStore;
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
+#[cfg(target_arch = "wasm32")]
+use ui::button::Button;
 use ui::common::{Sizable, h_flex, v_flex};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::dropdown_menu::DropdownMenu;
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
 use ui::layout::panel::{Panel, PanelSlot};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::menu::MenuItem;
 use ui::scrollbar::Scrollbar;
 use ui::segmented::{Segmented, SegmentedOption};
@@ -27,11 +31,13 @@ use utils::relative_time;
 mod detail;
 mod dialogs;
 mod helpers;
+#[cfg(not(target_arch = "wasm32"))]
 mod new;
 mod send_patch;
 
 pub use detail::PullRequestDetailView;
 use helpers::PullRequestFilter;
+#[cfg(not(target_arch = "wasm32"))]
 pub use new::NewPullRequestView;
 pub use send_patch::SendPatchView;
 
@@ -61,6 +67,7 @@ pub struct PullRequestsView {
     synced_filter: PullRequestFilter,
     scroll_handle: UniformListScrollHandle,
     directory: Entity<ProfileDirectory>,
+    #[cfg(not(target_arch = "wasm32"))]
     new_pr_menu_open: bool,
     _subscription: Subscription,
 }
@@ -91,6 +98,7 @@ impl PullRequestsView {
             synced_filter: PullRequestFilter::Open,
             scroll_handle: UniformListScrollHandle::new(),
             directory: ProfileDirectory::new(cx),
+            #[cfg(not(target_arch = "wasm32"))]
             new_pr_menu_open: false,
             _subscription: subscription,
         }
@@ -165,6 +173,7 @@ impl PullRequestsView {
         cx.notify();
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn open_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(addr) = self.store.read(cx).addr().cloned() else {
             return;
@@ -326,7 +335,6 @@ impl PullRequestsView {
         let counts = self.counts;
         let colors = cx.theme().colors;
         let muted = colors.muted_foreground;
-        let patch_weak = cx.weak_entity();
 
         h_flex()
             .px_2()
@@ -360,31 +368,52 @@ impl PullRequestsView {
                     })),
             )
             .child(div().flex_1())
-            .child(
-                DropdownMenu::new("new-pr-actions")
-                    .label("New")
-                    .icon(Icon::named(IconRole::GitPullRequest))
-                    .variant(ui::button::ButtonVariant::Secondary)
-                    .small()
-                    .open(self.new_pr_menu_open)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new(window, cx);
-                    }))
-                    .on_open_change(cx.processor(|this, open: bool, _, cx| {
-                        this.new_pr_menu_open = open;
-                        cx.notify();
-                    }))
-                    .items(move |_, _| {
-                        vec![MenuItem::new("Send Patch").handler({
-                            let weak = patch_weak.clone();
-                            move |window, cx| {
-                                log_dropped(weak.update(cx, |this, cx| {
-                                    this.open_send_patch(window, cx);
-                                }));
-                            }
-                        })]
-                    }),
-            )
+            .child(self.render_new_actions(cx))
+    }
+
+    /// The control that starts a pull request from the local checkout.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_new_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let patch_weak = cx.weak_entity();
+
+        DropdownMenu::new("new-pr-actions")
+            .label("New")
+            .icon(Icon::named(IconRole::GitPullRequest))
+            .variant(ui::button::ButtonVariant::Secondary)
+            .small()
+            .open(self.new_pr_menu_open)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_new(window, cx);
+            }))
+            .on_open_change(cx.processor(|this, open: bool, _, cx| {
+                this.new_pr_menu_open = open;
+                cx.notify();
+            }))
+            .items(move |_, _| {
+                vec![MenuItem::new("Send Patch").handler({
+                    let weak = patch_weak.clone();
+                    move |window, cx| {
+                        log_dropped(weak.update(cx, |this, cx| {
+                            this.open_send_patch(window, cx);
+                        }));
+                    }
+                })]
+            })
+            .into_any_element()
+    }
+
+    /// The browser can only send a patch.
+    #[cfg(target_arch = "wasm32")]
+    fn render_new_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new("send-patch")
+            .label("Send Patch")
+            .icon(Icon::named(IconRole::GitPullRequest))
+            .variant(ui::button::ButtonVariant::Secondary)
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_send_patch(window, cx);
+            }))
+            .into_any_element()
     }
 }
 

@@ -92,23 +92,25 @@ impl Render for ResetRemoteDialog {
                                 .child(url.clone())
                         }))
                     })
-                    .map(|this| {
-                        if deleted.is_empty() {
+                    .when_else(
+                        deleted.is_empty(),
+                        |this| {
                             this.child(
                                 div()
                                     .text_sm()
                                     .text_color(cx.theme().colors.muted_foreground)
                                     .child("No server refs will be deleted."),
                             )
-                        } else {
+                        },
+                        |this| {
                             this.child(v_flex().gap_1().children(deleted.iter().map(|name| {
                                 div()
                                     .text_sm()
                                     .font_family(cx.theme().mono_font)
                                     .child(name.clone())
                             })))
-                        }
-                    })
+                        },
+                    )
                     .when_some(error.clone(), |el, error| {
                         el.child(
                             div()

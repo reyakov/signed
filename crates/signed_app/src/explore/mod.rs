@@ -402,11 +402,8 @@ impl OnboardingSidebar {
     /// One of the three banner photos, picked per process launch.
     fn banner() -> SharedString {
         static BANNER: std::sync::LazyLock<SharedString> = std::sync::LazyLock::new(|| {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|now| now.subsec_nanos())
-                .unwrap_or(0);
-            SharedString::from(format!("backgrounds/banner{}.jpg", nanos % 3 + 1))
+            let seconds = nostr::prelude::Timestamp::now().as_secs();
+            SharedString::from(format!("backgrounds/banner{}.jpg", seconds % 3 + 1))
         });
         BANNER.clone()
     }

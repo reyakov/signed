@@ -1,3 +1,4 @@
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -5,12 +6,16 @@ use gpui::{App, Context, Entity, Global};
 
 use crate::Settings;
 
+#[cfg(target_arch = "wasm32")]
+const SETTINGS_KEY: &str = "signed.settings";
+
 struct GlobalSettingsStore(Entity<SettingsStore>);
 
 impl Global for GlobalSettingsStore {}
 
 /// The application settings, loaded from disk and saved on change; installed as a global.
 pub struct SettingsStore {
+    #[cfg(not(target_arch = "wasm32"))]
     path: PathBuf,
     settings: Settings,
     /// Why the on-disk file was not loaded; such a file is never overwritten.
@@ -36,10 +41,26 @@ impl SettingsStore {
     }
 
     /// Loads the settings from `path`, with defaults for a missing or unreadable file.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new(path: impl AsRef<Path>) -> Self {
         let (settings, error) = Self::load(path.as_ref());
         Self {
             path: path.as_ref().to_path_buf(),
+            settings,
+            unreadable: error.clone(),
+            error,
+        }
+    }
+
+    /// Loads the settings from the browser's storage, with defaults when nothing is stored.
+    #[cfg(target_arch = "wasm32")]
+    #[expect(
+        clippy::new_without_default,
+        reason = "loading the stored settings is not a default"
+    )]
+    pub fn new() -> Self {
+        let (settings, error) = Self::load();
+        Self {
             settings,
             unreadable: error.clone(),
             error,
@@ -57,10 +78,13 @@ impl SettingsStore {
         match self.save() {
             Ok(()) => self.error = None,
             Err(err) => {
+                #[cfg(not(target_arch = "wasm32"))]
                 log::error!(
                     "failed to save settings to {}: {err:#}",
                     self.path.display()
                 );
+                #[cfg(target_arch = "wasm32")]
+                log::error!("failed to save settings: {err:#}");
                 self.error = Some(format!("{err:#}"));
             }
         }
@@ -68,6 +92,7 @@ impl SettingsStore {
     }
 
     /// Read the settings file, merging any missing fields with the defaults.
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(path: &Path) -> (Settings, Option<String>) {
         match std::fs::read_to_string(path) {
             Ok(contents) => match serde_json::from_str::<Settings>(&contents) {
@@ -87,7 +112,34 @@ impl SettingsStore {
         }
     }
 
+    /// Read the stored settings, merging any missing fields with the defaults.
+    #[cfg(target_arch = "wasm32")]
+    fn load() -> (Settings, Option<String>) {
+        let contents = match utils::web_store::get(SETTINGS_KEY) {
+            Ok(contents) => contents,
+            Err(error) => {
+                let error = format!("failed to read stored settings: {error:#}");
+                log::error!("{error}; using defaults");
+                return (Settings::default(), Some(error));
+            }
+        };
+
+        let Some(contents) = contents else {
+            return (Settings::default(), None);
+        };
+
+        match serde_json::from_str::<Settings>(&contents) {
+            Ok(settings) => (settings, None),
+            Err(err) => {
+                let error = format!("failed to parse stored settings: {err}");
+                log::error!("{error}; using defaults");
+                (Settings::default(), Some(error))
+            }
+        }
+    }
+
     /// Write the settings to disk, replacing the file atomically.
+    #[cfg(not(target_arch = "wasm32"))]
     fn save(&self) -> Result<()> {
         if let Some(reason) = &self.unreadable {
             bail!("settings file was not loaded and is left untouched: {reason}");
@@ -108,5 +160,16 @@ impl SettingsStore {
 
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
+    }
+
+    /// Write the settings to the browser's storage.
+    #[cfg(target_arch = "wasm32")]
+    fn save(&self) -> Result<()> {
+        if let Some(reason) = &self.unreadable {
+            bail!("stored settings were not loaded and are left untouched: {reason}");
+        }
+
+        let json = serde_json::to_string_pretty(&self.settings)?;
+        utils::web_store::set(SETTINGS_KEY, &json)
     }
 }

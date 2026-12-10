@@ -48,7 +48,7 @@ pub const DIALOG_CONTEXT: &str = "Dialog";
 
 /// Requests the dialog's close: `false` closes.
 type ChangeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-type ContentFn = Box<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+type ContentFn = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;
 type ActionsFn = Box<dyn Fn(&mut Window, &mut App) -> Vec<AnyElement>>;
 
 /// The shared open state of a dialog; clone it to open or close from anywhere.
@@ -200,7 +200,7 @@ impl Dialog {
     /// Sets the body content between the title and the actions.
     pub fn content<F, E>(mut self, content: F) -> Self
     where
-        F: Fn(&mut Window, &mut App) -> E + 'static,
+        F: FnOnce(&mut Window, &mut App) -> E + 'static,
         E: IntoElement,
     {
         self.content = Some(Box::new(move |window, cx| {

@@ -9,6 +9,7 @@ pub enum Nip34Kind {
     ToolingOnly,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(serde::Deserialize)]
 pub(crate) struct Nip34Json {
     pub(crate) identifier: Option<String>,

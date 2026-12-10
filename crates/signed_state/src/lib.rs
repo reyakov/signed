@@ -1,7 +1,10 @@
 mod backend;
 mod bootstrap;
+#[cfg(not(target_arch = "wasm32"))]
 mod checkouts;
+mod credentials;
 mod inbox;
+#[cfg(not(target_arch = "wasm32"))]
 mod local_repos;
 mod patch_series;
 mod push;
@@ -12,14 +15,18 @@ mod state;
 
 pub use backend::{Backend, BackendEvent};
 pub use bootstrap::{sync_bootstrap_only, user_grasp_list_servers};
+#[cfg(not(target_arch = "wasm32"))]
 pub use checkouts::CheckoutsStore;
-use gpui::{App, AppContext};
+use gpui::{App, AppContext, AsyncApp, Task};
 pub use inbox::Inbox;
+#[cfg(not(target_arch = "wasm32"))]
 pub use local_repos::{LocalReposStore, ResolvedLocalRepo};
 pub use nostr_sdk::prelude::Timestamp;
 pub use push::{GraspServer, PushOutcome};
 pub use refresh::{RefreshGate, RefreshRequest};
-pub use repo::{CheckoutSyncStatus, RepoStore, RepoStoreEvent};
+#[cfg(not(target_arch = "wasm32"))]
+pub use repo::CheckoutSyncStatus;
+pub use repo::{RepoStore, RepoStoreEvent};
 pub use repos::RepoListStore;
 use settings::SettingsStore;
 use signed_git::GitCache;
@@ -27,13 +34,90 @@ pub use signed_git::{Nip34Binding, Nip34Kind};
 use signed_nostr::NostrBackend;
 pub use state::{GitPushMode, GitPushPolicy, GitRef, PushStep, PushStepStatus, SyncState};
 
-/// Loads the settings, creates the data directories and installs the stores every frontend shares.
+/// Runs I/O on a background thread natively and on the main thread in the browser.
+pub trait IoSpawn {
+    fn spawn_io<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    where
+        R: Send + 'static;
+}
+
+impl IoSpawn for App {
+    fn spawn_io<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    where
+        R: Send + 'static,
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.background_executor().spawn(future)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.foreground_executor().spawn(future)
+        }
+    }
+}
+
+impl IoSpawn for AsyncApp {
+    fn spawn_io<R>(&self, future: impl Future<Output = R> + Send + 'static) -> Task<R>
+    where
+        R: Send + 'static,
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.background_executor().spawn(future)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.foreground_executor().spawn(future)
+        }
+    }
+}
+
+/// Loads the settings, opens the nostr database and installs the stores every frontend shares.
 pub fn init(cx: &mut App) -> anyhow::Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
     SettingsStore::set_global(cx.new(|_| SettingsStore::new(paths::settings_file())), cx);
+    #[cfg(target_arch = "wasm32")]
+    SettingsStore::set_global(cx.new(|_| SettingsStore::new()), cx);
 
-    let settings = SettingsStore::global(cx);
-    let scan_paths = settings.read(cx).settings().local_repos.scan_paths.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let scan_paths = {
+        let settings = SettingsStore::global(cx);
+        settings.read(cx).settings().local_repos.scan_paths.clone()
+    };
 
+    #[cfg(not(target_arch = "wasm32"))]
+    let (client, signer) = {
+        let backend = open_native_backend(cx)?;
+        (backend.client, backend.signer)
+    };
+
+    #[cfg(target_arch = "wasm32")]
+    let (client, signer) = {
+        let backend = NostrBackend::open_web();
+        (backend.client, backend.signer)
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    GitCache::install_global(paths::repos_dir().to_path_buf());
+    #[cfg(target_arch = "wasm32")]
+    GitCache::install_global(cx.http_client());
+
+    Backend::set_global(cx.new(|cx| Backend::new(client, signer, cx)), cx);
+    RepoListStore::set_global(cx.new(RepoListStore::new), cx);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    LocalReposStore::set_global(cx.new(|cx| LocalReposStore::new(scan_paths, cx)), cx);
+
+    #[cfg(not(target_arch = "wasm32"))]
+    CheckoutsStore::set_global(cx.new(CheckoutsStore::new), cx);
+
+    Ok(())
+}
+
+/// Creates the data directories and opens the LMDB database, falling back to a temporary directory when it cannot be opened.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_native_backend(cx: &App) -> anyhow::Result<NostrBackend> {
     for dir in [paths::nostr_dir(), paths::repos_dir()] {
         if let Err(error) = std::fs::create_dir_all(dir) {
             log::warn!("failed to create {}: {error}", dir.display());
@@ -90,14 +174,5 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
         }
     };
 
-    let (client, signer) = (backend.client, backend.signer);
-
-    GitCache::install_global(paths::repos_dir().to_path_buf());
-
-    Backend::set_global(cx.new(|cx| Backend::new(client, signer, cx)), cx);
-    RepoListStore::set_global(cx.new(RepoListStore::new), cx);
-    LocalReposStore::set_global(cx.new(|cx| LocalReposStore::new(scan_paths, cx)), cx);
-    CheckoutsStore::set_global(cx.new(CheckoutsStore::new), cx);
-
-    Ok(())
+    Ok(backend)
 }

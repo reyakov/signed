@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "desktop"]
+members = ["crates/*", "desktop", "web"]
 default-members = ["desktop"]
 
 [workspace.package]
@@ -12,6 +12,7 @@ publish = false
 gpui = { git = "https://github.com/zed-industries/zed" }
 gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["font-kit"] }
 reqwest_client = { git = "https://github.com/zed-industries/zed" }
+gpui_web = { git = "https://github.com/zed-industries/zed" }
 ghostty-vt = "0.9"
 portable-pty = "0.9"
 gpui-updater = "0.4"
@@ -24,8 +25,15 @@ nostr-lmdb = { git = "https://github.com/rust-nostr/nostr" }
 nostr-gossip-memory = { git = "https://github.com/rust-nostr/nostr" }
 nostr-connect = { git = "https://github.com/rust-nostr/nostr" }
 nostr-sdk = { git = "https://github.com/rust-nostr/nostr" }
+nostr-memory = { git = "https://github.com/rust-nostr/nostr" }
+nostr-sqlite = { git = "https://github.com/rust-nostr/nostr", default-features = false }
+nostr-browser-signer = { git = "https://github.com/rust-nostr/nostr" }
 
 gix = { version = "0.91", default-features = false, features = ["sha1", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation", "status", "max-performance"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+sha1 = "0.10"
+gix-imara-diff = { version = "0.3", default-features = false, features = ["unified_diff"] }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 
 jiff = "1.0"
 futures = "0.3"
@@ -38,6 +46,7 @@ anyhow = "1.0.44"
 webbrowser = "1.0.4"
 tracing-subscriber = { version = "0.3.18", features = ["fmt"] }
 tracing = "0.1"
+web-time = "1.1"
 
 [profile.release]
 strip = true
@@ -65,6 +74,16 @@ naga = { opt-level = 3 }
 resvg = { opt-level = 3 }
 usvg = { opt-level = 3 }
 tree-sitter = { opt-level = 3 }
+
+[profile.web-dev]
+inherits = "dev"
+panic = "abort"
+
+[profile.web-release]
+inherits = "release"
+panic = "abort"
+lto = true
+codegen-units = 1
 
 [workspace.lints.clippy]
 all = "deny"

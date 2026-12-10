@@ -12,20 +12,26 @@ log.workspace = true
 serde.workspace = true
 rust-embed.workspace = true
 flume.workspace = true
-ghostty-vt.workspace = true
-portable-pty.workspace = true
 unicode-segmentation = "1.12"
 image = { version = "0.25.1", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
-tree-sitter-rust = "0.24"
-tree-sitter-typescript = "0.23"
-tree-sitter-javascript = "0.25"
-tree-sitter-python = "0.25"
 toml = "1"
+web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cpal = "0.18"
 tree-sitter = "0.27"
+ghostty-vt.workspace = true
+portable-pty.workspace = true
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+
+# No filesystem on wasm, so rust-embed must embed even in debug builds.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rust-embed = { workspace = true, features = ["debug-embed"] }
+syntect.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 async-channel = "2"

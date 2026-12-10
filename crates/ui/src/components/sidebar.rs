@@ -212,17 +212,17 @@ impl SidebarEntry {
                     .aria_selected(selected)
                     .aria_position_in_set(position_in_set)
                     .aria_size_of_set(size_of_set)
-                    .map(|row| {
-                        if material && !row_disabled {
-                            if selected {
-                                row.bg(theme.material.selection)
-                            } else {
-                                row.hover(|row| row.bg(theme.material.hover))
-                            }
-                        } else {
-                            row.selectable_row(cx, selected, row_disabled)
-                        }
-                    })
+                    .when_else(
+                        material && !row_disabled,
+                        |row| {
+                            row.when_else(
+                                selected,
+                                |row| row.bg(theme.material.selection),
+                                |row| row.hover(|row| row.bg(theme.material.hover)),
+                            )
+                        },
+                        |row| row.selectable_row(cx, selected, row_disabled),
+                    )
                     .when(!row_disabled, |row| {
                         row.cursor_pointer().on_click({
                             let on_change = on_change.clone();

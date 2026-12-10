@@ -4,6 +4,7 @@
 
 ### Added
 
+- Run Signed in a browser. `web/` builds the app to WebAssembly on Zed's `gpui_web` platform and `web/www` serves it, with the nostr database in IndexedDB and the settings in local storage. Explore, issues, pull requests, profiles, the Inbox, Settings and signing in with a secret key or a NIP-07 extension work there. Clones, the Commits and Files tabs, the terminal, the updater and the `si` command stay in the desktop app. Build with `web/script/build-wasm.sh` and `npm run build` in `web/www`
 - Add a `si` command line interface. `si desktop` opens the desktop app, and `si clone`, `si publish`, `si sync` and `si delete` manage repositories with the app's identity, data and keychain without the app running
 - Install the `si` command from the Command Line Tool row in Settings, which links the binary built next to the app into `/usr/local/bin` or `~/.local/bin` on macOS and Linux and copies it into `%LOCALAPPDATA%\Microsoft\WindowsApps` on Windows, folders that must be on your PATH
 - Add a confirmation dialog before deleting a repository
@@ -60,6 +61,7 @@
 
 ### Fixed
 
+- Fix the web app's interface freezing for about a second on every list refresh. Each refresh checked every event against every deletion request; the requests are now indexed by coordinate and author
 - Fix the owner and updated label on an Explore card sitting higher than on the other cards when a repository's description is blank. A blank description now shows as No description, also in the repository's header
 - Fix a long description in Settings pushing its control past the dialog's edge. The description now wraps inside the row
 - Fix the panel frame's border being invisible in dark mode, where it matched the window backdrop

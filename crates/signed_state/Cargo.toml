@@ -9,23 +9,26 @@ signed_core = { path = "../signed_core" }
 signed_git = { path = "../signed_git" }
 signed_nostr = { path = "../signed_nostr" }
 settings.workspace = true
-paths = { path = "../paths" }
 utils = { path = "../utils" }
 
 nostr.workspace = true
 nostr-sdk.workspace = true
 nostr-connect.workspace = true
 
-gix.workspace = true
 gpui.workspace = true
 flume.workspace = true
 futures.workspace = true
 anyhow.workspace = true
 log.workspace = true
 serde_json.workspace = true
+web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+paths = { path = "../paths" }
 rustls = "0.23"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+nostr-browser-signer.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

@@ -84,11 +84,9 @@ pub trait PanelView: 'static {
 
     /// Builds the panel's tab from its title, prefix, and loading state.
     fn tab(&self, key: ElementId, cx: &App) -> Tab {
-        let mut tab = Tab::new(key, self.title(cx)).busy(self.loading(cx));
-        if let Some(prefix) = self.prefix(cx) {
-            tab = tab.lead(prefix);
-        }
-        tab
+        Tab::new(key, self.title(cx))
+            .busy(self.loading(cx))
+            .when_some(self.prefix(cx), |tab, prefix| tab.lead(prefix))
     }
 }
 

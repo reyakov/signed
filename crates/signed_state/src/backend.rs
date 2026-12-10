@@ -1,28 +1,48 @@
 use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
+#[cfg(not(target_arch = "wasm32"))]
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Error, anyhow, bail};
-use gpui::{App, AppContext, AsyncApp, Context, Entity, EventEmitter, Global, Task, WeakEntity};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::{AsyncApp, WeakEntity};
 use nostr::event::IntoEventBuilder;
+#[cfg(not(target_arch = "wasm32"))]
 use nostr::nips::nip19::Nip19Coordinate;
+#[cfg(target_arch = "wasm32")]
+use nostr_browser_signer::BrowserSigner;
 use nostr_connect::prelude::*;
 use nostr_sdk::prelude::*;
-use signed_core::{Announcement, Deletions, Filters, RepoAddr};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_core::{Announcement, Deletions};
+use signed_core::{Filters, RepoAddr};
+#[cfg(not(target_arch = "wasm32"))]
 use signed_git::{GitCache, Nip34Metadata, Repo};
 use signed_nostr::{SignedAuthUrlHandler, UniversalSigner, Update};
+use web_time::Instant;
 
+use crate::IoSpawn as _;
 use crate::bootstrap::{
     ensure_bootstrap_relays, subscribe_bootstrap_only, sync_bootstrap_only, user_grasp_list_servers,
 };
+use crate::credentials;
 use crate::inbox::Inbox;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::push::{PushOutcome, grasp_base_url, grasp_clone_url};
 use crate::repos::RepoListStore;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::state::{GitPushMode, GitPushPolicy, GitRef, PushStepStatus, SyncState};
 
 pub const USER_KEYRING: &str = "Signed Safe Storage";
+
+/// The stored credential that marks a session kept through the browser extension.
+#[cfg(target_arch = "wasm32")]
+const EXTENSION_CREDENTIAL: &str = "extension";
+
 const PUMP_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_SEEN_EVENT_IDS: usize = 65_536;
 
@@ -34,6 +54,7 @@ pub enum BackendEvent {
     ProfileUpdates(Vec<PublicKey>),
     RepoUpdates(Vec<Update>),
     Synced,
+    #[cfg(not(target_arch = "wasm32"))]
     PushProgress {
         addr: RepoAddr,
         status: PushStepStatus,
@@ -132,6 +153,7 @@ pub struct Backend {
     current_user: Option<PublicKey>,
     inbox: Entity<Inbox>,
     passphrase_required: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pushing_repos: HashSet<RepoAddr>,
     /// Bumped by every explicit identity action, results from an older session are dropped.
     session: u64,
@@ -219,6 +241,7 @@ impl Backend {
             current_user: None,
             inbox: cx.new(|_| Inbox::default()),
             passphrase_required: false,
+            #[cfg(not(target_arch = "wasm32"))]
             pushing_repos: HashSet::new(),
             session: 0,
             _pump: pump,
@@ -226,12 +249,7 @@ impl Backend {
     }
 
     fn restore_session(&mut self, cx: &mut Context<Self>) {
-        if cfg!(target_arch = "wasm32") {
-            cx.emit(BackendEvent::SignerRequired);
-            return;
-        }
-
-        let user = cx.read_credentials(USER_KEYRING);
+        let user = credentials::read(cx);
         let session = self.session;
 
         let task: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
@@ -259,6 +277,26 @@ impl Backend {
             };
 
             let result = async {
+                #[cfg(target_arch = "wasm32")]
+                if content == EXTENSION_CREDENTIAL {
+                    let (connect, session) = this.update(cx, |this, cx| {
+                        let connect = this.connect_extension(cx);
+                        (connect, this.session)
+                    })?;
+                    if let Err(e) = connect.await {
+                        this.update(cx, |this, cx| {
+                            if this.session == session {
+                                cx.emit(BackendEvent::error(format!(
+                                    "failed to reconnect the browser extension: {e}"
+                                )));
+                                cx.emit(BackendEvent::SignerRequired);
+                            }
+                        })?;
+                    }
+
+                    return Ok(());
+                }
+
                 if content.starts_with("nsec1") {
                     let keys = Keys::new(SecretKey::parse(&content)?);
                     this.update(cx, |this, cx| {
@@ -314,7 +352,7 @@ impl Backend {
     ) -> Task<Result<PublicKey, Error>> {
         let session = self.supersede_session();
         let password = password.to_owned();
-        let user = cx.read_credentials(USER_KEYRING);
+        let user = credentials::read(cx);
 
         cx.spawn(async move |this, cx| {
             let content = user
@@ -374,9 +412,8 @@ impl Backend {
             let (keys, ncryptsec) = job.await?;
             let public_key = keys.public_key();
 
-            let write = cx.update(|cx| {
-                cx.write_credentials(USER_KEYRING, &public_key.to_hex(), ncryptsec.as_bytes())
-            });
+            let write =
+                cx.update(|cx| credentials::write(cx, &public_key.to_hex(), ncryptsec.as_bytes()));
             write.await?;
 
             this.update(cx, |this, cx| {
@@ -413,9 +450,8 @@ impl Backend {
             let keys = decrypt_task.await?;
             let public_key = keys.public_key();
 
-            let write = cx.update(|cx| {
-                cx.write_credentials(USER_KEYRING, &public_key.to_hex(), stored.as_bytes())
-            });
+            let write =
+                cx.update(|cx| credentials::write(cx, &public_key.to_hex(), stored.as_bytes()));
             write.await?;
 
             this.update(cx, |this, cx| {
@@ -441,7 +477,7 @@ impl Backend {
 
         let keys = Keys::generate();
         let credential = Self::with_master_key(&uri_string, &keys);
-        let write = cx.write_credentials(USER_KEYRING, "bunker", credential.as_bytes());
+        let write = credentials::write(cx, "bunker", credential.as_bytes());
         let session = self.supersede_session();
 
         cx.spawn(async move |this, cx| {
@@ -457,6 +493,24 @@ impl Backend {
                 this.set_signer(signer, session, cx);
             })?;
 
+            Ok(public_key)
+        })
+    }
+
+    /// Signs in with the browser extension (NIP-07), remembering it for the next session.
+    #[cfg(target_arch = "wasm32")]
+    pub fn connect_extension(&mut self, cx: &mut Context<Self>) -> Task<Result<PublicKey, Error>> {
+        let signer = match BrowserSigner::new() {
+            Ok(signer) => signer,
+            Err(e) => return Task::ready(Err(anyhow!("No Nostr extension found: {e}"))),
+        };
+        let write = credentials::write(cx, "extension", EXTENSION_CREDENTIAL.as_bytes());
+        let session = self.supersede_session();
+
+        cx.spawn(async move |this, cx| {
+            let public_key = signer.get_public_key_async().await?;
+            write.await?;
+            this.update(cx, |this, cx| this.set_signer(signer, session, cx))?;
             Ok(public_key)
         })
     }
@@ -491,9 +545,8 @@ impl Backend {
             let (keys, ncryptsec) = job.await?;
             let public_key = keys.public_key();
 
-            let write = cx.update(|cx| {
-                cx.write_credentials(USER_KEYRING, &public_key.to_hex(), ncryptsec.as_bytes())
-            });
+            let write =
+                cx.update(|cx| credentials::write(cx, &public_key.to_hex(), ncryptsec.as_bytes()));
             write.await?;
 
             this.update(cx, |this, cx| {
@@ -549,9 +602,9 @@ impl Backend {
                 .map(|builder| {
                     let client = this.client.clone();
                     let signer = this.signer.clone();
-                    cx.background_spawn(async move {
-                        Backend::publish_builder(&client, &signer, builder).await
-                    })
+                    cx.spawn_io(
+                        async move { Backend::publish_builder(&client, &signer, builder).await },
+                    )
                 })
                 .collect::<Vec<_>>();
 
@@ -573,6 +626,7 @@ impl Backend {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Validates the name and servers of a repository action, returning its address and owner npub.
     fn new_repo_addr(
         &self,
@@ -609,6 +663,7 @@ impl Backend {
         Ok((RepoAddr::new(public_key, repo_id), public_key.to_bech32()?))
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn create_repository(
         &mut self,
         name: &str,
@@ -698,6 +753,7 @@ impl Backend {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn publish_local_repo(
         &mut self,
         path: PathBuf,
@@ -803,6 +859,7 @@ impl Backend {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     // Errors when no grasp server accepted the push.
     pub fn push_repository(
         &mut self,
@@ -813,6 +870,7 @@ impl Backend {
         self.push_repo_from(announcement, path, None, GitPushPolicy::Reconcile, None, cx)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Republishes the mirror and deletes grasp refs the mirror does not have.
     pub fn reset_repository(
         &mut self,
@@ -830,6 +888,7 @@ impl Backend {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn push_checkout_commit(
         &mut self,
         announcement: Announcement,
@@ -848,6 +907,7 @@ impl Backend {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Reports push steps for `addr` as `BackendEvent::PushProgress`.
     fn push_progress(
         this: WeakEntity<Self>,
@@ -864,6 +924,7 @@ impl Backend {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn push_repo_from(
         &mut self,
         announcement: Announcement,
@@ -1040,7 +1101,7 @@ impl Backend {
 
         cx.spawn(async move |_this, cx| {
             let ids = cx
-                .background_spawn({
+                .spawn_io({
                     let client = client.clone();
 
                     async move {
@@ -1064,6 +1125,7 @@ impl Backend {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// The latest announcement of `addr` and its latest state's `HEAD`, syncing the bootstrap relays when the database has neither.
     pub async fn load_announcement(
         client: &Client,
@@ -1077,6 +1139,7 @@ impl Backend {
         Self::stored_announcement(client, addr).await
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     async fn stored_announcement(
         client: &Client,
         addr: &RepoAddr,
@@ -1109,7 +1172,7 @@ impl Backend {
 
         cx.spawn(async move |this, cx| {
             let result: Result<(), anyhow::Error> = cx
-                .background_spawn(async move {
+                .spawn_io(async move {
                     ensure_bootstrap_relays(&client).await?;
 
                     for filter in Filters::user_metadata(public_key) {
@@ -1191,7 +1254,7 @@ impl Backend {
             inbox.reset(cx);
         });
 
-        let delete = cx.delete_credentials(USER_KEYRING);
+        let delete = credentials::delete(cx);
         cx.spawn(async move |this, cx| {
             if let Err(error) = delete.await {
                 this.update(cx, |_this, cx| {
@@ -1293,7 +1356,7 @@ impl Backend {
 
         let client = self.client.clone();
 
-        cx.background_spawn(async move {
+        cx.spawn_io(async move {
             let connected: Result<(), Error> = async {
                 for url in relays.iter() {
                     client.add_relay(url).and_connect().await?;
@@ -1335,8 +1398,7 @@ impl Backend {
     pub fn subscribe_bootstrap(&mut self, filters: Vec<Filter>, cx: &mut Context<Self>) {
         let client = self.client.clone();
 
-        let fetch =
-            cx.background_spawn(async move { subscribe_bootstrap_only(&client, filters).await });
+        let fetch = cx.spawn_io(async move { subscribe_bootstrap_only(&client, filters).await });
 
         cx.spawn(async move |this, cx| {
             if let Err(e) = fetch.await {
@@ -1352,7 +1414,7 @@ impl Backend {
     pub fn sync_bootstraps(&mut self, filters: Vec<Filter>, cx: &mut Context<Self>) {
         let client = self.client.clone();
 
-        let sync = cx.background_spawn(async move {
+        let sync = cx.spawn_io(async move {
             let mut first_error = None;
 
             for filter in filters {
@@ -1439,6 +1501,7 @@ impl Backend {
         .map(|_| ())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     /// Announces the repository and pushes its refs to the grasp servers,
     /// retracting the announcement on failure.
     ///

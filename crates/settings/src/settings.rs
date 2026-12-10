@@ -69,9 +69,12 @@ pub struct LocalReposSettings {
 
 impl Default for LocalReposSettings {
     fn default() -> Self {
-        Self {
-            scan_paths: vec![paths::desktop_dir(), paths::documents_dir()],
-        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let scan_paths = vec![paths::desktop_dir(), paths::documents_dir()];
+        #[cfg(target_arch = "wasm32")]
+        let scan_paths = Vec::new();
+
+        Self { scan_paths }
     }
 }
 

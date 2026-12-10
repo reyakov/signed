@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nostr::prelude::*;
 
 pub struct Deletions {
     ids: HashSet<(EventId, PublicKey)>,
-    coords: Vec<(Coordinate, PublicKey, Timestamp)>,
-    vanished: Vec<(PublicKey, Timestamp)>,
+    /// The newest cutoff among the deletions of each coordinate.
+    coords: HashMap<(Coordinate, PublicKey), Timestamp>,
+    /// The newest cutoff among each author's vanish requests.
+    vanished: HashMap<PublicKey, Timestamp>,
 }
 
 impl Deletions {
@@ -15,20 +17,23 @@ impl Deletions {
         E: IntoIterator<Item = Event>,
     {
         let mut ids = HashSet::new();
-        let mut coords = Vec::new();
-        let mut vanished = Vec::new();
+        let mut coords: HashMap<(Coordinate, PublicKey), Timestamp> = HashMap::new();
+        let mut vanished: HashMap<PublicKey, Timestamp> = HashMap::new();
 
         for event in events {
             if event.kind == Kind::EventDeletion {
                 ids.extend(event.tags.event_ids().map(|id| (id, event.pubkey)));
-                coords.extend(
-                    event
-                        .tags
-                        .coordinates()
-                        .map(|c| (c, event.pubkey, event.created_at)),
-                );
+                for coordinate in event.tags.coordinates() {
+                    coords
+                        .entry((coordinate, event.pubkey))
+                        .and_modify(|cutoff| *cutoff = (*cutoff).max(event.created_at))
+                        .or_insert(event.created_at);
+                }
             } else if event.kind == Kind::RequestToVanish {
-                vanished.push((event.pubkey, event.created_at));
+                vanished
+                    .entry(event.pubkey)
+                    .and_modify(|cutoff| *cutoff = (*cutoff).max(event.created_at))
+                    .or_insert(event.created_at);
             }
         }
 
@@ -43,8 +48,8 @@ impl Deletions {
     pub fn is_deleted(&self, event: &Event) -> bool {
         if self
             .vanished
-            .iter()
-            .any(|(pk, cutoff)| *pk == event.pubkey && event.created_at <= *cutoff)
+            .get(&event.pubkey)
+            .is_some_and(|cutoff| event.created_at <= *cutoff)
         {
             return true;
         }
@@ -57,9 +62,10 @@ impl Deletions {
             && let Some(identifier) = event.tags.identifier()
         {
             let coordinate = Coordinate::new(event.kind, event.pubkey).identifier(identifier);
-            return self.coords.iter().any(|(c, pk, cutoff)| {
-                *c == coordinate && *pk == event.pubkey && event.created_at <= *cutoff
-            });
+            return self
+                .coords
+                .get(&(coordinate, event.pubkey))
+                .is_some_and(|cutoff| event.created_at <= *cutoff);
         }
 
         false

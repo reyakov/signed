@@ -33,3 +33,28 @@ jobs:
 
       - name: Run tests
         run: cargo test --verbose
+
+  check-wasm:
+    name: Check web target
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust nightly
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-10-31
+          targets: wasm32-unknown-unknown
+          components: rust-src, llvm-tools-preview
+
+      - name: Install wasm C toolchain
+        run: sudo apt-get update && sudo apt-get install -y clang llvm
+
+      - name: Check web target
+        env:
+          CC_wasm32_unknown_unknown: clang
+          AR_wasm32_unknown_unknown: llvm-ar
+          CFLAGS_wasm32_unknown_unknown: -matomics -mbulk-memory
+        # The root rust-toolchain.toml pins stable for plain `cargo`; the target flags live in web/.cargo/config.toml, which cargo reads from the current directory.
+        run: cd web && cargo +nightly-2026-10-31 check -p signed_web --profile web-dev --target wasm32-unknown-unknown

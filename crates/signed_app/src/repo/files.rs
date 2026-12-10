@@ -9,7 +9,11 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EventEmitter, IntoElement,
     ParentElement as _, Render, SharedString, StyleRefinement, Styled as _, Task, Window, div, px,
 };
-use signed_git::{FileCommit, Repo, WorktreeSnapshot};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_git::Repo;
+#[cfg(not(target_arch = "wasm32"))]
+use signed_git::WorktreeSnapshot;
+use signed_git::{FileCommit, GitCache};
 use ui::avatar::Avatar;
 use ui::button::{Button, ButtonVariant};
 use ui::code::CodeViewState;
@@ -91,7 +95,9 @@ pub struct RepoFilesView {
     preview_bytes: usize,
     loading_files: HashSet<String>,
     commits: HashMap<String, FileCommit>,
+    #[cfg(not(target_arch = "wasm32"))]
     pending_commits: Vec<String>,
+    #[cfg(not(target_arch = "wasm32"))]
     loading_commits: bool,
     /// The commit whose tree is browsed instead of the worktree.
     commit: Option<FileCommit>,
@@ -120,7 +126,9 @@ impl RepoFilesView {
             preview_bytes: 0,
             loading_files: HashSet::new(),
             commits: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             pending_commits: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             loading_commits: false,
             commit: None,
             tasks: Vec::new(),
@@ -184,6 +192,8 @@ impl RepoFilesView {
         let name: SharedString = path.to_string_lossy().into();
         let mut changed = self.readme_name.as_ref() != Some(&name);
         self.readme_name = Some(name);
+        self.label_commit(&path.to_string_lossy());
+        #[cfg(not(target_arch = "wasm32"))]
         self.load_commit(&path.to_string_lossy(), cx);
 
         if let Ok(text) = std::str::from_utf8(bytes) {
@@ -202,8 +212,11 @@ impl RepoFilesView {
         self.preview_bytes = 0;
         self.loading_files.clear();
         self.commits.clear();
-        self.pending_commits.clear();
-        self.loading_commits = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pending_commits.clear();
+            self.loading_commits = false;
+        }
         self.md = None;
         self.code = None;
         self.readme_name = None;
@@ -211,6 +224,7 @@ impl RepoFilesView {
     }
 
     /// Refresh after the mirror caught up with the remote.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn catch_up(
         &mut self,
         snapshot: &WorktreeSnapshot,
@@ -601,6 +615,8 @@ impl RepoFilesView {
         let path = path.to_string();
         let commit = self.commit.as_ref().map(|commit| commit.id.clone());
 
+        self.label_commit(&path);
+        #[cfg(not(target_arch = "wasm32"))]
         self.load_commit(&path, cx);
 
         let generation = self.generation;
@@ -610,14 +626,18 @@ impl RepoFilesView {
             let content = cx
                 .background_spawn(async move {
                     match commit {
-                        Some(commit) => Repo::open(&worktree)
-                            .and_then(|repo| repo.read_at(&commit, Path::new(&path_for_read)))
-                            .map(|bytes| {
-                                bytes.map_or_else(
-                                    || FileContent::Failed("File is not in this commit".into()),
-                                    FileContent::from_bytes,
-                                )
-                            }),
+                        Some(commit) => {
+                            let cache = GitCache::global();
+                            cache
+                                .read_at(&worktree, &commit, Path::new(&path_for_read))
+                                .await
+                                .map(|bytes| {
+                                    bytes.map_or_else(
+                                        || FileContent::Failed("File is not in this commit".into()),
+                                        FileContent::from_bytes,
+                                    )
+                                })
+                        }
                         None => {
                             let full = worktree.join(&path_for_read);
 
@@ -717,14 +737,20 @@ impl RepoFilesView {
         }
     }
 
-    fn load_commit(&mut self, path: &str, cx: &mut Context<Self>) {
-        // A pinned tree labels every file with the commit being browsed.
+    /// A pinned tree labels every file with the commit being browsed.
+    fn label_commit(&mut self, path: &str) {
         if let Some(commit) = &self.commit {
             self.commits.insert(path.to_string(), commit.clone());
-            return;
         }
+    }
 
-        if self.commits.contains_key(path) || self.pending_commits.iter().any(|p| p == path) {
+    /// Queues a lookup of the commit that last touched `path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_commit(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.commit.is_some()
+            || self.commits.contains_key(path)
+            || self.pending_commits.iter().any(|p| p == path)
+        {
             return;
         }
 
@@ -735,6 +761,7 @@ impl RepoFilesView {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn load_commits(&mut self, cx: &mut Context<Self>) {
         if self.pending_commits.is_empty() || self.loading_commits {
             return;

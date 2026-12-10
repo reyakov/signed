@@ -376,16 +376,18 @@ impl MenuItem {
             .text_sm()
             .line_height(relative(1.0))
             .rounded(chrome.radius_full)
-            .map(|row| {
-                if self.disabled {
-                    row
-                } else if selected && self.destructive && !flyout_open {
-                    row.bg(chrome.destructive)
-                } else if selected {
-                    row.bg(chrome.muted_hover)
-                } else {
-                    row.hover(|row| row.bg(chrome.muted_hover))
-                }
+            .when(!self.disabled, |row| {
+                row.when_else(
+                    selected,
+                    |row| {
+                        row.when_else(
+                            self.destructive && !flyout_open,
+                            |row| row.bg(chrome.destructive),
+                            |row| row.bg(chrome.muted_hover),
+                        )
+                    },
+                    |row| row.hover(|row| row.bg(chrome.muted_hover)),
+                )
             })
             .on_mouse_move(move |_, window, cx| {
                 if !selectable {

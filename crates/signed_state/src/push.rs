@@ -7,6 +7,7 @@ pub struct GraspServer {
     reason: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl GraspServer {
     pub(crate) fn ok(relay: RelayUrl) -> Self {
         Self {
@@ -83,6 +84,7 @@ pub(crate) fn grasp_base_url(relay: &RelayUrl) -> Option<String> {
     Some(format!("{scheme}://{host}{port}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn grasp_clone_url(relay: &RelayUrl, owner: &str, repo_id: &str) -> Option<Url> {
     let base = grasp_base_url(relay)?;
     Url::parse(&format!("{base}/{owner}/{repo_id}.git")).ok()

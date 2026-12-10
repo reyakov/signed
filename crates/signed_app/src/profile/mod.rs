@@ -11,7 +11,7 @@ use helpers::{
 use metadata::ProfileDirectory;
 use nostr::prelude::PublicKey;
 use signed_core::{Deletions, Filters};
-use signed_state::{Backend, BackendEvent, RepoListStore};
+use signed_state::{Backend, BackendEvent, IoSpawn as _, RepoListStore};
 use ui::avatar::Avatar;
 use ui::common::{Sizable as _, StyledExt as _, v_flex};
 use ui::empty_state::EmptyState;
@@ -121,10 +121,11 @@ impl ProfileView {
         self.activity_request = self.activity_request.wrapping_add(1);
         let request = self.activity_request;
         let author = self.public_key;
+
         let backend = Backend::global(cx);
         let client = backend.read(cx).client();
 
-        let work = cx.background_spawn(async move {
+        let work = cx.spawn_io(async move {
             let events = client
                 .database()
                 .query(Filters::authored_activity(author))
