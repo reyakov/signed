@@ -36,7 +36,10 @@ signed_state = { path = "../crates/signed_state" }
 gpui.workspace = true
 gpui_platform.workspace = true
 ui = { path = "../crates/ui" }
-reqwest_client.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "system-proxy", "stream"] }
+tokio = { version = "1", features = ["rt-multi-thread"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

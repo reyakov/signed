@@ -85,20 +85,16 @@ pub struct TitlebarView {
 }
 
 impl TitlebarView {
-    pub fn new(
-        app: WeakEntity<AppRoot>,
-        check_updates: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(app: WeakEntity<AppRoot>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let backend = Backend::global(cx);
         let repos = RepoListStore::global(cx);
+
         #[cfg(not(target_arch = "wasm32"))]
         let local = LocalReposStore::global(cx);
         let directory = ProfileDirectory::new(cx);
         let weak = cx.weak_entity();
 
-        let palette = Self::new_palette(check_updates, window, cx);
+        let palette = Self::new_palette(window, cx);
         cx.open_palette(palette);
 
         let mut subscriptions = Vec::new();
@@ -195,11 +191,7 @@ impl TitlebarView {
         }
     }
 
-    fn new_palette(
-        check_updates: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Entity<CommandPaletteState> {
+    fn new_palette(window: &mut Window, cx: &mut Context<Self>) -> Entity<CommandPaletteState> {
         let weak = cx.weak_entity();
 
         cx.new(|cx| {
@@ -228,12 +220,6 @@ impl TitlebarView {
                             Command::new("open-settings", "Settings")
                                 .icon(Icon::named(IconRole::Settings)),
                         );
-                        if check_updates {
-                            commands.push(
-                                Command::new("check-for-updates", "Check for updates")
-                                    .icon(Icon::named(IconRole::Refresh)),
-                            );
-                        }
                         commands
                             .push(Command::new("exit", "Exit").icon(Icon::named(IconRole::Close)));
                         commands
@@ -266,14 +252,6 @@ impl TitlebarView {
                             log_dropped(weak.update(cx, |_this, cx| {
                                 let dialog = ExitDialog::new(cx);
                                 cx.open_dialog(dialog);
-                            }));
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        "check-for-updates" => {
-                            log_dropped(weak.update(cx, |this, cx| {
-                                log_dropped(this.app.update(cx, |root, cx| {
-                                    root.check_for_updates(cx);
-                                }));
                             }));
                         }
                         _ => {}

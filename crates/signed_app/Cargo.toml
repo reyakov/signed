@@ -20,14 +20,9 @@ anyhow.workspace = true
 futures.workspace = true
 log.workspace = true
 rust-embed.workspace = true
-serde.workspace = true
-serde_json.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 paths = { path = "../paths" }
-
-gpui-updater.workspace = true
-ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rust-embed = { workspace = true, features = ["debug-embed"] }

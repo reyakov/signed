@@ -17,7 +17,7 @@ ui = { path = "../crates/ui" }
 
 gpui.workspace = true
 gpui_platform.workspace = true
-gpui_web.workspace = true
+gpui_platform_web.workspace = true
 
 universal-time = "0.3"
 log.workspace = true

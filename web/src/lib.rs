@@ -48,11 +48,13 @@ pub async fn open_database() -> Result<(), JsValue> {
 #[wasm_bindgen]
 pub fn run() -> Result<(), JsValue> {
     gpui_platform::web_init();
-    let platform = Rc::new(gpui_web::WebPlatform::new_with_backend_and_font_fallback(
-        true,
-        gpui_web::WebBackendPreference::Auto,
-        gpui_web::CanvasFontFallback::EmojiAndCjk,
-    ));
+    let platform = Rc::new(
+        gpui_platform_web::WebPlatform::new_with_backend_and_font_fallback(
+            true,
+            gpui_platform_web::WebBackendPreference::Auto,
+            gpui_platform_web::CanvasFontFallback::EmojiAndCjk,
+        ),
+    );
 
     let fonts: Vec<Cow<'static, [u8]>> = [
         include_bytes!("../assets/fonts/inter/Inter-Regular.ttf").as_slice(),
