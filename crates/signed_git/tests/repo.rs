@@ -4,8 +4,8 @@ use std::process::Command;
 use nostr::prelude::*;
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{
-    DiffStatus, GitCache, LocalRepo, Nip34Binding, Nip34Kind, Nip34Metadata, PatchParser, Repo,
-    WorktreeSnapshot,
+    DiffStatus, GitCache, LocalRepo, Nip34Binding, Nip34Kind, Nip34Metadata, NostrOwner,
+    PatchParser, Repo, WorktreeSnapshot,
 };
 
 #[test]
@@ -177,6 +177,26 @@ fn ls_remote_lists_branches_and_tags_only() {
             .find(|(name, _)| name == "refs/tags/v2")
             .map(|(_, oid)| oid.as_str()),
         Some(v2.as_str())
+    );
+}
+
+#[test]
+fn remote_head_reads_the_default_branch() {
+    let server = tempfile::tempdir().expect("server");
+    let server_repo = bare_server(server.path(), "npub1test", "my-repo");
+
+    let (_dir, repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&repo, "initial");
+
+    let base_url = format!("file://{}", server.path().display());
+    repo.push_main(&base_url, "npub1test", "my-repo")
+        .expect("push");
+    git_run(&server_repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let url = format!("file://{}", server_repo.display());
+    assert_eq!(
+        repo.remote_head(&url).expect("remote head"),
+        Some("main".to_owned())
     );
 }
 
@@ -1309,6 +1329,52 @@ fn nostr_remote_is_a_nip34_clone() {
     assert!(binding.signals.nostr_remote);
     assert_eq!(binding.owner, Some(owner));
     assert_eq!(binding.identifier.as_deref(), Some("my-repo"));
+}
+
+#[test]
+fn nostr_urls_parse_per_nip34() {
+    let owner = key();
+    let npub = owner.to_bech32().expect("npub");
+    let relay = |url: &str| RelayUrl::parse(url).expect("relay");
+
+    let url = Repo::parse_nostr_url(&format!("nostr://{npub}/relay.ngit.dev/my%20repo.git"))
+        .expect("url");
+    assert_eq!(url.owner, NostrOwner::PublicKey(owner));
+    assert_eq!(url.identifier, "my repo");
+    assert_eq!(url.relays, [relay("wss://relay.ngit.dev")]);
+
+    let url = Repo::parse_nostr_url(&format!("nostr://{npub}/my-repo")).expect("url");
+    assert!(url.relays.is_empty());
+
+    let url = Repo::parse_nostr_url("nostr://bob@example.com/ws%3A%2F%2Flocalhost%3A7334/repo")
+        .expect("url");
+    assert_eq!(
+        url.owner,
+        NostrOwner::Nip05(Nip05Address::parse("bob@example.com").expect("nip05"))
+    );
+    assert_eq!(url.relays, [relay("ws://localhost:7334")]);
+
+    let url = Repo::parse_nostr_url("nostr://danconwaydev.com/ngit").expect("url");
+    assert_eq!(url.identifier, "ngit");
+
+    let relays = vec![relay("wss://relay.ngit.dev")];
+    let coordinate = Coordinate::new(Kind::GitRepoAnnouncement, owner).identifier("ngit");
+    let naddr = Nip19Coordinate::new(coordinate, relays.clone())
+        .to_bech32()
+        .expect("naddr");
+    let url = Repo::parse_nostr_url(&format!("nostr://{naddr}")).expect("url");
+    assert_eq!(url.owner, NostrOwner::PublicKey(owner));
+    assert_eq!(url.identifier, "ngit");
+    assert_eq!(url.relays, relays);
+
+    assert_eq!(
+        Repo::parse_nostr_url(&format!("https://relay.ngit.dev/{npub}/my-repo.git")),
+        None
+    );
+    assert_eq!(
+        Repo::parse_nostr_url("nostr://bad..host/relay.ngit.dev/my-repo"),
+        None
+    );
 }
 
 #[test]

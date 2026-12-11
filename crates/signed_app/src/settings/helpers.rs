@@ -34,8 +34,8 @@ use crate::shared::labels::ServerInputExt as _;
 use crate::shared::log_dropped;
 
 #[cfg(not(target_arch = "wasm32"))]
-/// The name of the command line tool's binary.
-const CLI_NAME: &str = "si";
+/// The command line tools the settings row installs, by binary name.
+const CLI_BINARIES: [&str; 2] = ["si", "git-remote-nostr"];
 
 /// A settings row with the label and description on the left and the control on the right.
 pub fn setting_row(
@@ -469,17 +469,17 @@ fn choose_crafting_folder(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Where the `si` command is installed.
+/// Where the command line tools are installed.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) enum CliInstall {
-    /// The app was built without the `si` binary next to it.
+    /// The app was built without a command line tool next to it.
     Missing,
     NotInstalled,
     Installed(PathBuf),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// The folders `si` is installed into in order of preference, the first one that accepts it.
+/// The folders the tools are installed into in order of preference, the first one that accepts it.
 fn cli_install_dirs() -> Vec<PathBuf> {
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         // Windows puts this per-user folder on the PATH.
@@ -490,39 +490,57 @@ fn cli_install_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Where the `si` command built with this app is installed.
+/// Where the command line tools built with this app are installed.
 pub(crate) fn current_cli_install() -> CliInstall {
-    cli_install(
-        paths::sibling_binary(CLI_NAME).as_deref(),
-        &cli_install_dirs(),
-    )
+    let binaries = CLI_BINARIES
+        .iter()
+        .map(|name| paths::sibling_binary(name))
+        .collect::<Vec<_>>();
+
+    cli_install(&binaries, &cli_install_dirs())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Whether `binary` is installed, given the folders it may live in.
-pub(crate) fn cli_install(binary: Option<&Path>, dirs: &[PathBuf]) -> CliInstall {
-    let Some(binary) = binary else {
-        return CliInstall::Missing;
-    };
+/// Whether every tool is installed, given the folders they may live in.
+pub(crate) fn cli_install(binaries: &[Option<PathBuf>], dirs: &[PathBuf]) -> CliInstall {
+    let mut link = None;
 
-    let Some(name) = binary.file_name() else {
-        return CliInstall::NotInstalled;
-    };
+    for binary in binaries {
+        // A tool that was not built cannot be installed at all.
+        let Some(binary) = binary else {
+            return CliInstall::Missing;
+        };
 
-    for dir in dirs {
-        let link = dir.join(name);
+        let Some(name) = binary.file_name() else {
+            return CliInstall::NotInstalled;
+        };
 
-        #[cfg(windows)]
-        let installed = link.is_file();
-        #[cfg(not(windows))]
-        let installed = std::fs::read_link(&link).is_ok_and(|target| target == binary);
+        let Some(installed) = dirs
+            .iter()
+            .map(|dir| dir.join(name))
+            .find(|link| is_install(binary, link))
+        else {
+            return CliInstall::NotInstalled;
+        };
 
-        if installed {
-            return CliInstall::Installed(link);
-        }
+        link.get_or_insert(installed);
     }
 
-    CliInstall::NotInstalled
+    link.map_or(CliInstall::Missing, CliInstall::Installed)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Whether `link` is where `binary` was installed.
+fn is_install(binary: &Path, link: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        link.is_file()
+    }
+
+    #[cfg(not(windows))]
+    {
+        std::fs::read_link(link).is_ok_and(|target| target == binary)
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -597,14 +615,17 @@ fn replace_link(binary: &Path, link: &Path) -> std::io::Result<()> {
 pub(crate) fn cli_description(cli: &CliInstall) -> SharedString {
     match cli {
         CliInstall::Missing => {
-            "The `si` binary was not found next to the app, so there is nothing to install.".into()
+            "The command line tools were not found next to the app, so there is nothing to install."
+                .into()
         }
         CliInstall::NotInstalled => {
-            "Install the `si` command to manage repositories from a terminal.".into()
+            "Install the `si` command and the `git-remote-nostr` helper, which lets plain `git` clone \
+             and push `nostr://` URLs."
+                .into()
         }
         CliInstall::Installed(link) => format!(
-            "`si` is installed at {}. Its folder must be on your PATH.",
-            link.display()
+            "`si` and `git-remote-nostr` are installed in {}. The folder must be on your PATH.",
+            link.parent().unwrap_or(link).display()
         )
         .into(),
     }
@@ -628,17 +649,23 @@ pub(crate) fn install_cli_button(
         .on_click({
             let this = this.clone();
             move |_, _, cx| {
-                let installed = paths::sibling_binary(CLI_NAME)
-                    .with_context(|| "the `si` binary was not found next to the app")
-                    .and_then(|binary| install_cli_binary(&binary, &cli_install_dirs()));
+                let installed = CLI_BINARIES.iter().try_for_each(|name| {
+                    let binary = paths::sibling_binary(name).with_context(|| {
+                        format!("the `{name}` binary was not found next to the app")
+                    })?;
+
+                    install_cli_binary(&binary, &cli_install_dirs()).map(|_| ())
+                });
 
                 log_dropped(this.update(cx, |dialog, cx| {
                     dialog.cli = current_cli_install();
 
                     if let Err(error) = &installed {
                         cx.toast(
-                            Toast::new(format!("Failed to install `si`: {error:#}"))
-                                .icon(IconRole::Warning),
+                            Toast::new(format!(
+                                "Failed to install the command line tools: {error:#}"
+                            ))
+                            .icon(IconRole::Warning),
                         );
                     }
 

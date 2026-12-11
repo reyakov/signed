@@ -23,6 +23,8 @@ use crate::push::GraspServer;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::push::PushOutcome;
 use crate::push::grasp_base_url;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::push::stage_state_event;
 
 /// How much to push to the grasp servers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -349,23 +351,10 @@ impl SyncState {
             // Ensure the relay is connected before sending the event.
             client.add_relay(relay).and_connect().await?;
 
-            let staging = client.send_event(&event).to([relay.clone()]).await;
-            // Whether the relay accepted the event
-            let sent_failed = !staging
-                .as_ref()
-                .is_ok_and(|output| output.success.contains_key(relay));
+            let staged = stage_state_event(client, &event, relay).await;
 
-            if sent_failed {
-                let reason = match &staging {
-                    Ok(output) => output
-                        .failed
-                        .get(relay)
-                        .cloned()
-                        .unwrap_or_else(|| "relay did not confirm the event".to_owned()),
-                    Err(e) => format!("could not send the state event to {relay}: {e}"),
-                };
-
-                // Run the callback to report the failure
+            if let Err(error) = staged {
+                let reason = format!("{error:#}");
                 on_step(PushStepStatus::Failed(step, reason.clone()), cx)?;
 
                 // Record the failure in the outcome and continue to the next relay
@@ -373,7 +362,6 @@ impl SyncState {
                 continue;
             }
 
-            // Run the callback to report the success
             on_step(PushStepStatus::Done(step), cx)?;
 
             // Run the git push in the background, reporting progress through the callback

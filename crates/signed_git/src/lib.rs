@@ -20,7 +20,7 @@ pub use history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
 pub use nip34::{GraspSignals, Nip34Binding, Nip34Kind, Nip34Metadata};
 pub use patch::PatchParser;
 #[cfg(not(target_arch = "wasm32"))]
-pub use repo::{Repo, RepoRefState};
+pub use repo::{NostrOwner, NostrRepoUrl, Repo, RepoRefState};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scan::LocalRepo;
 pub use sync::RepoSyncStatus;

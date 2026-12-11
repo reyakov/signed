@@ -1,3 +1,4 @@
+use anyhow::{Error, anyhow};
 use nostr::prelude::Url;
 use nostr_sdk::prelude::*;
 
@@ -84,10 +85,32 @@ pub(crate) fn grasp_base_url(relay: &RelayUrl) -> Option<String> {
     Some(format!("{scheme}://{host}{port}"))
 }
 
+/// The smart HTTP URL of `repo_id` on a grasp relay.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn grasp_clone_url(relay: &RelayUrl, owner: &str, repo_id: &str) -> Option<Url> {
+pub fn grasp_clone_url(relay: &RelayUrl, owner: &str, repo_id: &str) -> Option<Url> {
     let base = grasp_base_url(relay)?;
     Url::parse(&format!("{base}/{owner}/{repo_id}.git")).ok()
+}
+
+/// Sends the state event of a push to a connected `relay`, returning why it was refused.
+pub async fn stage_state_event(
+    client: &Client,
+    event: &Event,
+    relay: &RelayUrl,
+) -> Result<(), Error> {
+    let staging = client.send_event(event).to([relay.clone()]).await;
+
+    match &staging {
+        Ok(output) if output.success.contains_key(relay) => Ok(()),
+        Ok(output) => {
+            Err(anyhow!(output.failed.get(relay).cloned().unwrap_or_else(
+                || "relay did not confirm the event".to_owned()
+            )))
+        }
+        Err(error) => Err(anyhow!(
+            "could not send the state event to {relay}: {error}"
+        )),
+    }
 }
 
 /// GRASP-06 contributor namespace URL of a pull request tip.

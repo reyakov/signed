@@ -10,6 +10,7 @@ use gix::interrupt::IS_INTERRUPTED;
 use gix::path::from_bstr;
 use gix::progress::Discard;
 use nostr::prelude::*;
+use percent_encoding::percent_decode_str;
 
 use crate::GixResultExt as _;
 use crate::diff::{CommitDiff, DiffStatus, FileDiff, HunkCollector};
@@ -31,6 +32,34 @@ impl RepoRefState {
     fn new(refs: Vec<(String, String)>, head: Option<String>) -> Self {
         Self { refs, head }
     }
+}
+
+/// The owner named by a `nostr://` URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NostrOwner {
+    PublicKey(PublicKey),
+    /// A NIP-05 address to look up before the owner is known.
+    Nip05(Nip05Address),
+}
+
+impl NostrOwner {
+    /// The public key, `None` for a NIP-05 address.
+    pub fn public_key(&self) -> Option<PublicKey> {
+        match self {
+            Self::PublicKey(public_key) => Some(*public_key),
+            Self::Nip05(_) => None,
+        }
+    }
+}
+
+/// The parts of a `nostr://` repository URL (NIP-34, "Nostr Clone URL format").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NostrRepoUrl {
+    pub owner: NostrOwner,
+    /// The `d` tag of the repository announcement, percent-decoded.
+    pub identifier: String,
+    /// The grasp relays the URL hints at, `wss://` restored.
+    pub relays: Vec<RelayUrl>,
 }
 
 pub struct Repo {
@@ -178,6 +207,15 @@ impl Repo {
         let b = self.inner.rev_parse_single(b.as_bytes())?;
         let bases = self.inner.merge_bases_many(a.detach(), &[b.detach()])?;
         Ok(bases.first().map(|id| id.to_string()))
+    }
+
+    /// Resolves `revision` to an object id, like `git rev-parse`.
+    pub fn resolve(&self, revision: &str) -> Result<String> {
+        Ok(self
+            .inner
+            .rev_parse_single(revision.as_bytes())?
+            .detach()
+            .to_string())
     }
 
     /// Whether `ancestor` is reachable from `descendant`, like `git merge-base --is-ancestor`.
@@ -1315,6 +1353,30 @@ impl Repo {
         Ok(refs)
     }
 
+    /// The branch the remote at `url` advertises as its default, `None` when it names none.
+    pub fn remote_head(&self, url: &str) -> Result<Option<String>> {
+        let url = Self::transport_url(url);
+        let output = Self::run_git(
+            self.workdir_or_dot(),
+            &["ls-remote", "--symref", &url, "HEAD"],
+            "git ls-remote",
+        )?;
+
+        if !output.status.success() {
+            bail!(
+                "git ls-remote on {url} failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('\t'))
+            .find(|(_, name)| *name == "HEAD")
+            .and_then(|(target, _)| target.strip_prefix("ref: refs/heads/"))
+            .map(str::to_owned))
+    }
+
     /// Sets the `origin` URL when the repository has no remote yet.
     pub fn ensure_origin(&self, url: &str) -> Result<()> {
         if self.inner.find_remote("origin").is_ok() {
@@ -1529,10 +1591,11 @@ impl Repo {
                             signals.nostr_remote = true;
                             if owner.is_none()
                                 && identifier.is_none()
-                                && let Some((key, id)) = Self::parse_nostr_url(&url)
+                                && let Some(parsed) = Self::parse_nostr_url(&url)
+                                && let Some(key) = parsed.owner.public_key()
                             {
                                 owner = Some(key);
-                                identifier = Some(id);
+                                identifier = Some(parsed.identifier);
                             }
                         }
 
@@ -1668,15 +1731,34 @@ impl Repo {
         Some((coordinate.public_key, identifier))
     }
 
-    /// Extracts owner and identifier from a `nostr://` URL.
-    fn parse_nostr_url(url: &str) -> Option<(PublicKey, String)> {
+    /// Parses a `nostr://` URL into its owner, announcement identifier and relay hints.
+    pub fn parse_nostr_url(url: &str) -> Option<NostrRepoUrl> {
         let rest = url.strip_prefix("nostr://")?;
 
         if rest.starts_with("naddr1") {
-            return Self::coordinate_from_naddr(rest);
+            let Nip19Coordinate { coordinate, relays } = Nip19Coordinate::from_bech32(rest).ok()?;
+            if coordinate.kind != Kind::GitRepoAnnouncement {
+                return None;
+            }
+
+            return Some(NostrRepoUrl {
+                owner: NostrOwner::PublicKey(coordinate.public_key),
+                identifier: Self::non_empty(coordinate.identifier)?,
+                relays,
+            });
         }
 
-        let rest = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+        // `nostr://git@<pubkey>/...` names the owner after the `@`.
+        let rest = rest
+            .rsplit_once('@')
+            .filter(|(_, after)| {
+                after
+                    .split('/')
+                    .next()
+                    .is_some_and(|first| PublicKey::parse(first).is_ok())
+            })
+            .map_or(rest, |(_, after)| after);
+
         let mut parts: Vec<&str> = rest.split('/').filter(|part| !part.is_empty()).collect();
 
         if parts
@@ -1686,14 +1768,45 @@ impl Repo {
             parts.remove(0);
         }
 
-        if parts.len() < 2 {
+        let [user, tail @ ..] = parts.as_slice() else {
             return None;
-        }
+        };
 
-        let owner = PublicKey::parse(parts[0]).ok()?;
-        let identifier = Self::non_empty(parts.last()?.trim_end_matches(".git"))?;
+        let owner = match PublicKey::parse(user) {
+            Ok(public_key) => NostrOwner::PublicKey(public_key),
+            Err(_) => NostrOwner::Nip05(Nip05Address::parse(user).ok()?),
+        };
 
-        Some((owner, identifier))
+        let identifier = Self::percent_decode(parts.last()?);
+        let identifier = Self::non_empty(identifier.trim_end_matches(".git"))?;
+
+        let relays = match tail {
+            [_identifier] => Vec::new(),
+            [hint, _identifier] => vec![Self::relay_hint(hint)?],
+            _ => return None,
+        };
+
+        Some(NostrRepoUrl {
+            owner,
+            identifier,
+            relays,
+        })
+    }
+
+    /// The relay a URL hint names, restoring an omitted `wss://` scheme.
+    fn relay_hint(hint: &str) -> Option<RelayUrl> {
+        let hint = Self::percent_decode(hint);
+        let url = if hint.contains("://") {
+            hint
+        } else {
+            format!("wss://{hint}")
+        };
+        RelayUrl::parse(&url).ok()
+    }
+
+    /// Decodes a percent-encoded URL segment.
+    fn percent_decode(segment: &str) -> String {
+        percent_decode_str(segment).decode_utf8_lossy().into_owned()
     }
 
     /// Returns `value` unless it is empty.

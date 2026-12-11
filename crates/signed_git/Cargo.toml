@@ -11,6 +11,7 @@ nostr.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+percent-encoding = "2"
 jiff.workspace = true
 gix-date = "0.19"
 diffy = "0.5"

@@ -42,7 +42,7 @@
 ## Ecosystem
 
 - [ ] Private repository support (GRASP-08, encrypted private relay lists).
-- [ ] Git remote helper so plain `git clone/push` with `nostr://` urls works outside the app.
+- [x] Git remote helper so plain `git clone/push` with `nostr://` urls works outside the app.
 
 ## Minor
 
