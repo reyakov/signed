@@ -28,8 +28,8 @@
 
 ## Push
 
-- [ ] Add a fast-forward check and a force option (nak refuses non-FF without `--force`), today it relies entirely on grasp CAS.
-- [ ] Allow NIP-34 maintainers to push, not just the owner.
+- [x] Add a fast-forward check and a force option (nak refuses non-FF without `--force`), today it relies entirely on grasp CAS.
+- [x] Allow NIP-34 maintainers to push, not just the owner.
 
 ## Contributor workflow
 

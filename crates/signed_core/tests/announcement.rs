@@ -329,3 +329,41 @@ fn fork_candidates_excludes_base_unrelated_and_unfetchable() {
     let ids: Vec<&str> = forks.iter().map(|a| a.id.as_str()).collect();
     assert_eq!(ids, vec!["u-fork"]);
 }
+
+#[test]
+fn can_push_and_push_authors_cover_owner_and_deduplicated_maintainers() {
+    let owner = keys().public_key();
+    let owner_hex = owner.to_hex();
+    let maintainer = PublicKey::from_hex(MAINTAINER_HEX).expect("valid pubkey");
+    let outsider = PublicKey::from_hex(OWNER_KEYS[1]).expect("valid pubkey");
+
+    let event = announcement_event(&[
+        &["d", "my-repo"],
+        &["maintainers", &owner_hex, MAINTAINER_HEX, MAINTAINER_HEX],
+    ]);
+    let announcement = Announcement::from_event(&event).expect("parses");
+
+    assert!(announcement.can_push(&owner));
+    assert!(announcement.can_push(&maintainer));
+    assert!(!announcement.can_push(&outsider));
+    assert_eq!(announcement.push_authors(), vec![owner, maintainer]);
+}
+
+#[test]
+fn can_push_and_push_authors_include_owner_for_subordinate_forks() {
+    let owner = keys().public_key();
+    let maintainer = PublicKey::from_hex(MAINTAINER_HEX).expect("valid pubkey");
+    let outsider = PublicKey::from_hex(OWNER_KEYS[2]).expect("valid pubkey");
+
+    let event = announcement_event(&[
+        &["d", "my-fork"],
+        &["u", "30617:abc:upstream|https://example.com/upstream.git"],
+        &["maintainers", MAINTAINER_HEX],
+    ]);
+    let announcement = Announcement::from_event(&event).expect("parses");
+
+    assert!(announcement.can_push(&owner));
+    assert!(announcement.can_push(&maintainer));
+    assert!(!announcement.can_push(&outsider));
+    assert_eq!(announcement.push_authors(), vec![owner, maintainer]);
+}

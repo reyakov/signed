@@ -1,6 +1,47 @@
+use std::fmt;
+
 use anyhow::{Error, anyhow};
 use nostr::prelude::Url;
 use nostr_sdk::prelude::*;
+use signed_git::RefRejection;
+
+/// One or more refs were rejected because updating them requires `--force`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NonFastForwardError {
+    pub rejections: Vec<RefRejection>,
+}
+
+impl fmt::Display for NonFastForwardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.rejections.as_slice() {
+            [RefRejection::NonFastForward { name, .. }] => {
+                write!(
+                    f,
+                    "non-fast-forward update rejected for {name}; use --force to override"
+                )
+            }
+            [RefRejection::TagExists { name, .. }] => {
+                write!(
+                    f,
+                    "tag {name} already exists on remote; use --force to overwrite"
+                )
+            }
+            rejections => {
+                let joined = rejections
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "non-fast-forward push rejected ({joined}); use --force to override"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for NonFastForwardError {}
 
 #[derive(Debug, Clone)]
 pub struct GraspServer {

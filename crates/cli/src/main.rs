@@ -68,6 +68,9 @@ struct PublishArgs {
 struct SyncArgs {
     /// Repository folder, the current directory when omitted.
     path: Option<PathBuf>,
+    /// Overwrite the remote branch even when it is not a fast-forward.
+    #[arg(short, long)]
+    force: bool,
     #[command(flatten)]
     signing: Signing,
 }
@@ -338,7 +341,7 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         .with_context(|| format!("cannot find the repository folder {}", path.display()))?;
     let addr = local_addr(&path, cx).await?;
 
-    let (announcement, head) = load_announcement(&backend, &addr, cx)
+    let (mut announcement, mut head) = load_announcement(&backend, &addr, cx)
         .await?
         .with_context(|| format!("no announcement of {addr} was found"))?;
 
@@ -350,8 +353,24 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     )
     .await?;
 
-    if addr.public_key() != user {
-        bail!("only the repository's owner can sync it");
+    if !announcement.can_push(&user) {
+        let client = cx.update(|cx| backend.read(cx).client());
+        let refresh_addr = addr.clone();
+        let relays = announcement.relays.clone();
+        if let Some((refreshed, refreshed_head)) = cx
+            .background_executor()
+            .spawn(
+                async move { Backend::refresh_announcement(&client, &refresh_addr, &relays).await },
+            )
+            .await?
+        {
+            announcement = refreshed;
+            head = refreshed_head;
+        }
+    }
+
+    if !announcement.can_push(&user) {
+        bail!("only the repository's owner or a maintainer can sync it");
     }
 
     let (branch, commit) = {
@@ -370,7 +389,7 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
 
     let outcome = backend
         .update(cx, |backend, cx| {
-            backend.push_checkout_commit(announcement, path, head, commit.clone(), cx)
+            backend.push_checkout_commit(announcement, path, head, commit.clone(), args.force, cx)
         })
         .await?;
 

@@ -271,7 +271,7 @@ impl TitlebarView {
             let repo_list = RepoListStore::global(cx).read(cx);
 
             user.as_ref()
-                .map(|user| repo_list.announcements_of(user))
+                .map(|user| repo_list.writable_announcements_of(user))
                 .unwrap_or_default()
         };
 
@@ -294,23 +294,21 @@ impl TitlebarView {
             self.local_repos = Arc::new(local_repos);
         }
 
-        #[cfg(not(target_arch = "wasm32"))]
         let mut profiles: Vec<PublicKey> = user.into_iter().collect();
-        #[cfg(target_arch = "wasm32")]
-        let profiles: Vec<PublicKey> = user.into_iter().collect();
+        for announcement in self.announcements.iter() {
+            if !profiles.contains(&announcement.owner) {
+                profiles.push(announcement.owner);
+            }
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
-        profiles.extend(
-            self.local_repos
-                .iter()
-                .filter_map(|entry| {
-                    entry
-                        .nip34
-                        .as_ref()
-                        .and_then(|binding| binding.owner)
-                        .filter(|owner| !profiles.contains(owner))
-                })
-                .collect::<Vec<PublicKey>>(),
-        );
+        for entry in self.local_repos.iter() {
+            if let Some(owner) = entry.nip34.as_ref().and_then(|binding| binding.owner)
+                && !profiles.contains(&owner)
+            {
+                profiles.push(owner);
+            }
+        }
 
         self.directory.update(cx, |directory, cx| {
             directory.track(profiles, cx);

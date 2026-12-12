@@ -24,7 +24,7 @@ pub use local_repos::{LocalReposStore, ResolvedLocalRepo};
 pub use nostr_sdk::prelude::Timestamp;
 #[cfg(not(target_arch = "wasm32"))]
 pub use push::grasp_clone_url;
-pub use push::{GraspServer, PushOutcome, stage_state_event};
+pub use push::{GraspServer, NonFastForwardError, PushOutcome, stage_state_event};
 pub use refresh::{RefreshGate, RefreshRequest};
 #[cfg(not(target_arch = "wasm32"))]
 pub use repo::CheckoutSyncStatus;

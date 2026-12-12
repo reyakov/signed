@@ -35,7 +35,7 @@ pub struct RepoListStore {
     pub announcements: Arc<Vec<Announcement>>,
     pub last_activity: Arc<HashMap<RepoAddr, Timestamp>>,
     pub counts: Arc<HashMap<RepoAddr, RepoActivityCounts>>,
-    state_synced_repos: HashSet<RepoAddr>,
+    state_synced_authors: HashMap<RepoAddr, HashSet<PublicKey>>,
     refresh: RefreshGate,
     _subscription: Subscription,
 }
@@ -56,7 +56,7 @@ impl RepoListStore {
         let subscription = cx.subscribe(&backend, |this, _backend, event, cx| {
             let relevant = match event {
                 BackendEvent::SignerChanged => {
-                    this.state_synced_repos.clear();
+                    this.state_synced_authors.clear();
                     true
                 }
                 BackendEvent::RepoUpdates(_) => true,
@@ -81,7 +81,7 @@ impl RepoListStore {
             announcements: Arc::new(Vec::new()),
             last_activity: Arc::new(HashMap::new()),
             counts: Arc::new(HashMap::new()),
-            state_synced_repos: HashSet::new(),
+            state_synced_authors: HashMap::new(),
             refresh: RefreshGate::default(),
             _subscription: subscription,
         }
@@ -91,6 +91,15 @@ impl RepoListStore {
         self.announcements
             .iter()
             .filter(|a| a.owner == *user)
+            .cloned()
+            .collect()
+    }
+
+    /// Repositories the user owns or is listed as a NIP-34 maintainer of.
+    pub fn writable_announcements_of(&self, user: &PublicKey) -> Vec<Announcement> {
+        self.announcements
+            .iter()
+            .filter(|a| a.can_push(user))
             .cloned()
             .collect()
     }
@@ -117,19 +126,31 @@ impl RepoListStore {
             return;
         };
 
-        let pending: Vec<(RepoAddr, Vec<RelayUrl>)> = self
+        let pending: Vec<(RepoAddr, Vec<RelayUrl>, Vec<PublicKey>)> = self
             .announcements
             .iter()
-            .filter(|announcement| announcement.owner == me && !announcement.relays.is_empty())
-            .map(|announcement| (announcement.addr(), announcement.relays.clone()))
-            .filter(|(addr, _)| !self.state_synced_repos.contains(addr))
+            .filter(|announcement| announcement.can_push(&me) && !announcement.relays.is_empty())
+            .filter_map(|announcement| {
+                let addr = announcement.addr();
+                let synced = self.state_synced_authors.get(&addr);
+                let new_authors: Vec<PublicKey> = announcement
+                    .push_authors()
+                    .into_iter()
+                    .filter(|author| synced.is_none_or(|seen| !seen.contains(author)))
+                    .collect();
+
+                (!new_authors.is_empty()).then(|| (addr, announcement.relays.clone(), new_authors))
+            })
             .collect();
 
-        for (addr, relays) in pending {
-            self.state_synced_repos.insert(addr.clone());
+        for (addr, relays, new_authors) in pending {
+            self.state_synced_authors
+                .entry(addr.clone())
+                .or_default()
+                .extend(new_authors.iter().copied());
 
             backend.update(cx, |backend, cx| {
-                backend.connect_repo_relays(relays, vec![addr.state_filter()], cx);
+                backend.connect_repo_relays(relays, vec![addr.state_filter_for(new_authors)], cx);
             });
         }
     }
@@ -186,6 +207,17 @@ impl RepoListStore {
                 .map(|a| (a.addr(), a.created_at))
                 .collect();
 
+            let mut state_repos: HashMap<(&str, PublicKey), Vec<RepoAddr>> = HashMap::new();
+            for announcement in &announcements {
+                let addr = announcement.addr();
+                for author in announcement.push_authors() {
+                    state_repos
+                        .entry((announcement.id.as_str(), author))
+                        .or_default()
+                        .push(addr.clone());
+                }
+            }
+
             let state_filter = Filter::new().kind(Kind::RepoState);
             for event in client.database().query(state_filter).await? {
                 if deletions.is_deleted(&event) {
@@ -194,11 +226,14 @@ impl RepoListStore {
                 let Some(id) = event.tags.identifier() else {
                     continue;
                 };
-                let addr = RepoAddr::new(event.pubkey, id);
-                let Some(entry) = last_activity.get_mut(&addr) else {
+                let Some(addrs) = state_repos.get(&(id.as_str(), event.pubkey)) else {
                     continue;
                 };
-                *entry = (*entry).max(event.created_at);
+                for addr in addrs {
+                    if let Some(entry) = last_activity.get_mut(addr) {
+                        *entry = (*entry).max(event.created_at);
+                    }
+                }
             }
 
             // Older repos fall back to their announcement or state timestamps.

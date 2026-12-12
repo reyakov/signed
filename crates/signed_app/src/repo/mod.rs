@@ -8,12 +8,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use anyhow::Error;
-use gpui::StyleRefinement;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, div, px,
+    StyleRefinement, Styled as _, Subscription, Task, WeakEntity, Window, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{PathPromptOptions, SystemNotification};
@@ -29,10 +28,9 @@ use signed_git::Repo;
 use signed_git::{FileCommit, GitCache};
 #[cfg(not(target_arch = "wasm32"))]
 use signed_state::BackendEvent;
-use signed_state::{Backend, RepoListStore, RepoStore};
+use signed_state::{Backend, RefreshGate, RefreshRequest, RepoListStore, RepoStore};
 #[cfg(not(target_arch = "wasm32"))]
 use signed_state::{CheckoutsStore, LocalReposStore, Nip34Binding, Nip34Kind, PushStepStatus};
-use signed_state::{RefreshGate, RefreshRequest};
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
 use ui::badge::Badge;
@@ -63,8 +61,7 @@ mod terminal;
 
 use about::RepoAboutView;
 use files::{OpenCommitHandler, RepoFilesView};
-use helpers::clone_group;
-use helpers::{CommitTree, RepoData};
+use helpers::{CommitTree, RepoData, clone_group};
 use history::RepoHistoryView;
 use refs::RefSwitcher;
 #[cfg(not(target_arch = "wasm32"))]
@@ -77,8 +74,9 @@ use crate::pull_requests::PullRequestsView;
 use crate::repo::dialogs::DeleteRepositoryDialog;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::repo::dialogs::init::InitRepoDialog;
-use crate::shared::labels::ShortIdExt as _;
-use crate::shared::labels::{AnnouncementExt, AnnouncementsExt as _, RepoStoreExt as _};
+use crate::shared::labels::{
+    AnnouncementExt, AnnouncementsExt as _, RepoStoreExt as _, ShortIdExt as _,
+};
 use crate::shared::log_dropped;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -460,12 +458,13 @@ impl RepoDetailView {
         if store.addr().is_none() {
             return displayed.to_path_buf();
         }
-        let owned = Backend::global(cx)
+
+        let can_push = Backend::global(cx)
             .read(cx)
             .current_user()
-            .is_some_and(|user| store.is_author(&user));
+            .is_some_and(|user| store.can_push(&user));
 
-        if !owned {
+        if !can_push {
             return displayed.to_path_buf();
         }
 
@@ -473,7 +472,9 @@ impl RepoDetailView {
         statuses
             .iter()
             .find(|checkout| {
-                checkout.status.head.is_some() && !checkout.status.ahead_commits.is_empty()
+                checkout.status.head.is_some()
+                    && (!checkout.status.ahead_commits.is_empty()
+                        || checkout.status.diverged_head.is_some())
             })
             .map(|checkout| checkout.path.clone())
             .unwrap_or_else(|| displayed.to_path_buf())
@@ -498,18 +499,22 @@ impl RepoDetailView {
         let backend = Backend::global(cx);
         let checkout = self.history.read(cx).worktree().map(Path::to_path_buf);
 
-        let is_owner = backend
+        let can_push = backend
             .read(cx)
             .current_user()
-            .is_some_and(|user| self.store.read(cx).is_author(&user));
-        let ahead = if is_owner {
-            self.store.read(cx).ahead_commits(checkout.as_deref())
+            .is_some_and(|user| self.store.read(cx).can_push(&user));
+        let (ahead, diverged) = if can_push {
+            let store = self.store.read(cx);
+            (
+                store.ahead_commits(checkout.as_deref()),
+                store.diverged_heads(checkout.as_deref()),
+            )
         } else {
-            HashMap::new()
+            (HashMap::new(), HashMap::new())
         };
 
         self.history.update(cx, |history, cx| {
-            history.set_ahead(ahead, cx);
+            history.set_sync_targets(ahead, diverged, cx);
         });
     }
 
@@ -1423,10 +1428,27 @@ impl RepoDetailView {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn sync_checkout_commit(
+    pub(super) fn confirm_force_sync(
+        &mut self,
+        path: PathBuf,
+        branch: SharedString,
+        commit: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.store.read(cx).pushing {
+            return;
+        }
+
+        let dialog = dialogs::ForceSyncDialog::new(cx.weak_entity(), path, branch, commit, cx);
+        cx.open_dialog(dialog);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn sync_checkout_commit(
         &mut self,
         path: PathBuf,
         commit: String,
+        force: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1457,7 +1479,7 @@ impl RepoDetailView {
         cx.notify();
 
         let push = store.update(cx, |store, cx| {
-            store.push_checkout_commit(path, commit.clone(), cx)
+            store.push_checkout_commit(path.clone(), commit.clone(), force, cx)
         });
 
         let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
@@ -1492,7 +1514,16 @@ impl RepoDetailView {
                             store.last_error = None;
                         });
 
-                        let dialog = dialogs::SyncErrorDialog::new(format!("{error:#}").into(), cx);
+                        let force_retry = (!force
+                            && error
+                                .downcast_ref::<signed_state::NonFastForwardError>()
+                                .is_some())
+                        .then(|| (cx.weak_entity(), path.clone(), commit.clone()));
+                        let dialog = dialogs::SyncErrorDialog::new(
+                            format!("{error:#}").into(),
+                            force_retry,
+                            cx,
+                        );
                         cx.open_dialog(dialog);
                     }
                 }
@@ -1967,6 +1998,10 @@ impl RepoDetailView {
                                 let current_user = backend.read(cx).current_user();
                                 let owner = current_user == Some(announcement_for_menu.owner);
 
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let can_push = current_user
+                                    .is_some_and(|user| announcement_for_menu.can_push(&user));
+
                                 let mut items = vec![MenuItem::new("About").handler({
                                     let weak = weak_menu_items.clone();
 
@@ -1979,36 +2014,32 @@ impl RepoDetailView {
                                     }
                                 })];
 
-                                if owner {
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    {
-                                        items.push(MenuItem::new("Republish").handler({
-                                            let weak = weak_menu_items.clone();
-                                            move |window, cx| {
-                                                if let Err(error) = weak.update(cx, |this, cx| {
-                                                    this.push_repository(window, cx);
-                                                }) {
-                                                    log::warn!("failed to republish: {error}");
-                                                }
+                                #[cfg(not(target_arch = "wasm32"))]
+                                if can_push {
+                                    items.push(MenuItem::new("Republish").handler({
+                                        let weak = weak_menu_items.clone();
+                                        move |window, cx| {
+                                            if let Err(error) = weak.update(cx, |this, cx| {
+                                                this.push_repository(window, cx);
+                                            }) {
+                                                log::warn!("failed to republish: {error}");
                                             }
-                                        }));
-                                        items.push(MenuItem::new("Reset remote to local").handler(
-                                            {
-                                                let weak = weak_menu_items.clone();
-                                                move |window, cx| {
-                                                    if let Err(error) =
-                                                        weak.update(cx, |this, cx| {
-                                                            this.reset_remote(window, cx);
-                                                        })
-                                                    {
-                                                        log::warn!(
-                                                            "failed to reset remote: {error}"
-                                                        );
-                                                    }
-                                                }
-                                            },
-                                        ));
-                                    }
+                                        }
+                                    }));
+
+                                    items.push(MenuItem::new("Reset remote to local").handler({
+                                        let weak = weak_menu_items.clone();
+                                        move |window, cx| {
+                                            if let Err(error) = weak.update(cx, |this, cx| {
+                                                this.reset_remote(window, cx);
+                                            }) {
+                                                log::warn!("failed to reset remote: {error}");
+                                            }
+                                        }
+                                    }));
+                                }
+
+                                if owner {
                                     items.push(MenuItem::separator());
                                     items.push(MenuItem::new("Delete").destructive(true).handler(
                                         {

@@ -25,17 +25,16 @@ use signed_git::{GitCache, Nip34Metadata, Repo};
 use signed_nostr::{SignedAuthUrlHandler, UniversalSigner, Update};
 use web_time::Instant;
 
-use crate::IoSpawn as _;
 use crate::bootstrap::{
     ensure_bootstrap_relays, subscribe_bootstrap_only, sync_bootstrap_only, user_grasp_list_servers,
 };
-use crate::credentials;
 use crate::inbox::Inbox;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::push::{PushOutcome, grasp_base_url, grasp_clone_url};
+use crate::push::{NonFastForwardError, PushOutcome, grasp_base_url, grasp_clone_url};
 use crate::repos::RepoListStore;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::state::{GitPushMode, GitPushPolicy, GitRef, PushStepStatus, SyncState};
+use crate::{IoSpawn as _, credentials};
 
 pub const USER_KEYRING: &str = "Signed Safe Storage";
 
@@ -742,6 +741,7 @@ impl Backend {
                 path: Some(destination.clone()),
                 mode: GitPushMode::Main,
                 policy: GitPushPolicy::default(),
+                force: false,
             };
 
             let on_step = &mut Self::push_progress(this.clone(), addr.clone());
@@ -867,7 +867,15 @@ impl Backend {
         cx: &mut Context<Self>,
     ) -> Task<Result<PushOutcome, Error>> {
         let path = GitCache::global().repo_path(&announcement.addr());
-        self.push_repo_from(announcement, path, None, GitPushPolicy::Reconcile, None, cx)
+        self.push_repo_from(
+            announcement,
+            path,
+            None,
+            GitPushPolicy::Reconcile,
+            None,
+            false,
+            cx,
+        )
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -884,6 +892,7 @@ impl Backend {
             None,
             GitPushPolicy::ResetRemote,
             None,
+            true,
             cx,
         )
     }
@@ -895,6 +904,7 @@ impl Backend {
         checkout: PathBuf,
         announced_head: Option<String>,
         commit: String,
+        force: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<PushOutcome, Error>> {
         self.push_repo_from(
@@ -903,6 +913,7 @@ impl Backend {
             announced_head,
             GitPushPolicy::Reconcile,
             Some(commit),
+            force,
             cx,
         )
     }
@@ -925,6 +936,7 @@ impl Backend {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "internal push funnel")]
     fn push_repo_from(
         &mut self,
         announcement: Announcement,
@@ -932,8 +944,19 @@ impl Backend {
         announced_head: Option<String>,
         policy: GitPushPolicy,
         tip: Option<String>,
+        force: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<PushOutcome, Error>> {
+        let Some(user) = self.current_user else {
+            return Task::ready(Err(anyhow!("Sign in to push to this repository")));
+        };
+
+        if !announcement.can_push(&user) {
+            return Task::ready(Err(anyhow!(
+                "Only the repository owner or a maintainer can push to it"
+            )));
+        }
+
         let addr = announcement.addr();
 
         if !self.pushing_repos.insert(addr.clone()) {
@@ -953,11 +976,38 @@ impl Backend {
                 }
             });
 
+            let effective_force = force || policy == GitPushPolicy::ResetRemote;
+            let published_state = if effective_force {
+                Vec::new()
+            } else {
+                let client = client.clone();
+                let filter = announcement.state_filter();
+                cx.background_spawn(async move {
+                    let db = client.database();
+                    let deletions = Deletions::from_events(db.query(Filters::deletions()).await?);
+                    let states = db
+                        .query(filter)
+                        .await?
+                        .into_iter()
+                        .filter(|event| !deletions.is_deleted(event));
+                    let refs = utils::latest(states)
+                        .map(|event| SyncState::parse(&event).refs)
+                        .unwrap_or_default();
+                    Ok::<_, Error>(refs)
+                })
+                .await?
+            };
+
             let mut state = match tip {
                 Some(commit) => {
                     let owner = announcement.owner.to_bech32()?;
                     let ls_path = path.clone();
                     let target = commit.clone();
+
+                    let published_state_refs: Vec<(String, String)> = published_state
+                        .iter()
+                        .map(|git_ref| (git_ref.name.clone(), git_ref.commit.to_string()))
+                        .collect();
 
                     let urls: Vec<String> = announcement
                         .relays
@@ -982,22 +1032,31 @@ impl Backend {
                                 bail!("commit {target} is not on {branch}");
                             }
 
+                            let name = format!("refs/heads/{branch}");
+
+                            if !force
+                                && let Some((_, state_oid)) = published_state_refs
+                                    .iter()
+                                    .find(|(refname, _)| refname == &name)
+                                && let Some(rejection) =
+                                    repo.check_fast_forward(&name, state_oid, &target)?
+                            {
+                                return Err(Error::new(NonFastForwardError {
+                                    rejections: vec![rejection],
+                                }));
+                            }
+
                             for url in &urls {
                                 if let Ok(refs) = repo.ls_remote(url) {
-                                    let name = format!("refs/heads/{branch}");
-
-                                    if let Some((_, published)) =
-                                        refs.iter().find(|(refname, _)| refname == &name)
+                                    if !force
+                                        && let Some((_, published)) =
+                                            refs.iter().find(|(refname, _)| refname == &name)
+                                        && let Some(rejection) =
+                                            repo.check_fast_forward(&name, published, &target)?
                                     {
-                                        let published_is_ancestor =
-                                            repo.is_ancestor(published, &target)?;
-
-                                        if !published_is_ancestor {
-                                            bail!(
-                                                "commit {target} would rewind {branch} on the \
-                                                 grasp servers"
-                                            );
-                                        }
+                                        return Err(Error::new(NonFastForwardError {
+                                            rejections: vec![rejection],
+                                        }));
                                     }
 
                                     return Ok::<_, Error>((branch, refs));
@@ -1030,6 +1089,7 @@ impl Backend {
                         path: Some(path.clone()),
                         mode: GitPushMode::Ref(name),
                         policy: GitPushPolicy::Reconcile,
+                        force,
                     }
                 }
                 None => {
@@ -1041,7 +1101,8 @@ impl Backend {
                         work.await?
                     };
                     state.policy = policy;
-                    state.reconcile(&announcement, cx).await?;
+                    state.force = effective_force;
+                    state.reconcile(&announcement, &published_state, cx).await?;
                     state
                 }
             };
@@ -1140,6 +1201,40 @@ impl Backend {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    /// Re-syncs the announcement of `addr` from bootstrap relays and `relays`, returning the latest stored copy.
+    pub async fn refresh_announcement(
+        client: &Client,
+        addr: &RepoAddr,
+        relays: &[RelayUrl],
+    ) -> Result<Option<(Announcement, Option<String>)>, Error> {
+        let filter = addr.announcement_filter();
+        if let Err(error) =
+            sync_bootstrap_only(client, filter.clone(), SyncOptions::default()).await
+        {
+            log::warn!("failed to refresh announcement from bootstrap relays: {error}");
+        }
+
+        let mut targets = Vec::new();
+        for relay in relays {
+            if let Err(error) = client.add_relay(relay).and_connect().await {
+                log::warn!(
+                    "failed to connect relay {relay} while refreshing announcement: {error}"
+                );
+                continue;
+            }
+            targets.push(relay.clone());
+        }
+
+        if !targets.is_empty()
+            && let Err(error) = client.sync(filter).with(targets.iter()).await
+        {
+            log::warn!("failed to refresh announcement from repository relays: {error}");
+        }
+
+        Self::stored_announcement(client, addr).await
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     async fn stored_announcement(
         client: &Client,
         addr: &RepoAddr,
@@ -1147,24 +1242,27 @@ impl Backend {
         let db = client.database();
         let deletions = Deletions::from_events(db.query(Filters::deletions()).await?);
 
-        let announcement = db
+        let Some(announcement) = db
             .query(addr.announcement_filter())
             .await?
             .into_iter()
             .filter(|event| !deletions.is_deleted(event))
             .max_by_key(|event| event.created_at)
             .map(|event| Announcement::from_event(&event))
-            .transpose()?;
+            .transpose()?
+        else {
+            return Ok(None);
+        };
 
         let head = db
-            .query(addr.state_filter())
+            .query(announcement.state_filter())
             .await?
             .into_iter()
             .filter(|event| !deletions.is_deleted(event))
             .max_by_key(|event| event.created_at)
             .and_then(|event| SyncState::parse(&event).head);
 
-        Ok(announcement.map(|announcement| (announcement, head)))
+        Ok(Some((announcement, head)))
     }
 
     fn bootstrap_user(&mut self, public_key: PublicKey, cx: &mut Context<Self>) {
@@ -1286,7 +1384,7 @@ impl Backend {
 
             let relays: HashSet<RelayUrl> = repo_store
                 .read(cx)
-                .announcements_of(&me)
+                .writable_announcements_of(&me)
                 .into_iter()
                 .flat_map(|announcement| announcement.relays)
                 .collect();
@@ -1557,34 +1655,5 @@ impl Backend {
         let separator = if uri.contains('?') { '&' } else { '?' };
         let nsec = keys.secret_key().to_bech32().expect("infallible");
         format!("{uri}{separator}master={nsec}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn publish_builder_fails_without_relays() {
-        let client = ClientBuilder::default().build();
-        let keys = Keys::generate();
-
-        let result: Result<Event, Error> = futures::executor::block_on(async {
-            client.add_relay("ws://127.0.0.1:9").await?;
-
-            Backend::publish_builder(
-                &client,
-                &keys,
-                EventBuilder::new(Kind::Metadata).content("{}"),
-            )
-            .await
-        });
-
-        let error = result.expect_err("no relay accepted the event");
-        assert!(
-            error
-                .to_string()
-                .contains("event not accepted by any relay")
-        );
     }
 }

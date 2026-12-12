@@ -59,6 +59,9 @@ pub struct RepoHistoryView {
     /// Commit ids that exist in a local checkout but not on Nostr.
     #[cfg(not(target_arch = "wasm32"))]
     ahead: Arc<HashMap<String, PathBuf>>,
+    /// Diverged HEAD commit ids requiring a force push, mapped to `(checkout path, branch name)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    diverged: Arc<HashMap<String, (PathBuf, String)>>,
     /// The last load failure, shown instead of the empty list.
     error: Option<SharedString>,
     scroll_handle: UniformListScrollHandle,
@@ -83,6 +86,8 @@ impl RepoHistoryView {
             rows: Arc::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
             ahead: Arc::new(HashMap::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            diverged: Arc::new(HashMap::new()),
             error: None,
             scroll_handle: UniformListScrollHandle::new(),
             load_task: None,
@@ -94,10 +99,17 @@ impl RepoHistoryView {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_ahead(&mut self, ahead: HashMap<String, PathBuf>, cx: &mut Context<Self>) {
-        let next = Arc::new(ahead);
-        if *self.ahead != *next {
-            self.ahead = next;
+    pub fn set_sync_targets(
+        &mut self,
+        ahead: HashMap<String, PathBuf>,
+        diverged: HashMap<String, (PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        let next_ahead = Arc::new(ahead);
+        let next_diverged = Arc::new(diverged);
+        if *self.ahead != *next_ahead || *self.diverged != *next_diverged {
+            self.ahead = next_ahead;
+            self.diverged = next_diverged;
             cx.notify();
         }
     }
@@ -288,13 +300,15 @@ impl Render for RepoHistoryView {
         let browse_commit = Rc::new(cx.processor(|this, commit_id: SharedString, window, cx| {
             this.browse_commit(&commit_id, window, cx);
         }));
+
         #[cfg(not(target_arch = "wasm32"))]
         let detail = self.detail.clone();
-
         #[cfg(not(target_arch = "wasm32"))]
         let pushing = self.store.read(cx).pushing;
         #[cfg(not(target_arch = "wasm32"))]
         let ahead = Arc::clone(&self.ahead);
+        #[cfg(not(target_arch = "wasm32"))]
+        let diverged = Arc::clone(&self.diverged);
 
         v_flex()
             .relative()
@@ -323,6 +337,22 @@ impl Render for RepoHistoryView {
                                     let ahead = ahead
                                         .get(commit.id.as_str())
                                         .map(|path| (commit.id.to_string(), path.clone()));
+
+                                    #[cfg(not(target_arch = "wasm32"))]
+                                    let diverged = ahead
+                                        .is_none()
+                                        .then(|| {
+                                            diverged.get(commit.id.as_str()).map(
+                                                |(path, branch)| {
+                                                    (
+                                                        commit.id.to_string(),
+                                                        path.clone(),
+                                                        branch.clone(),
+                                                    )
+                                                },
+                                            )
+                                        })
+                                        .flatten();
 
                                     let row = h_flex()
                                         .id(row_id.clone())
@@ -393,37 +423,77 @@ impl Render for RepoHistoryView {
                                         );
 
                                     #[cfg(not(target_arch = "wasm32"))]
-                                    let row = row.when_some(ahead, |row, (ahead_id, path)| {
-                                        let path = path.clone();
-                                        let target = ahead_id.clone();
-                                        let detail = detail.clone();
-                                        let tooltip = SharedString::from(format!(
-                                            "Sync up to {}",
-                                            commit.short
-                                        ));
+                                    let row = row
+                                        .when_some(ahead, |row, (ahead_id, path)| {
+                                            let path = path.clone();
+                                            let target = ahead_id.clone();
+                                            let detail = detail.clone();
+                                            let tooltip = SharedString::from(format!(
+                                                "Sync up to {}",
+                                                commit.short
+                                            ));
 
-                                        row.child(
-                                            Button::new(("sync-commit", ix))
-                                                .label("Sync")
-                                                .icon(Icon::named(IconRole::ArrowUp))
-                                                .variant(ButtonVariant::Secondary)
-                                                .small()
-                                                .loading(pushing)
-                                                .disabled(pushing)
-                                                .tooltip(Tooltip::text(tooltip))
-                                                .on_click(move |_, window, cx| {
-                                                    cx.stop_propagation();
-                                                    log_dropped(detail.update(cx, |this, cx| {
-                                                        this.sync_checkout_commit(
-                                                            path.clone(),
-                                                            target.clone(),
-                                                            window,
+                                            row.child(
+                                                Button::new(("sync-commit", ix))
+                                                    .label("Sync")
+                                                    .icon(Icon::named(IconRole::ArrowUp))
+                                                    .variant(ButtonVariant::Secondary)
+                                                    .small()
+                                                    .loading(pushing)
+                                                    .disabled(pushing)
+                                                    .tooltip(Tooltip::text(tooltip))
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        log_dropped(detail.update(
                                                             cx,
-                                                        );
-                                                    }));
-                                                }),
-                                        )
-                                    });
+                                                            |this, cx| {
+                                                                this.sync_checkout_commit(
+                                                                    path.clone(),
+                                                                    target.clone(),
+                                                                    false,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ));
+                                                    }),
+                                            )
+                                        })
+                                        .when_some(diverged, |row, (diverged_id, path, branch)| {
+                                            let path = path.clone();
+                                            let target = diverged_id.clone();
+                                            let branch = SharedString::from(branch);
+                                            let detail = detail.clone();
+                                            let tooltip = SharedString::from(format!(
+                                                "Force sync {branch} to {} (non-fast-forward)",
+                                                commit.short
+                                            ));
+
+                                            row.child(
+                                                Button::new(("force-sync-commit", ix))
+                                                    .label("Force sync")
+                                                    .icon(Icon::named(IconRole::ArrowUp))
+                                                    .variant(ButtonVariant::Destructive)
+                                                    .small()
+                                                    .loading(pushing)
+                                                    .disabled(pushing)
+                                                    .tooltip(Tooltip::text(tooltip))
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        log_dropped(detail.update(
+                                                            cx,
+                                                            |this, cx| {
+                                                                this.confirm_force_sync(
+                                                                    path.clone(),
+                                                                    branch.clone(),
+                                                                    target.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ));
+                                                    }),
+                                            )
+                                        });
 
                                     row.on_click(move |_, window, cx| {
                                         open_commit(row_id.clone(), window, cx);

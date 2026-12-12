@@ -1,4 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
+use std::collections::HashSet;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -14,17 +16,13 @@ use nostr_sdk::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use signed_core::Announcement;
 #[cfg(not(target_arch = "wasm32"))]
-use signed_git::Repo;
+use signed_git::{RefRejection, Repo};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::Backend;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::push::GraspServer;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::push::PushOutcome;
 use crate::push::grasp_base_url;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::push::stage_state_event;
+use crate::push::{GraspServer, NonFastForwardError, PushOutcome, stage_state_event};
 
 /// How much to push to the grasp servers.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -115,6 +113,7 @@ pub struct SyncState {
     pub path: Option<PathBuf>,
     pub mode: GitPushMode,
     pub policy: GitPushPolicy,
+    pub force: bool,
 }
 
 impl SyncState {
@@ -164,6 +163,7 @@ impl SyncState {
             path: None,
             mode: GitPushMode::default(),
             policy: GitPushPolicy::default(),
+            force: false,
         }
     }
 
@@ -185,6 +185,7 @@ impl SyncState {
             path: Some(path.to_path_buf()),
             mode: GitPushMode::default(),
             policy: GitPushPolicy::default(),
+            force: false,
         })
     }
 
@@ -193,6 +194,7 @@ impl SyncState {
     pub async fn reconcile(
         &mut self,
         announcement: &Announcement,
+        published_state: &[GitRef],
         cx: &mut AsyncApp,
     ) -> Result<(), Error> {
         if self.policy == GitPushPolicy::ResetRemote || self.refs.is_empty() {
@@ -215,88 +217,130 @@ impl SyncState {
             .map(|url| url.to_string())
             .collect();
 
+        let published_state: Vec<(String, String)> = published_state
+            .iter()
+            .map(|git_ref| (git_ref.name.clone(), git_ref.commit.to_string()))
+            .collect();
+
+        let force = self.force;
         let snapshot_path = path.clone();
 
         let missing = cx
             .background_spawn(async move {
-                let repo = Repo::open(&path)?;
-
-                // Refs the servers advertise that the local repository lacks
-                let mut missing: Vec<(String, Vec<String>)> = Vec::new();
-                // Diverged server tips that exist only on the servers
-                let mut backups: Vec<(String, String, Vec<String>)> = Vec::new();
-
-                for url in &urls {
-                    let Ok(remote_refs) = repo.ls_remote(url) else {
-                        continue;
-                    };
-
-                    for (name, oid) in remote_refs {
-                        let Some((_, local_oid)) =
-                            local.iter().find(|(local_name, _)| local_name == &name)
-                        else {
-                            match missing.iter_mut().find(|(known, _)| known == &name) {
-                                Some((_, sources)) => sources.push(url.clone()),
-                                None => missing.push((name, vec![url.clone()])),
-                            }
-                            continue;
-                        };
-
-                        if local_oid == &oid {
-                            continue;
-                        }
-
-                        if repo.merge_base(local_oid, &oid).is_err() {
-                            match backups.iter_mut().find(|(known, _, _)| known == &name) {
-                                Some((_, _, sources)) => sources.push(url.clone()),
-                                None => {
-                                    backups.push((name.clone(), oid.clone(), vec![url.clone()]))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let mut failures = Vec::new();
-
-                for (name, sources) in &missing {
-                    let refspec = format!("+{name}:{name}");
-                    if let Err(error) = repo.fetch_refs(sources, &refspec) {
-                        log::warn!("failed to fetch {name} from grasp servers: {error}");
-                        failures.push(name.clone());
-                    }
-                }
-
-                for (name, oid, sources) in &backups {
-                    let refspec = format!("+{name}:refs/nostr/backup/{oid}");
-                    if let Err(error) = repo.fetch_refs(sources, &refspec) {
-                        log::warn!("failed to back up {name} from grasp servers: {error}");
-                    }
-                }
-
-                match failures.is_empty() {
-                    true => Ok(missing
-                        .into_iter()
-                        .map(|(name, _)| name)
-                        .collect::<Vec<_>>()),
-                    false => bail!(
-                        "could not fetch {} from any grasp server",
-                        failures.join(", ")
-                    ),
-                }
+                Self::reconcile_refs(&path, &local, &urls, &published_state, force)
             })
             .await?;
 
         if !missing.is_empty() {
-            let (mode, policy) = (self.mode.clone(), self.policy);
+            let (mode, policy, force) = (self.mode.clone(), self.policy, self.force);
             *self = cx
                 .background_spawn(async move { Self::from_repo(&snapshot_path) })
                 .await?;
             self.mode = mode;
             self.policy = policy;
+            self.force = force;
         }
 
         Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reconcile_refs(
+        path: &Path,
+        local: &[(String, String)],
+        urls: &[String],
+        published_state: &[(String, String)],
+        force: bool,
+    ) -> Result<Vec<String>, Error> {
+        let repo = Repo::open(path)?;
+
+        // Refs the servers advertise that the local repository lacks
+        let mut missing: Vec<(String, Vec<String>)> = Vec::new();
+        // Diverged server tips that exist only on the servers
+        let mut backups: Vec<(String, String, Vec<String>)> = Vec::new();
+        let mut rejections: Vec<RefRejection> = Vec::new();
+        let mut rejected_names: HashSet<String> = HashSet::new();
+
+        if !force {
+            for (name, state_oid) in published_state {
+                let Some((_, local_oid)) = local.iter().find(|(local_name, _)| local_name == name)
+                else {
+                    continue;
+                };
+
+                if let Some(rejection) = repo.check_fast_forward(name, state_oid, local_oid)?
+                    && rejected_names.insert(name.clone())
+                {
+                    rejections.push(rejection);
+                }
+            }
+        }
+
+        for url in urls {
+            let Ok(remote_refs) = repo.ls_remote(url) else {
+                continue;
+            };
+
+            for (name, oid) in remote_refs {
+                let Some((_, local_oid)) = local.iter().find(|(local_name, _)| local_name == &name)
+                else {
+                    match missing.iter_mut().find(|(known, _)| known == &name) {
+                        Some((_, sources)) => sources.push(url.clone()),
+                        None => missing.push((name, vec![url.clone()])),
+                    }
+                    continue;
+                };
+
+                if local_oid == &oid {
+                    continue;
+                }
+
+                if !force {
+                    if let Some(rejection) = repo.check_fast_forward(&name, &oid, local_oid)?
+                        && rejected_names.insert(name.clone())
+                    {
+                        rejections.push(rejection);
+                    }
+                } else if repo.merge_base(local_oid, &oid).is_err() {
+                    match backups.iter_mut().find(|(known, _, _)| known == &name) {
+                        Some((_, _, sources)) => sources.push(url.clone()),
+                        None => backups.push((name.clone(), oid.clone(), vec![url.clone()])),
+                    }
+                }
+            }
+        }
+
+        if !rejections.is_empty() {
+            return Err(Error::new(NonFastForwardError { rejections }));
+        }
+
+        let mut failures = Vec::new();
+
+        for (name, sources) in &missing {
+            let refspec = format!("+{name}:{name}");
+            if let Err(error) = repo.fetch_refs(sources, &refspec) {
+                log::warn!("failed to fetch {name} from grasp servers: {error}");
+                failures.push(name.clone());
+            }
+        }
+
+        for (name, oid, sources) in &backups {
+            let refspec = format!("+{name}:refs/nostr/backup/{oid}");
+            if let Err(error) = repo.fetch_refs(sources, &refspec) {
+                log::warn!("failed to back up {name} from grasp servers: {error}");
+            }
+        }
+
+        match failures.is_empty() {
+            true => Ok(missing
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>()),
+            false => bail!(
+                "could not fetch {} from any grasp server",
+                failures.join(", ")
+            ),
+        }
     }
 
     /// State event for these refs; the caller signs it.
@@ -330,6 +374,7 @@ impl SyncState {
         let mut outcome = PushOutcome::default();
 
         let policy = self.policy;
+        let force = self.force || policy == GitPushPolicy::ResetRemote;
         let mode = self.mode.clone();
         let refs = self.refs.clone();
 
@@ -379,21 +424,33 @@ impl SyncState {
 
                 async move {
                     let repo = Repo::open(&path)?;
+                    let prefix = if force { "+" } else { "" };
 
                     match mode {
-                        GitPushMode::Main => repo.push_main(&base, &owner, &repo_id),
+                        GitPushMode::Main => {
+                            if force {
+                                repo.push_refspecs(
+                                    &base,
+                                    &owner,
+                                    &repo_id,
+                                    &["+refs/heads/main:refs/heads/main"],
+                                )
+                            } else {
+                                repo.push_main(&base, &owner, &repo_id)
+                            }
+                        }
                         GitPushMode::Ref(name) => {
                             let Some(git_ref) = refs.iter().find(|git_ref| git_ref.name == name)
                             else {
                                 return Err(anyhow!("ref {name} is not declared for this push"));
                             };
-                            let refspec = format!("+{}:{}", git_ref.commit, name);
+                            let refspec = format!("{prefix}{}:{}", git_ref.commit, name);
                             repo.push_refspecs(&base, &owner, &repo_id, &[refspec.as_str()])
                         }
                         GitPushMode::All => {
                             let mut refspecs = vec![
-                                "+refs/heads/*:refs/heads/*".to_owned(),
-                                "+refs/tags/*:refs/tags/*".to_owned(),
+                                format!("{prefix}refs/heads/*:refs/heads/*"),
+                                format!("{prefix}refs/tags/*:refs/tags/*"),
                             ];
 
                             if policy == GitPushPolicy::ResetRemote {

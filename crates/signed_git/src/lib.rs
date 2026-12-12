@@ -23,7 +23,7 @@ pub use patch::PatchParser;
 pub use repo::{NostrOwner, NostrRepoUrl, Repo, RepoRefState};
 #[cfg(not(target_arch = "wasm32"))]
 pub use scan::LocalRepo;
-pub use sync::RepoSyncStatus;
+pub use sync::{RefRejection, RepoSyncStatus};
 #[cfg(target_arch = "wasm32")]
 pub use web::WebRepo;
 pub use worktree::WorktreeSnapshot;

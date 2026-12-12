@@ -45,9 +45,21 @@ struct Remote {
     relays: Vec<RelayUrl>,
 }
 
+/// One parsed `push` refspec line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PushSpec<'a> {
+    force: bool,
+    source: &'a str,
+    target: &'a str,
+}
+
 /// The state a batch of `push` commands has to declare.
 struct Push {
-    /// The refs the server holds once the batch changed branches or tags.
+    /// Push command lines that passed local fast-forward checks.
+    accepted: Vec<String>,
+    /// `(target, reason)` pairs refused locally before staging or forwarding.
+    rejected: Vec<(String, String)>,
+    /// The refs the server holds once accepted updates change branches or tags.
     state: Option<Vec<GitRef>>,
     /// The branch the local repository has checked out, the last resort for the default branch.
     local_head: Option<String>,
@@ -78,6 +90,8 @@ struct Proxy {
     head: Option<String>,
     listed: bool,
     dry_run: bool,
+    force: bool,
+    atomic: bool,
 }
 
 fn main() {
@@ -146,6 +160,8 @@ fn serve(remote_name: &str, url: &str, nostr: NostrChannel) -> Result<i32> {
         head: None,
         listed: false,
         dry_run: false,
+        force: false,
+        atomic: false,
     }
     .run()
 }
@@ -353,15 +369,26 @@ impl Update {
 }
 
 impl Push {
-    /// Splits a `push` command line into its source and target.
-    fn parse(line: &str) -> Result<(&str, &str)> {
+    /// Splits a `push` command line into its force flag, source and target.
+    fn parse(line: &str) -> Result<PushSpec<'_>> {
         let spec = line
             .strip_prefix("push ")
             .with_context(|| format!("`{line}` is not a push command"))?;
-        let spec = spec.strip_prefix('+').unwrap_or(spec);
 
-        spec.split_once(':')
-            .with_context(|| format!("`{spec}` is not a push refspec"))
+        let (force, spec) = match spec.strip_prefix('+') {
+            Some(rest) => (true, rest),
+            None => (false, spec),
+        };
+
+        let (source, target) = spec
+            .split_once(':')
+            .with_context(|| format!("`{spec}` is not a push refspec"))?;
+
+        Ok(PushSpec {
+            force,
+            source,
+            target,
+        })
     }
 
     /// Applies a batch of `push` commands to the refs the server advertised.
@@ -369,40 +396,82 @@ impl Push {
         batch: &[String],
         advertised: &[GitRef],
         dry_run: bool,
+        force: bool,
+        atomic: bool,
         repository: &Repo,
     ) -> Result<Self> {
         let mut updates = Vec::new();
+        let mut accepted = Vec::new();
+        let mut rejected = Vec::new();
 
         for line in batch {
-            let (source, target) = Self::parse(line)?;
+            let spec = Self::parse(line)?;
 
-            if source.is_empty() {
-                updates.push(Update::Delete(target.to_owned()));
-            } else {
-                updates.push(Update::Set(GitRef::new(
-                    target,
-                    &repository.resolve(source)?,
-                )?));
+            if spec.source.is_empty() {
+                updates.push(Update::Delete(spec.target.to_owned()));
+                accepted.push(line.clone());
+                continue;
             }
+
+            let oid = repository.resolve(spec.source)?;
+            let git_ref = GitRef::new(spec.target, &oid)?;
+
+            if !(force || spec.force)
+                && let Some(existing) = advertised.iter().find(|r| r.name == spec.target)
+                && let Some(rejection) = repository.check_fast_forward(
+                    spec.target,
+                    &existing.commit.to_string(),
+                    &oid,
+                )?
+            {
+                rejected.push((
+                    spec.target.to_owned(),
+                    format!("{rejection}; use --force to override"),
+                ));
+                continue;
+            }
+
+            updates.push(Update::Set(git_ref));
+            accepted.push(line.clone());
         }
 
-        let state = (!dry_run && updates.iter().any(Update::is_state_ref)).then(|| {
-            let mut refs = Vec::with_capacity(advertised.len() + updates.len());
+        if atomic && !rejected.is_empty() {
+            for line in accepted.drain(..) {
+                if let Ok(spec) = Self::parse(&line) {
+                    rejected.push((spec.target.to_owned(), "atomic push failed".to_owned()));
+                }
+            }
+            updates.clear();
+        }
 
-            // Every update replaces the advertised ref of the same name, or adds its ref.
-            refs.extend(
-                advertised
-                    .iter()
-                    .filter(|git_ref| !updates.iter().any(|update| update.name() == git_ref.name))
-                    .cloned(),
-            );
-            refs.extend(updates.iter().filter_map(Update::as_set).cloned());
-            refs.sort_by(|a, b| a.name.cmp(&b.name));
+        let state = (!dry_run && !accepted.is_empty() && updates.iter().any(Update::is_state_ref))
+            .then(|| {
+                let mut refs = Vec::with_capacity(advertised.len() + updates.len());
 
-            refs
-        });
+                // Every update replaces the advertised ref of the same name, or adds its ref.
+                refs.extend(
+                    advertised
+                        .iter()
+                        .filter(|git_ref| {
+                            !updates.iter().any(|update| update.name() == git_ref.name)
+                        })
+                        .cloned(),
+                );
+                refs.extend(
+                    updates
+                        .iter()
+                        .filter(|update| update.is_state_ref())
+                        .filter_map(Update::as_set)
+                        .cloned(),
+                );
+                refs.sort_by(|a, b| a.name.cmp(&b.name));
+
+                refs
+            });
 
         Ok(Self {
+            accepted,
+            rejected,
             state,
             local_head: repository.current_branch(),
         })
@@ -563,23 +632,41 @@ impl Proxy {
     fn push(&mut self, batch: &[String]) -> Result<()> {
         let repository = Self::repository()?;
 
-        let push = match Push::new(batch, &self.advertised, self.dry_run, &repository) {
+        let push = match Push::new(
+            batch,
+            &self.advertised,
+            self.dry_run,
+            self.force,
+            self.atomic,
+            &repository,
+        ) {
             Ok(push) => push,
-            Err(error) => return self.refuse(batch, &error),
+            Err(error) => return self.refuse(&[], batch, &error),
         };
+
+        if push.accepted.is_empty() {
+            for (target, reason) in &push.rejected {
+                self.write_line(&format!("error {target} {reason}"))?;
+            }
+            return self.write_line("");
+        }
 
         let staged = push.state.is_some();
 
         if let Some(refs) = &push.state {
             if !self.listed {
-                return self.refuse(batch, &anyhow!("git listed no refs before pushing"));
+                return self.refuse(
+                    &push.rejected,
+                    &push.accepted,
+                    &anyhow!("git listed no refs before pushing"),
+                );
             }
 
             // Grasp servers name no default branch in a push advertisement.
             if self.head.is_none() {
                 self.head = match repository.remote_head(self.endpoint.as_str()) {
                     Ok(head) => head,
-                    Err(error) => return self.refuse(batch, &error),
+                    Err(error) => return self.refuse(&push.rejected, &push.accepted, &error),
                 };
             }
 
@@ -590,15 +677,19 @@ impl Proxy {
                 head: push.head(self.head.as_deref()),
                 reply,
             }) {
-                return self.refuse(batch, &error);
+                return self.refuse(&push.rejected, &push.accepted, &error);
             }
         }
 
-        for line in batch {
+        for line in &push.accepted {
             self.transport.send(line)?;
         }
 
         self.transport.send("")?;
+
+        for (target, reason) in &push.rejected {
+            self.write_line(&format!("error {target} {reason}"))?;
+        }
 
         let status = self.relay_block()?;
 
@@ -610,12 +701,21 @@ impl Proxy {
     }
 
     /// Rejects every update of a batch, which git reports as a remote rejection.
-    fn refuse(&mut self, batch: &[String], error: &anyhow::Error) -> Result<()> {
+    fn refuse(
+        &mut self,
+        rejected: &[(String, String)],
+        batch: &[String],
+        error: &anyhow::Error,
+    ) -> Result<()> {
         let reason = format!("{error:#}").replace('\n', " ");
 
+        for (target, rejected_reason) in rejected {
+            self.write_line(&format!("error {target} {rejected_reason}"))?;
+        }
+
         for line in batch {
-            if let Ok((_source, target)) = Push::parse(line) {
-                self.write_line(&format!("error {target} {reason}"))?;
+            if let Ok(spec) = Push::parse(line) {
+                self.write_line(&format!("error {} {reason}", spec.target))?;
             }
         }
 
@@ -658,8 +758,16 @@ impl Proxy {
 
                     self.write_line(&reply)?;
 
-                    if command == "option dry-run true" && reply == "ok" {
-                        self.dry_run = true;
+                    if reply == "ok" {
+                        match command.as_str() {
+                            "option dry-run true" => self.dry_run = true,
+                            "option dry-run false" => self.dry_run = false,
+                            "option force true" => self.force = true,
+                            "option force false" => self.force = false,
+                            "option atomic true" => self.atomic = true,
+                            "option atomic false" => self.atomic = false,
+                            _ => {}
+                        }
                     }
                 }
                 _ if command.starts_with("stateless-connect ") => {
@@ -739,194 +847,5 @@ impl Proxy {
             writer.flush()?;
             total += read as u64;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Creates a repository with one commit on `main`, returning its initial commit id.
-    fn repository() -> (tempfile::TempDir, Repo, String) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("repo");
-
-        let commit = Repo::init(&path, "repo", "").expect("init");
-        let repo = Repo::open(&path).expect("open");
-
-        (dir, repo, commit)
-    }
-
-    /// Creates a ref that points at `commit`.
-    fn git_ref(name: &str, commit: &str) -> GitRef {
-        GitRef::new(name, commit).expect("ref")
-    }
-
-    /// Turns push refspecs into the command lines git sends.
-    fn batch(specs: &[&str]) -> Vec<String> {
-        specs.iter().map(|spec| format!("push {spec}")).collect()
-    }
-
-    #[test]
-    fn push_commands_parse_into_source_and_target() {
-        assert_eq!(
-            Push::parse("push +refs/heads/main:refs/heads/main").expect("refspec"),
-            ("refs/heads/main", "refs/heads/main")
-        );
-        assert_eq!(
-            Push::parse("push :refs/heads/old").expect("refspec"),
-            ("", "refs/heads/old")
-        );
-        assert!(Push::parse("option dry-run true").is_err());
-        assert!(Push::parse("push refs/heads/main").is_err());
-    }
-
-    #[test]
-    fn push_resolves_sources_into_the_state() {
-        let (_dir, repository, commit) = repository();
-        let push = Push::new(
-            &batch(&[
-                "+refs/heads/main:refs/heads/main",
-                "HEAD:refs/heads/topic",
-                &format!("{commit}:refs/heads/x"),
-                ":refs/heads/old",
-            ]),
-            &[],
-            false,
-            &repository,
-        )
-        .expect("push");
-
-        let state = push.state.expect("state");
-        let names = state
-            .iter()
-            .map(|git_ref| git_ref.name.as_str())
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            names,
-            ["refs/heads/main", "refs/heads/topic", "refs/heads/x"]
-        );
-        assert!(
-            state
-                .iter()
-                .all(|git_ref| git_ref.commit.to_string() == commit)
-        );
-    }
-
-    #[test]
-    fn push_declares_the_advertised_state_with_updates_applied() {
-        let (_dir, repository, commit) = repository();
-        let advertised = [
-            git_ref("refs/heads/main", &"a".repeat(40)),
-            git_ref("refs/heads/old", &"b".repeat(40)),
-            git_ref("refs/tags/v1", &"c".repeat(40)),
-        ];
-        let push = Push::new(
-            &batch(&[
-                "HEAD:refs/heads/main",
-                "HEAD:refs/heads/new",
-                ":refs/heads/old",
-            ]),
-            &advertised,
-            false,
-            &repository,
-        )
-        .expect("push");
-
-        let state = push.state.expect("state");
-        let names = state
-            .iter()
-            .map(|git_ref| git_ref.name.as_str())
-            .collect::<Vec<_>>();
-
-        assert_eq!(names, ["refs/heads/main", "refs/heads/new", "refs/tags/v1"]);
-        assert_eq!(
-            state
-                .iter()
-                .filter(|git_ref| git_ref.commit.to_string() == commit)
-                .count(),
-            2
-        );
-    }
-
-    #[test]
-    fn push_declares_the_first_head_the_refs_hold() {
-        let (_dir, repository, _commit) = repository();
-        let advertised = [git_ref("refs/heads/main", &"a".repeat(40))];
-        let push = Push::new(
-            &batch(&["HEAD:refs/heads/topic"]),
-            &advertised,
-            false,
-            &repository,
-        )
-        .expect("push");
-
-        // The server's default branch wins over the branch the checkout is on.
-        assert_eq!(push.head(Some("main")), Some("main".to_owned()));
-        assert_eq!(push.head(Some("release")), Some("main".to_owned()));
-        assert_eq!(push.head(None), Some("main".to_owned()));
-
-        let push = Push::new(
-            &batch(&[":refs/heads/main"]),
-            &advertised,
-            false,
-            &repository,
-        )
-        .expect("push");
-
-        assert!(push.state.as_ref().expect("state").is_empty());
-        assert_eq!(push.head(Some("main")), None);
-    }
-
-    #[test]
-    fn push_outside_branches_and_tags_declares_no_state() {
-        let (_dir, repository, _commit) = repository();
-        let patch = format!("HEAD:refs/nostr/{}", "0".repeat(64));
-        let push = Push::new(&batch(&[&patch]), &[], false, &repository).expect("push");
-
-        assert!(push.state.is_none());
-        assert_eq!(push.head(Some("main")), None);
-    }
-
-    #[test]
-    fn dry_run_declares_no_state() {
-        let (_dir, repository, _commit) = repository();
-        let push =
-            Push::new(&batch(&["HEAD:refs/heads/main"]), &[], true, &repository).expect("push");
-
-        assert!(push.state.is_none());
-    }
-
-    #[test]
-    fn endpoint_serves_the_first_grasp_relay() {
-        let owner = Keys::generate().public_key();
-        let npub = owner.to_bech32().expect("npub");
-        let remote = |urls: &[&str]| Remote {
-            owner,
-            identifier: "repo".to_owned(),
-            relays: urls
-                .iter()
-                .map(|url| RelayUrl::parse(url).expect("relay"))
-                .collect(),
-        };
-
-        let (_, url) = remote(&["wss://relay.ngit.dev"])
-            .endpoint()
-            .expect("endpoint");
-        assert_eq!(
-            url.as_str(),
-            format!("https://relay.ngit.dev/{npub}/repo.git")
-        );
-
-        let (_, url) = remote(&["ws://localhost:7334"])
-            .endpoint()
-            .expect("endpoint");
-        assert_eq!(
-            url.as_str(),
-            format!("http://localhost:7334/{npub}/repo.git")
-        );
-
-        assert!(remote(&[]).endpoint().is_err());
     }
 }

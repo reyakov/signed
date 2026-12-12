@@ -16,7 +16,7 @@ use crate::GixResultExt as _;
 use crate::diff::{CommitDiff, DiffStatus, FileDiff, HunkCollector};
 use crate::history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
 use crate::nip34::{GraspSignals, Nip34Binding, Nip34Json, Nip34Kind, Nip34Metadata};
-use crate::sync::RepoSyncStatus;
+use crate::sync::{RefRejection, RepoSyncStatus};
 use crate::worktree::WorktreeSnapshot;
 
 const OBJECT_CACHE_BYTES: usize = 64 * 1024 * 1024;
@@ -226,6 +226,61 @@ impl Repo {
         Ok(self
             .inner
             .is_ancestor(ancestor.detach(), descendant.detach())?)
+    }
+
+    /// Returns `Ok(None)` when updating `name` from `remote_oid` to `local_oid` is allowed without `--force`,
+    /// or `Ok(Some(rejection))` when `--force` is required.
+    pub fn check_fast_forward(
+        &self,
+        name: &str,
+        remote_oid: &str,
+        local_oid: &str,
+    ) -> Result<Option<RefRejection>> {
+        if remote_oid == local_oid {
+            return Ok(None);
+        }
+
+        if name.starts_with("refs/tags/") {
+            return Ok(Some(RefRejection::TagExists {
+                name: name.to_owned(),
+                remote: remote_oid.to_owned(),
+            }));
+        }
+
+        if name.starts_with("refs/heads/") {
+            let local = self
+                .inner
+                .rev_parse_single(local_oid.as_bytes())?
+                .object()?
+                .peel_to_commit()?
+                .id()
+                .detach();
+            let Ok(remote) = self
+                .inner
+                .rev_parse_single(remote_oid.as_bytes())
+                .ok()
+                .and_then(|id| id.object().ok())
+                .and_then(|object| object.peel_to_commit().ok())
+                .map(|commit| commit.id().detach())
+                .ok_or(())
+            else {
+                return Ok(Some(RefRejection::NonFastForward {
+                    name: name.to_owned(),
+                    remote: remote_oid.to_owned(),
+                }));
+            };
+
+            if self.inner.is_ancestor(remote, local)? {
+                return Ok(None);
+            }
+
+            return Ok(Some(RefRejection::NonFastForward {
+                name: name.to_owned(),
+                remote: remote_oid.to_owned(),
+            }));
+        }
+
+        Ok(None)
     }
 
     /// Lists commit ids reachable from HEAD but not `base`, oldest first.
@@ -817,10 +872,41 @@ impl Repo {
 
     /// Lists the commits the checkout has that the Nostr state refs lack.
     pub fn sync_status(&self, remote_refs: &[(String, String)]) -> RepoSyncStatus {
+        let head = self.current_branch();
+        let diverged_head = head
+            .as_deref()
+            .and_then(|branch| self.diverged_head(branch, remote_refs));
         RepoSyncStatus {
-            head: self.current_branch(),
+            head,
             ahead_commits: self.head_ahead_commits(remote_refs),
+            diverged_head,
         }
+    }
+
+    fn diverged_head(&self, branch: &str, remote_refs: &[(String, String)]) -> Option<String> {
+        let head = self.inner.head_id().ok()?.detach();
+        let name = format!("refs/heads/{branch}");
+        let (_, published) = remote_refs.iter().find(|(refname, _)| refname == &name)?;
+
+        let published = self
+            .inner
+            .rev_parse_single(published.as_bytes())
+            .ok()?
+            .object()
+            .ok()?
+            .peel_to_commit()
+            .ok()?
+            .id()
+            .detach();
+
+        if head == published {
+            return None;
+        }
+
+        let published_is_ancestor = self.inner.is_ancestor(published, head).ok()?;
+        let head_is_ancestor = self.inner.is_ancestor(head, published).ok()?;
+
+        (!published_is_ancestor && !head_is_ancestor).then(|| head.to_string())
     }
 
     /// Commit ids reachable from HEAD but not from any remote ref, newest first.
@@ -1286,18 +1372,18 @@ impl Repo {
             base_url,
             owner,
             repo_id,
-            &["+refs/heads/main:refs/heads/main"],
+            &["refs/heads/main:refs/heads/main"],
         )
     }
 
-    /// Mirrors branches and tags to `base_url` with force refspecs; grasp authorizes by ref map.
-    pub fn push_all(&self, base_url: &str, owner: &str, repo_id: &str) -> Result<()> {
-        self.push_refspecs(
-            base_url,
-            owner,
-            repo_id,
-            &["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"],
-        )
+    /// Mirrors branches and tags to `base_url`, using forced refspecs only when `force` is set.
+    pub fn push_all(&self, base_url: &str, owner: &str, repo_id: &str, force: bool) -> Result<()> {
+        let refspecs = if force {
+            ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
+        } else {
+            ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]
+        };
+        self.push_refspecs(base_url, owner, repo_id, &refspecs)
     }
 
     /// Pushes explicit refspecs to the grasp repository at `base_url`.

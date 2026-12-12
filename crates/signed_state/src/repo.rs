@@ -89,6 +89,7 @@ pub struct RepoStore {
     pub sync_statuses: Vec<CheckoutSyncStatus>,
     // Avoids re-subscribing and re-fetching on every refresh.
     repo_relays: HashSet<RelayUrl>,
+    state_authors: HashSet<PublicKey>,
     // Covers NIP-22 comments and statuses without an `a` tag.
     root_fetches: HashSet<EventId>,
     synced_maintainers: HashSet<PublicKey>,
@@ -117,11 +118,15 @@ impl RepoStore {
             .as_ref()
             .map(|announcement| announcement.relays.clone())
             .unwrap_or_default();
+        let push_authors = hint
+            .as_ref()
+            .map(Announcement::push_authors)
+            .unwrap_or_else(|| vec![addr.public_key()]);
 
         cx.defer(move |cx| {
             let result = weak.update(cx, |this, cx| {
                 this.subscribe_remote(cx);
-                this.connect_announced_relays(&announced_relays, cx);
+                this.connect_announced_relays(&announced_relays, &push_authors, cx);
                 #[cfg(not(target_arch = "wasm32"))]
                 this.start_sync_poll(cx);
                 this.refresh(cx);
@@ -188,8 +193,9 @@ impl RepoStore {
             }
         }
 
+        let push_authors = announcement.push_authors();
         self.subscribe_remote(cx);
-        self.connect_announced_relays(&announcement.relays, cx);
+        self.connect_announced_relays(&announcement.relays, &push_authors, cx);
         self.refresh(cx);
     }
 
@@ -208,9 +214,11 @@ impl RepoStore {
                         update.kind == Kind::EventDeletion || update.kind == Kind::RequestToVanish;
                     let coordinate = update.coordinate.as_ref() == Some(addr.coordinate());
 
-                    let authored =
-                        matches!(update.kind, Kind::GitRepoAnnouncement | Kind::RepoState)
-                            && update.author == addr.public_key();
+                    let authored = (update.kind == Kind::GitRepoAnnouncement
+                        && update.author == addr.public_key())
+                        || (update.kind == Kind::RepoState
+                            && this.can_push(&update.author)
+                            && update.identifier.as_deref() == Some(addr.identifier()));
 
                     let thread = (update.kind == Kind::Comment
                         || RepoStatus::from_kind(update.kind).is_some())
@@ -238,29 +246,52 @@ impl RepoStore {
         self.addr.as_ref()
     }
 
-    fn connect_announced_relays(&mut self, relays: &[RelayUrl], cx: &mut Context<Self>) {
+    fn connect_announced_relays(
+        &mut self,
+        relays: &[RelayUrl],
+        authors: &[PublicKey],
+        cx: &mut Context<Self>,
+    ) {
         let Some(addr) = self.addr.clone() else {
             return;
         };
 
-        let new: Vec<RelayUrl> = relays
+        let backend = Backend::global(cx);
+
+        let new_authors: Vec<PublicKey> = authors
+            .iter()
+            .filter(|author| !self.state_authors.contains(author))
+            .copied()
+            .collect();
+
+        if !new_authors.is_empty() {
+            self.state_authors.extend(new_authors.iter().copied());
+            let state_filter = addr.state_filter_for(new_authors);
+            let existing_relays: Vec<RelayUrl> = self.repo_relays.iter().cloned().collect();
+
+            backend.update(cx, |backend, cx| {
+                backend.subscribe_bootstrap(vec![state_filter.clone()], cx);
+                if !existing_relays.is_empty() {
+                    backend.connect_repo_relays(existing_relays, vec![state_filter], cx);
+                }
+            });
+        }
+
+        let new_relays: Vec<RelayUrl> = relays
             .iter()
             .filter(|url| !self.repo_relays.contains(*url))
             .cloned()
             .collect();
 
-        if new.is_empty() {
+        if new_relays.is_empty() {
             return;
         }
-        self.repo_relays.extend(new.iter().cloned());
+        self.repo_relays.extend(new_relays.iter().cloned());
 
-        let backend = Backend::global(cx);
         let filters = {
             let mut filters = vec![
-                Filter::new()
-                    .kinds([Kind::GitRepoAnnouncement, Kind::RepoState])
-                    .author(addr.public_key())
-                    .identifier(addr.identifier()),
+                addr.announcement_filter(),
+                addr.state_filter_for(self.state_authors.iter().copied()),
                 addr.activity_filter(),
             ];
             // Deletion requests must be known before any event is shown.
@@ -269,7 +300,7 @@ impl RepoStore {
         };
 
         backend.update(cx, |backend, cx| {
-            backend.connect_repo_relays(new, filters, cx);
+            backend.connect_repo_relays(new_relays, filters, cx);
         });
     }
 
@@ -331,6 +362,7 @@ impl RepoStore {
             return;
         };
 
+        self.state_authors.insert(addr.public_key());
         let backend = Backend::global(cx);
 
         backend.update(cx, |backend, cx| {
@@ -359,20 +391,20 @@ impl RepoStore {
 
         let backend = Backend::global(cx);
         let client = backend.read(cx).client();
+
         #[cfg(not(target_arch = "wasm32"))]
         let signed_in = backend.read(cx).current_user().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let checkout_paths = CheckoutsStore::global(cx).read(cx).associations_of(&addr);
 
         let work = cx.spawn_io(async move {
-            let (announcements, states, activity, deletion_events) = async {
+            let (announcements, activity, deletion_events) = async {
                 let db = client.database();
                 let announcements = db.query(addr.announcement_filter()).await?;
-                let states = db.query(addr.state_filter()).await?;
                 let activity = db.query(addr.activity_filter()).await?;
                 let deletion_events = db.query(Filters::deletions()).await?;
 
-                Ok::<_, Error>((announcements, states, activity, deletion_events))
+                Ok::<_, Error>((announcements, activity, deletion_events))
             }
             .await?;
 
@@ -385,6 +417,13 @@ impl RepoStore {
             let announcement = utils::latest(all_announcements)
                 .map(|event| Announcement::from_event(&event))
                 .transpose()?;
+
+            let state_filter = announcement
+                .as_ref()
+                .map(Announcement::state_filter)
+                .unwrap_or_else(|| addr.state_filter());
+
+            let states = client.database().query(state_filter).await?;
 
             let all_states = states.into_iter().filter(|e| !deletions.is_deleted(e));
             let state = utils::latest(all_states).map(|event| SyncState::parse(&event));
@@ -602,7 +641,14 @@ impl RepoStore {
                     .map(|a| a.relays.clone())
                     .unwrap_or_default();
 
-                this.connect_announced_relays(&relays, cx);
+                let push_authors = this
+                    .announcement
+                    .as_ref()
+                    .map(Announcement::push_authors)
+                    .or_else(|| this.addr.as_ref().map(|addr| vec![addr.public_key()]))
+                    .unwrap_or_default();
+
+                this.connect_announced_relays(&relays, &push_authors, cx);
 
                 let maintainers = this
                     .announcement
@@ -674,10 +720,14 @@ impl RepoStore {
             .unwrap_or(RepoStatus::Open)
     }
 
-    pub fn is_author(&self, user: &PublicKey) -> bool {
-        self.addr
-            .as_ref()
-            .is_some_and(|addr| addr.public_key() == *user)
+    pub fn can_push(&self, user: &PublicKey) -> bool {
+        match &self.announcement {
+            Some(announcement) => announcement.can_push(user),
+            None => self
+                .addr
+                .as_ref()
+                .is_some_and(|addr| addr.public_key() == *user),
+        }
     }
 
     pub fn open_issue(
@@ -1280,6 +1330,7 @@ impl RepoStore {
         &mut self,
         path: PathBuf,
         commit: String,
+        force: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), Error>> {
         if self.pushing {
@@ -1301,7 +1352,7 @@ impl RepoStore {
         let backend = Backend::global(cx);
 
         let push = backend.update(cx, |backend, cx| {
-            backend.push_checkout_commit(announcement, path.clone(), head, commit, cx)
+            backend.push_checkout_commit(announcement, path.clone(), head, commit, force, cx)
         });
 
         self.run_push(push, cx)
@@ -1377,6 +1428,35 @@ impl RepoStore {
                     .entry(id.clone())
                     .or_insert_with(|| status.path.clone());
             }
+        }
+
+        commits
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Diverged HEAD commits requiring a force push, mapped to `(checkout path, branch name)`.
+    pub fn diverged_heads(&self, checkout: Option<&Path>) -> HashMap<String, (PathBuf, String)> {
+        let selected: Vec<&CheckoutSyncStatus> = match checkout.and_then(|path| {
+            self.sync_statuses
+                .iter()
+                .find(|status| status.path.as_path() == path)
+        }) {
+            Some(status) => vec![status],
+            None => self.sync_statuses.iter().collect(),
+        };
+
+        let mut commits = HashMap::new();
+
+        for status in selected {
+            let (Some(branch), Some(head)) = (
+                status.status.head.as_ref(),
+                status.status.diverged_head.as_ref(),
+            ) else {
+                continue;
+            };
+            commits
+                .entry(head.clone())
+                .or_insert_with(|| (status.path.clone(), branch.clone()));
         }
 
         commits

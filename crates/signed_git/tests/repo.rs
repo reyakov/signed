@@ -5,7 +5,7 @@ use nostr::prelude::*;
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{
     DiffStatus, GitCache, LocalRepo, Nip34Binding, Nip34Kind, Nip34Metadata, NostrOwner,
-    PatchParser, Repo, WorktreeSnapshot,
+    PatchParser, RefRejection, Repo, WorktreeSnapshot,
 };
 
 #[test]
@@ -28,7 +28,7 @@ fn concurrent_ensure_clone_succeeds_for_every_caller() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(work_dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "repo")
+        .push_all(&base_url, "npub1test", "repo", false)
         .expect("push");
 
     let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -61,7 +61,7 @@ fn ensure_clone_recovers_from_a_leftover_directory() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(work_dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "repo")
+        .push_all(&base_url, "npub1test", "repo", false)
         .expect("push");
 
     let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -115,7 +115,7 @@ fn push_all_mirrors_branches_and_tags() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "my-repo")
+        .push_all(&base_url, "npub1test", "my-repo", false)
         .expect("push");
 
     let refs = git_in(&server_repo, &["show-ref"]).expect("server refs");
@@ -140,7 +140,7 @@ fn ls_remote_lists_branches_and_tags_only() {
     let base_url = format!("file://{}", server.path().display());
     let local = Repo::open(dir).expect("open");
     local
-        .push_all(&base_url, "npub1test", "my-repo")
+        .push_all(&base_url, "npub1test", "my-repo", false)
         .expect("push");
 
     // Refs outside heads and tags, and the HEAD symref line, are not listed.
@@ -214,16 +214,27 @@ fn push_all_force_updates_diverged_remote_branches() {
     let base_url = format!("file://{}", server.path().display());
     let local = Repo::open(dir).expect("open");
     local
-        .push_all(&base_url, "npub1test", "my-repo")
+        .push_all(&base_url, "npub1test", "my-repo", false)
         .expect("initial push");
+    let before = git_in(&server_repo, &["rev-parse", "refs/heads/main"]).expect("server main");
 
     // Diverge local main from the pushed state.
     git_run(dir, &["reset", "-q", "--hard", "HEAD~1"]);
     std::fs::write(dir.join("c.txt"), b"three").expect("write");
     commit_all(&repo, "diverged");
 
+    assert!(
+        local
+            .push_all(&base_url, "npub1test", "my-repo", false)
+            .is_err()
+    );
+    assert_eq!(
+        git_in(&server_repo, &["rev-parse", "refs/heads/main"]).expect("server main unchanged"),
+        before
+    );
+
     local
-        .push_all(&base_url, "npub1test", "my-repo")
+        .push_all(&base_url, "npub1test", "my-repo", true)
         .expect("force push");
 
     assert_eq!(
@@ -247,7 +258,7 @@ fn push_refspecs_deletes_server_refs_missing_locally() {
     let base_url = format!("file://{}", server.path().display());
     let local = Repo::open(dir).expect("open");
     local
-        .push_all(&base_url, "npub1test", "my-repo")
+        .push_all(&base_url, "npub1test", "my-repo", false)
         .expect("initial push");
 
     git_run(dir, &["branch", "-D", "feature"]);
@@ -286,7 +297,7 @@ fn fetch_refs_brings_server_only_branches_into_local() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "my-repo")
+        .push_all(&base_url, "npub1test", "my-repo", false)
         .expect("push");
     let feature = git_in(dir, &["rev-parse", "refs/heads/feature"]).expect("feature oid");
 
@@ -488,7 +499,8 @@ fn clone_fetches_the_nostr_refs_in_one_pass() {
     commit_all(&repo, "initial");
     let head = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("head");
     let base_url = format!("file://{}", server.path().display());
-    repo.push_all(&base_url, "npub1test", "repo").expect("push");
+    repo.push_all(&base_url, "npub1test", "repo", false)
+        .expect("push");
     git_run(&server_repo, &["update-ref", "refs/nostr/abc", &head]);
 
     let clone_dir = tempfile::tempdir().expect("tempdir");
@@ -605,6 +617,108 @@ fn sync_status_skips_a_diverged_history() {
     let status = repo.sync_status(&[(refname, published)]);
     assert!(status.ahead_commits.is_empty());
     assert!(!status.ahead_commits.contains(&local));
+    assert_eq!(status.diverged_head.as_deref(), Some(local.as_str()));
+}
+
+#[test]
+fn sync_status_clears_diverged_head_when_behind_or_missing_remote_commit() {
+    let (dir, repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&repo, "initial");
+    let root = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("root");
+    let branch = repo.current_branch().expect("branch");
+    let refname = format!("refs/heads/{branch}");
+
+    std::fs::write(dir.path().join("published.txt"), b"published").expect("write");
+    commit_all(&repo, "published");
+    let published = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("published");
+
+    // Rewind local HEAD so it is strictly behind the published commit.
+    git_run(dir.path(), &["reset", "-q", "--hard", root.as_str()]);
+    let behind = repo.sync_status(&[(refname.clone(), published)]);
+    assert!(behind.ahead_commits.is_empty());
+    assert_eq!(behind.diverged_head, None);
+
+    // Remote commit absent from the local object database.
+    let missing = repo.sync_status(&[(refname, "0".repeat(40))]);
+    assert!(missing.ahead_commits.is_empty());
+    assert_eq!(missing.diverged_head, None);
+}
+
+#[test]
+fn check_fast_forward_validates_branches_tags_and_other_refs() {
+    let (dir, repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&repo, "initial");
+    let root = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("root");
+
+    std::fs::write(dir.path().join("b.txt"), b"two").expect("write");
+    commit_all(&repo, "second");
+    let second = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("second");
+
+    git_run(dir.path(), &["reset", "-q", "--hard", root.as_str()]);
+    std::fs::write(dir.path().join("c.txt"), b"three").expect("write");
+    commit_all(&repo, "diverged");
+    let diverged = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("diverged");
+    let missing = "0".repeat(40);
+
+    // Equal OID and fast-forward branch update are allowed.
+    assert_eq!(
+        repo.check_fast_forward("refs/heads/main", &root, &root)
+            .expect("equal"),
+        None
+    );
+    assert_eq!(
+        repo.check_fast_forward("refs/heads/main", &root, &second)
+            .expect("ff"),
+        None
+    );
+
+    // Diverged, strictly behind, and missing remote OID are rejected.
+    assert_eq!(
+        repo.check_fast_forward("refs/heads/main", &second, &diverged)
+            .expect("diverged"),
+        Some(RefRejection::NonFastForward {
+            name: "refs/heads/main".to_owned(),
+            remote: second.clone(),
+        })
+    );
+    assert_eq!(
+        repo.check_fast_forward("refs/heads/main", &second, &root)
+            .expect("behind"),
+        Some(RefRejection::NonFastForward {
+            name: "refs/heads/main".to_owned(),
+            remote: second.clone(),
+        })
+    );
+    assert_eq!(
+        repo.check_fast_forward("refs/heads/main", &missing, &diverged)
+            .expect("missing remote"),
+        Some(RefRejection::NonFastForward {
+            name: "refs/heads/main".to_owned(),
+            remote: missing.clone(),
+        })
+    );
+
+    // Existing tag with a different target is rejected; identical target is allowed.
+    assert_eq!(
+        repo.check_fast_forward("refs/tags/v1", &root, &second)
+            .expect("tag conflict"),
+        Some(RefRejection::TagExists {
+            name: "refs/tags/v1".to_owned(),
+            remote: root.clone(),
+        })
+    );
+    assert_eq!(
+        repo.check_fast_forward("refs/tags/v1", &root, &root)
+            .expect("same tag"),
+        None
+    );
+
+    // Other refs (such as refs/nostr/*) are not subject to fast-forward rejection.
+    assert_eq!(
+        repo.check_fast_forward("refs/nostr/abc", &second, &diverged)
+            .expect("nostr ref"),
+        None
+    );
 }
 
 #[test]
@@ -702,7 +816,7 @@ fn fast_forward_branches_moves_the_mirror_and_keeps_local_work() {
     let work = work_dir.path();
     let base_url = format!("file://{}", dir.path().display());
     work_repo
-        .push_all(&base_url, "npub1test", "repo")
+        .push_all(&base_url, "npub1test", "repo", false)
         .expect("push");
 
     let mirror = dir.path().join("mirror");
@@ -721,7 +835,7 @@ fn fast_forward_branches_moves_the_mirror_and_keeps_local_work() {
     std::fs::write(work.join("new.txt"), b"new\n").expect("write");
     commit_all(&work_repo, "new commit");
     work_repo
-        .push_all(&base_url, "npub1test", "repo")
+        .push_all(&base_url, "npub1test", "repo", false)
         .expect("push");
     git_run(&mirror, &["fetch", "origin"]);
     let remote = git_in(&mirror, &["rev-parse", "refs/remotes/origin/main"]).expect("remote");
@@ -765,6 +879,7 @@ fn fetch_repo_refs_imports_heads_under_a_prefix() {
             &format!("file://{}", dir.path().display()),
             "npub1base",
             "base",
+            false,
         )
         .expect("push");
 

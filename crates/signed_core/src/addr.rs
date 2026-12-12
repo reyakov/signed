@@ -51,6 +51,14 @@ impl RepoAddr {
             .identifier(self.identifier())
     }
 
+    /// Matches `Kind::RepoState` events authored by any pubkey in `authors` for this repository identifier.
+    pub fn state_filter_for(&self, authors: impl IntoIterator<Item = PublicKey>) -> Filter {
+        Filter::new()
+            .kind(Kind::RepoState)
+            .authors(authors)
+            .identifier(self.identifier())
+    }
+
     pub fn activity_filter(&self) -> Filter {
         Filter::new()
             .kinds(crate::filters::ACTIVITY_KINDS)

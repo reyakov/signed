@@ -161,6 +161,27 @@ impl Announcement {
         maintainers
     }
 
+    /// Whether `user` is the owner or a listed NIP-34 maintainer and may push or author state events.
+    pub fn can_push(&self, user: &PublicKey) -> bool {
+        self.owner == *user || self.maintainers.contains(user)
+    }
+
+    /// Public keys authorized to author `Kind::RepoState` events: the owner plus listed maintainers, deduplicated.
+    pub fn push_authors(&self) -> Vec<PublicKey> {
+        let mut authors = vec![self.owner];
+        for maintainer in &self.maintainers {
+            if !authors.contains(maintainer) {
+                authors.push(*maintainer);
+            }
+        }
+        authors
+    }
+
+    /// Matches `Kind::RepoState` events authored by the owner or any listed maintainer.
+    pub fn state_filter(&self) -> Filter {
+        self.addr().state_filter_for(self.push_authors())
+    }
+
     /// Returns deduplicated `git clone` commands for the advertised URLs.
     pub fn clone_urls(&self) -> Vec<String> {
         let mut seen = HashSet::new();

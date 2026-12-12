@@ -4,6 +4,7 @@ use nostr_sdk::prelude::*;
 pub struct Update {
     pub kind: Kind,
     pub coordinate: Option<Coordinate>,
+    pub identifier: Option<String>,
     pub author: PublicKey,
     /// Ids of the `e` and `E` tags.
     pub references: Vec<EventId>,
@@ -14,6 +15,7 @@ impl Update {
         Self {
             kind: event.kind,
             coordinate: event.tags.coordinates().nth(0),
+            identifier: event.tags.identifier(),
             author: event.pubkey,
             references: Self::references(event),
         }
