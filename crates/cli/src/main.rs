@@ -6,11 +6,11 @@ use anyhow::{Context as _, bail};
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use gpui::{AsyncApp, Entity};
 use nostr::nips::nip19::Nip19Coordinate;
-use nostr::prelude::{FromBech32 as _, PublicKey, RelayUrl, ToBech32 as _};
+use nostr::prelude::{FromBech32 as _, PublicKey, RelayUrl, ToBech32 as _, Url};
 use paths::APP_ID;
 use settings::SettingsStore;
 use signed_cli::{load_announcement, open, sign_in, try_restore_user};
-use signed_core::{Filters, RepoAddr};
+use signed_core::{AnnouncementOptions, Filters, RepoAddr};
 use signed_git::{GitCache, Repo};
 use signed_state::{Backend, CheckoutsStore, sync_bootstrap_only, user_private_git_relays};
 
@@ -62,6 +62,15 @@ struct PublishArgs {
     /// Grasp server to publish to; the account's grasp list is used when omitted.
     #[arg(long = "grasp-server", value_name = "URL")]
     grasp_servers: Vec<String>,
+    /// Web URL for the repository; repeatable.
+    #[arg(long = "web", value_name = "URL")]
+    web: Vec<String>,
+    /// Hashtag for the repository; repeatable.
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
+    /// Upstream repository address (`naddr1...`, `nostr:naddr1...`, `30617:<pubkey>:<id>`) or URL for fork announcements.
+    #[arg(long, value_name = "UPSTREAM")]
+    upstream: Option<String>,
     /// Publish as a GRASP-08 private repository.
     #[arg(long)]
     private: bool,
@@ -287,6 +296,20 @@ async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let web = args
+        .web
+        .iter()
+        .map(|url| {
+            Url::parse(url.as_str()).with_context(|| format!("`{url}` is not a valid web URL"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let options = AnnouncementOptions {
+        web,
+        hashtags: args.tags,
+        upstream: args.upstream,
+    };
+
     let path = args.path.unwrap_or_else(|| PathBuf::from("."));
     let path = path
         .canonicalize()
@@ -335,7 +358,16 @@ async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let description = args.description.unwrap_or_default();
     let announcement = backend
         .update(cx, |backend, cx| {
-            backend.publish_local_repo(path, &name, &description, servers, branch, args.private, cx)
+            backend.publish_local_repo(
+                path,
+                &name,
+                &description,
+                servers,
+                branch,
+                args.private,
+                options,
+                cx,
+            )
         })
         .await?;
 

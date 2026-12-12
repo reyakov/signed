@@ -6,6 +6,7 @@ use gpui::{
     Render, SharedString, Styled as _, Task, WeakEntity, Window, div, px,
 };
 use settings::SettingsStore;
+use signed_core::AnnouncementOptions;
 use signed_state::{Backend, CheckoutsStore};
 use ui::button::{Button, ButtonVariant};
 use ui::common::{ResultLogErr as _, h_flex, v_flex};
@@ -28,6 +29,9 @@ pub struct CreateRepoDialog {
     name_input: Entity<InputState>,
     desc_input: Entity<InputState>,
     folder_input: Entity<InputState>,
+    web_input: Entity<InputState>,
+    hashtags_input: Entity<InputState>,
+    upstream_input: Entity<InputState>,
     relay_input: Entity<InputState>,
     busy: bool,
     error: Option<SharedString>,
@@ -59,6 +63,9 @@ impl CreateRepoDialog {
             .read_only()
             .build(cx);
 
+        let web_input = InputState::new(cx);
+        let hashtags_input = InputState::new(cx);
+        let upstream_input = InputState::new(cx);
         let relay_input = InputState::new(cx);
         let private_relays = Backend::global(cx).read(cx).private_git_relays().to_vec();
         let grasp_state =
@@ -76,6 +83,9 @@ impl CreateRepoDialog {
                 name_input,
                 desc_input,
                 folder_input,
+                web_input,
+                hashtags_input,
+                upstream_input,
                 relay_input,
                 busy: false,
                 error: None,
@@ -125,12 +135,31 @@ impl CreateRepoDialog {
             return;
         }
 
+        let web = match AnnouncementOptions::parse_web_urls(self.web_input.read(cx).value()) {
+            Ok(urls) => urls,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+        let hashtags = AnnouncementOptions::parse_hashtags(self.hashtags_input.read(cx).value());
+        let upstream = {
+            let value = self.upstream_input.read(cx).value().trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        let options = AnnouncementOptions {
+            web,
+            hashtags,
+            upstream,
+        };
+
         self.busy = true;
         self.error = None;
         cx.notify();
 
         let task = backend.update(cx, |backend, cx| {
-            backend.create_repository(&name, &description, folder, servers, private, cx)
+            backend.create_repository(&name, &description, folder, servers, private, options, cx)
         });
 
         let workspace = self.workspace.clone();
@@ -171,6 +200,9 @@ impl Render for CreateRepoDialog {
         let name_input = self.name_input.clone();
         let desc_input = self.desc_input.clone();
         let folder_input = self.folder_input.clone();
+        let web_input = self.web_input.clone();
+        let hashtags_input = self.hashtags_input.clone();
+        let upstream_input = self.upstream_input.clone();
         let relay_input = self.relay_input.clone();
 
         let busy = self.busy;
@@ -223,6 +255,32 @@ impl Render for CreateRepoDialog {
                                                     }
                                                 }),
                                         ),
+                                ),
+                        )
+                        .child(
+                            Field::new("repo-web", "Web URLs")
+                                .description("Optional, comma or space separated")
+                                .child(
+                                    Input::new("repo-web-input", web_input.clone())
+                                        .placeholder("https://example.com"),
+                                ),
+                        )
+                        .child(
+                            Field::new("repo-hashtags", "Hashtags")
+                                .description("Optional, comma or space separated")
+                                .child(
+                                    Input::new("repo-hashtags-input", hashtags_input.clone())
+                                        .placeholder("rust, nostr"),
+                                ),
+                        )
+                        .child(
+                            Field::new("repo-upstream", "Upstream")
+                                .description(
+                                    "Optional fork upstream (naddr, 30617:pubkey:id, or URL)",
+                                )
+                                .child(
+                                    Input::new("repo-upstream-input", upstream_input.clone())
+                                        .placeholder("naddr1... or https://..."),
                                 ),
                         )
                         .child(

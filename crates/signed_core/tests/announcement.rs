@@ -1,5 +1,7 @@
+use nostr::event::IntoEventBuilder;
+use nostr::nips::nip19::Nip19Coordinate;
 use nostr::prelude::*;
-use signed_core::{Announcement, RepoAddr};
+use signed_core::{Announcement, AnnouncementOptions, RepoAddr, Upstream};
 
 const MAINTAINER_HEX: &str = "68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272";
 
@@ -443,4 +445,188 @@ fn apply_recursive_privacy_propagates_through_maintainers_and_handles_cycles() {
     Announcement::apply_recursive_privacy(&mut cycle);
     assert!(!cycle[0].private);
     assert!(!cycle[1].private);
+}
+
+#[test]
+fn announcement_options_round_trip_web_hashtags_and_naddr_upstream() {
+    let upstream_owner = PublicKey::from_hex(MAINTAINER_HEX).expect("valid pubkey");
+    let upstream_addr = RepoAddr::new(upstream_owner, "upstream");
+    let relay = RelayUrl::parse("wss://relay.example.com").expect("valid relay");
+    let naddr = Nip19Coordinate::new(upstream_addr.clone().into(), [relay.clone()])
+        .to_bech32()
+        .expect("valid naddr");
+
+    let web_one = Url::parse("https://example.com").expect("valid url");
+    let web_two = Url::parse("https://docs.example.com").expect("valid url");
+
+    let options = AnnouncementOptions {
+        web: vec![web_one.clone(), web_two.clone(), web_one.clone()],
+        hashtags: vec![
+            " #rust ".to_owned(),
+            "##Nostr".to_owned(),
+            "rust".to_owned(),
+            "  #  ".to_owned(),
+            String::new(),
+        ],
+        upstream: Some(naddr),
+    };
+
+    let builder = GitRepositoryAnnouncement {
+        id: "my-fork".to_owned(),
+        name: Some("My Fork".to_owned()),
+        description: None,
+        web: options.normalized_web(),
+        clone: Vec::new(),
+        relays: Vec::new(),
+        euc: None,
+        maintainers: Vec::new(),
+    }
+    .into_event_builder();
+
+    let event = options
+        .apply_tags(builder)
+        .finalize(&keys())
+        .expect("signed event");
+
+    let upstream_tag: Vec<&str> = event
+        .tags
+        .iter()
+        .find(|tag| tag.kind() == "u")
+        .expect("u tag emitted")
+        .iter()
+        .collect();
+    assert_eq!(
+        upstream_tag,
+        vec!["u", &upstream_addr.to_string(), relay.as_str()]
+    );
+
+    let announcement = Announcement::from_event(&event).expect("parses");
+    assert_eq!(announcement.web, vec![web_one, web_two]);
+    assert_eq!(announcement.hashtags, vec!["rust", "Nostr"]);
+    let upstream = announcement.upstream.expect("upstream parsed");
+    assert_eq!(upstream.addr, Some(upstream_addr));
+}
+
+#[test]
+fn announcement_options_upstream_handles_nostr_uri_coordinate_pipe_and_url() {
+    let upstream_owner = PublicKey::from_hex(MAINTAINER_HEX).expect("valid pubkey");
+    let upstream_addr = RepoAddr::new(upstream_owner, "upstream");
+    let relay = RelayUrl::parse("wss://relay.example.com").expect("valid relay");
+    let naddr = Nip19Coordinate::new(upstream_addr.clone().into(), [relay.clone()])
+        .to_bech32()
+        .expect("valid naddr");
+
+    let cases = [
+        (
+            format!("nostr:{naddr}"),
+            vec!["u".to_owned(), upstream_addr.to_string(), relay.to_string()],
+            Some(upstream_addr.clone()),
+        ),
+        (
+            upstream_addr.to_string(),
+            vec!["u".to_owned(), upstream_addr.to_string()],
+            Some(upstream_addr.clone()),
+        ),
+        (
+            format!("{upstream_addr}|https://example.com/upstream.git"),
+            vec![
+                "u".to_owned(),
+                format!("{upstream_addr}|https://example.com/upstream.git"),
+            ],
+            Some(upstream_addr.clone()),
+        ),
+        (
+            "https://example.com/upstream.git".to_owned(),
+            vec![
+                "u".to_owned(),
+                "https://example.com/upstream.git".to_owned(),
+            ],
+            None,
+        ),
+    ];
+
+    for (input, expected_tag, expected_addr) in cases {
+        let options = AnnouncementOptions {
+            upstream: Some(input),
+            ..Default::default()
+        };
+        let builder = GitRepositoryAnnouncement {
+            id: "my-fork".to_owned(),
+            name: None,
+            description: None,
+            web: Vec::new(),
+            clone: Vec::new(),
+            relays: Vec::new(),
+            euc: None,
+            maintainers: Vec::new(),
+        }
+        .into_event_builder();
+
+        let event = options
+            .apply_tags(builder)
+            .finalize(&keys())
+            .expect("signed event");
+
+        let tag_values: Vec<String> = event
+            .tags
+            .iter()
+            .find(|tag| tag.kind() == "u")
+            .expect("u tag emitted")
+            .iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(tag_values, expected_tag);
+
+        let announcement = Announcement::from_event(&event).expect("parses");
+        let upstream = announcement.upstream.expect("upstream parsed");
+        assert_eq!(upstream.addr, expected_addr);
+    }
+
+    assert_eq!(Upstream::to_tag_values("   "), None);
+
+    let non_repo_naddr = Nip19Coordinate::new(
+        Coordinate::new(Kind::LongFormTextNote, upstream_owner).identifier("article"),
+        Vec::<RelayUrl>::new(),
+    )
+    .to_bech32()
+    .expect("valid naddr");
+    assert_eq!(
+        Upstream::to_tag_values(&non_repo_naddr),
+        Some(vec!["u".to_owned(), non_repo_naddr])
+    );
+}
+
+#[test]
+fn parse_web_urls_parses_deduplicates_and_rejects_invalid() {
+    let parsed = AnnouncementOptions::parse_web_urls(
+        "https://example.com, https://docs.example.com\nhttps://example.com  ",
+    )
+    .expect("valid urls");
+    assert_eq!(
+        parsed,
+        vec![
+            Url::parse("https://example.com").expect("valid url"),
+            Url::parse("https://docs.example.com").expect("valid url"),
+        ]
+    );
+
+    assert_eq!(
+        AnnouncementOptions::parse_web_urls("  , \n ").expect("empty ok"),
+        Vec::<Url>::new()
+    );
+
+    let error = AnnouncementOptions::parse_web_urls("https://example.com, not-a-url")
+        .expect_err("malformed url rejected");
+    assert!(
+        error.contains("not-a-url"),
+        "expected error to name invalid URL, got: {error}"
+    );
+}
+
+#[test]
+fn parse_hashtags_splits_strips_and_deduplicates() {
+    assert_eq!(
+        AnnouncementOptions::parse_hashtags("#rust, nostr  ##rust, #, , #Git"),
+        vec!["rust", "nostr", "Git"]
+    );
 }

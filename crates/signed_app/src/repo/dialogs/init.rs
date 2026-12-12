@@ -6,6 +6,7 @@ use gpui::{
     Styled as _, Task, WeakEntity, Window, div, px,
 };
 use settings::SettingsStore;
+use signed_core::AnnouncementOptions;
 use signed_git::Repo;
 use signed_state::Backend;
 use ui::button::Button;
@@ -28,6 +29,9 @@ pub struct InitRepoDialog {
     local_path: PathBuf,
     name_input: Entity<InputState>,
     desc_input: Entity<InputState>,
+    web_input: Entity<InputState>,
+    hashtags_input: Entity<InputState>,
+    upstream_input: Entity<InputState>,
     relay_input: Entity<InputState>,
     busy: bool,
     error: Option<SharedString>,
@@ -70,6 +74,9 @@ impl InitRepoDialog {
             .build(cx);
 
         let desc_input = InputState::builder().multiline().build(cx);
+        let web_input = InputState::new(cx);
+        let hashtags_input = InputState::new(cx);
+        let upstream_input = InputState::new(cx);
         let relay_input = InputState::new(cx);
 
         cx.new(|cx| {
@@ -85,6 +92,9 @@ impl InitRepoDialog {
                 local_path,
                 name_input,
                 desc_input,
+                web_input,
+                hashtags_input,
+                upstream_input,
                 relay_input,
                 busy: false,
                 error: None,
@@ -144,6 +154,25 @@ impl InitRepoDialog {
             return;
         };
 
+        let web = match AnnouncementOptions::parse_web_urls(self.web_input.read(cx).value()) {
+            Ok(urls) => urls,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+        let hashtags = AnnouncementOptions::parse_hashtags(self.hashtags_input.read(cx).value());
+        let upstream = {
+            let value = self.upstream_input.read(cx).value().trim().to_owned();
+            (!value.is_empty()).then_some(value)
+        };
+        let options = AnnouncementOptions {
+            web,
+            hashtags,
+            upstream,
+        };
+
         self.busy = true;
         self.error = None;
         cx.notify();
@@ -157,6 +186,7 @@ impl InitRepoDialog {
                 servers,
                 default_branch,
                 private,
+                options,
                 cx,
             )
         });
@@ -229,6 +259,9 @@ impl Render for InitRepoDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let name_input = self.name_input.clone();
         let desc_input = self.desc_input.clone();
+        let web_input = self.web_input.clone();
+        let hashtags_input = self.hashtags_input.clone();
+        let upstream_input = self.upstream_input.clone();
         let relay_input = self.relay_input.clone();
         let error = self.error.clone();
         let grasp_state = self.grasp_state.clone();
@@ -289,6 +322,30 @@ impl Render for InitRepoDialog {
                                     .options(branch_options.clone())
                                     .selected(selected_branch.clone())
                                     .placeholder("Select branch"),
+                            ),
+                    )
+                    .child(
+                        Field::new("init-web", "Web URLs")
+                            .description("Optional, comma or space separated")
+                            .child(
+                                Input::new("init-web-input", web_input.clone())
+                                    .placeholder("https://example.com"),
+                            ),
+                    )
+                    .child(
+                        Field::new("init-hashtags", "Hashtags")
+                            .description("Optional, comma or space separated")
+                            .child(
+                                Input::new("init-hashtags-input", hashtags_input.clone())
+                                    .placeholder("rust, nostr"),
+                            ),
+                    )
+                    .child(
+                        Field::new("init-upstream", "Upstream")
+                            .description("Optional fork upstream (naddr, 30617:pubkey:id, or URL)")
+                            .child(
+                                Input::new("init-upstream-input", upstream_input.clone())
+                                    .placeholder("naddr1... or https://..."),
                             ),
                     )
                     .child(

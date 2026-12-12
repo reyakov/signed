@@ -10,7 +10,7 @@ pub mod status;
 pub mod upstream;
 
 pub use addr::RepoAddr;
-pub use announcement::{Announcement, AnnouncementError};
+pub use announcement::{Announcement, AnnouncementError, AnnouncementOptions};
 pub use deletions::Deletions;
 pub use filters::Filters;
 pub use git_event::GitEvent;

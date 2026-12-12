@@ -19,12 +19,12 @@ use nostr::nips::nip19::Nip19Coordinate;
 use nostr_browser_signer::BrowserSigner;
 use nostr_connect::prelude::*;
 use nostr_sdk::prelude::*;
-#[cfg(not(target_arch = "wasm32"))]
-use signed_core::PrivateRelayListError;
 use signed_core::{
     Announcement, Deletions, Filters, KIND_PRIVATE_GIT_RELAY_LIST, PrivateGitRelayList, RepoAddr,
     canonical_repository_url, git_http_authorization,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use signed_core::{AnnouncementOptions, PrivateRelayListError};
 #[cfg(target_arch = "wasm32")]
 use signed_git::WebHttpAuthorizer;
 use signed_git::{GitCache, GitHttpAuth};
@@ -857,6 +857,40 @@ impl Backend {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "announcement event fields")]
+    fn build_announcement_event(
+        repo_id: String,
+        name: String,
+        description: String,
+        clone_urls: Vec<Url>,
+        servers: Vec<RelayUrl>,
+        euc: Option<Sha1Hash>,
+        private: bool,
+        options: &AnnouncementOptions,
+    ) -> EventBuilder {
+        let builder = GitRepositoryAnnouncement {
+            id: repo_id,
+            name: Some(name),
+            description: (!description.is_empty()).then_some(description),
+            web: options.normalized_web(),
+            clone: clone_urls,
+            relays: servers,
+            euc,
+            maintainers: Vec::new(),
+        }
+        .into_event_builder();
+
+        let builder = options.apply_tags(builder);
+
+        if private {
+            builder.tag(["private", "true"])
+        } else {
+            builder
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "repository creation inputs")]
     pub fn create_repository(
         &mut self,
         name: &str,
@@ -864,6 +898,7 @@ impl Backend {
         folder: PathBuf,
         grasp_servers: Vec<RelayUrl>,
         private: bool,
+        options: AnnouncementOptions,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Announcement, PathBuf), Error>> {
         let name = name.trim().to_owned();
@@ -926,20 +961,16 @@ impl Backend {
                 .filter_map(|relay| grasp_clone_url(relay, &owner, &repo_id))
                 .collect();
 
-            let mut announcement_builder = GitRepositoryAnnouncement {
-                id: repo_id.clone(),
-                name: Some(name.clone()),
-                description: (!description.is_empty()).then(|| description.clone()),
-                web: Vec::new(),
-                clone: clone_urls.clone(),
-                relays: servers.clone(),
-                euc: Some(commit_sha),
-                maintainers: Vec::new(),
-            }
-            .into_event_builder();
-            if private {
-                announcement_builder = announcement_builder.tag(["private", "true"]);
-            }
+            let announcement_builder = Self::build_announcement_event(
+                repo_id.clone(),
+                name,
+                description,
+                clone_urls.clone(),
+                servers.clone(),
+                Some(commit_sha),
+                private,
+                &options,
+            );
 
             let auth = if private {
                 let urls: Vec<String> = clone_urls.iter().map(ToString::to_string).collect();
@@ -997,6 +1028,7 @@ impl Backend {
         grasp_servers: Vec<RelayUrl>,
         default_branch: Option<String>,
         private: bool,
+        options: AnnouncementOptions,
         cx: &mut Context<Self>,
     ) -> Task<Result<Announcement, Error>> {
         let name = name.trim().to_owned();
@@ -1047,21 +1079,16 @@ impl Backend {
                 .filter_map(|relay| grasp_clone_url(relay, &owner, &repo_id))
                 .collect();
 
-            let mut announcement_builder = GitRepositoryAnnouncement {
-                id: repo_id.clone(),
-                name: Some(name.clone()),
-                description: (!description.is_empty()).then(|| description.clone()),
-                web: Vec::new(),
-                clone: clone_urls.clone(),
-                relays: servers.clone(),
+            let announcement_builder = Self::build_announcement_event(
+                repo_id.clone(),
+                name,
+                description,
+                clone_urls.clone(),
+                servers.clone(),
                 euc,
-                maintainers: Vec::new(),
-            }
-            .into_event_builder();
-
-            if private {
-                announcement_builder = announcement_builder.tag(["private", "true"]);
-            }
+                private,
+                &options,
+            );
 
             let auth = if private {
                 let urls: Vec<String> = clone_urls.iter().map(ToString::to_string).collect();

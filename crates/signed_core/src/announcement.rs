@@ -6,6 +6,79 @@ use nostr::prelude::*;
 use crate::RepoAddr;
 use crate::upstream::Upstream;
 
+/// Optional metadata included when publishing a repository announcement.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AnnouncementOptions {
+    pub web: Vec<Url>,
+    pub hashtags: Vec<String>,
+    pub upstream: Option<String>,
+}
+
+impl AnnouncementOptions {
+    /// Returns deduplicated web URLs preserving insertion order.
+    pub fn normalized_web(&self) -> Vec<Url> {
+        let mut seen = HashSet::with_capacity(self.web.len());
+        self.web
+            .iter()
+            .filter(|url| seen.insert(*url))
+            .cloned()
+            .collect()
+    }
+
+    /// Trims whitespace and leading `#`, drops blanks, and deduplicates preserving order.
+    pub fn normalized_hashtags(&self) -> Vec<String> {
+        let mut seen = HashSet::with_capacity(self.hashtags.len());
+        self.hashtags
+            .iter()
+            .map(|tag| tag.trim().trim_start_matches('#').trim())
+            .filter(|tag| !tag.is_empty() && seen.insert(*tag))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Appends normalized `t` hashtag tags and an optional `u` upstream tag.
+    pub fn apply_tags(&self, mut builder: EventBuilder) -> EventBuilder {
+        for tag in self.normalized_hashtags() {
+            builder = builder.tag(["t", tag.as_str()]);
+        }
+
+        if let Some(values) = self.upstream.as_deref().and_then(Upstream::to_tag_values) {
+            builder = builder.tag(values);
+        }
+
+        builder
+    }
+
+    /// Parses comma- or whitespace-separated web URLs, deduplicating in order.
+    pub fn parse_web_urls(input: &str) -> Result<Vec<Url>, String> {
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+
+        for token in input
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .filter(|token| !token.is_empty())
+        {
+            let url = Url::parse(token).map_err(|_| format!("`{token}` is not a valid web URL"))?;
+            if seen.insert(url.clone()) {
+                urls.push(url);
+            }
+        }
+
+        Ok(urls)
+    }
+
+    /// Parses comma- or whitespace-separated hashtags, stripping leading `#` and deduplicating.
+    pub fn parse_hashtags(input: &str) -> Vec<String> {
+        let mut seen = HashSet::new();
+        input
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .map(|token| token.trim_start_matches('#'))
+            .filter(|tag| !tag.is_empty() && seen.insert(*tag))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Announcement {
     pub event_id: EventId,
