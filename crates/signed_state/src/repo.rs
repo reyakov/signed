@@ -9,7 +9,6 @@ use std::time::Duration;
 use anyhow::Error;
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::bail;
-#[cfg(not(target_arch = "wasm32"))]
 use gpui::App;
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::AppContext;
@@ -23,7 +22,7 @@ use signed_git::Nip34Binding;
 use signed_git::{Repo, RepoSyncStatus};
 
 use crate::IoSpawn as _;
-use crate::backend::{Backend, BackendEvent};
+use crate::backend::{AnnouncementSyncOutcome, Backend, BackendEvent};
 use crate::bootstrap::user_grasp_list_servers;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::checkouts::CheckoutsStore;
@@ -31,7 +30,6 @@ use crate::patch_series::{MAX_PATCH_EVENT_BYTES, PatchSeries};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::push::PushOutcome;
 use crate::push::{grasp_base_url, grasp06_prs_url, pr_clone_urls};
-#[cfg(not(target_arch = "wasm32"))]
 use crate::repos::RepoListStore;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::state::GitRef;
@@ -85,6 +83,7 @@ pub struct RepoStore {
     pub last_push_warning: Option<String>,
     pub pushing: bool,
     pub cloning: bool,
+    pub syncing_announcement: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub sync_statuses: Vec<CheckoutSyncStatus>,
     // Avoids re-subscribing and re-fetching on every refresh.
@@ -1406,16 +1405,75 @@ impl RepoStore {
         self.track_task(task);
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     fn action_announcement(&self, cx: &App) -> Option<Announcement> {
         let addr = self.addr.as_ref()?;
         self.announcement.clone().or_else(|| {
-            RepoListStore::global(cx)
+            let repo_list = RepoListStore::global(cx);
+            repo_list
                 .read(cx)
                 .announcements
                 .iter()
                 .find(|announcement| announcement.addr() == *addr)
                 .cloned()
+        })
+    }
+
+    /// Reconciles this repository's announcement across its relays and refreshes local state.
+    pub fn sync_announcement(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AnnouncementSyncOutcome, Error>> {
+        if self.syncing_announcement {
+            return Task::ready(Err(anyhow::anyhow!(
+                "An announcement sync is already in progress"
+            )));
+        }
+
+        let Some(addr) = self.addr.clone() else {
+            return self.action_error("This repository is not published to Nostr yet", cx);
+        };
+
+        let announcement = self.action_announcement(cx);
+        let hint_relays = announcement
+            .as_ref()
+            .map(|item| item.relays.clone())
+            .unwrap_or_default();
+        let is_private = announcement.as_ref().is_some_and(|item| item.private);
+
+        self.syncing_announcement = true;
+        self.last_error = None;
+        cx.notify();
+
+        let backend = Backend::global(cx);
+        let sync = backend.update(cx, |backend, cx| {
+            backend.reconcile_announcement(addr, hint_relays, is_private, cx)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let guard = cx.on_drop(&this, |this, cx| {
+                this.syncing_announcement = false;
+                cx.notify();
+            });
+            let result = sync.await;
+
+            this.update(cx, |this, cx| {
+                this.syncing_announcement = false;
+
+                match &result {
+                    Ok(_) => {
+                        this.last_error = None;
+                        this.refresh(cx);
+                    }
+                    Err(error) => {
+                        this.last_error = Some(format!("Announcement sync failed: {error}"));
+                    }
+                }
+
+                cx.notify();
+            })?;
+
+            guard.abort();
+            result
         })
     }
 
@@ -1717,11 +1775,11 @@ impl RepoStore {
         cx.notify();
     }
 
-    fn action_error(
+    fn action_error<T: 'static>(
         &mut self,
         message: impl Into<String>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(), Error>> {
+    ) -> Task<Result<T, Error>> {
         let message = message.into();
         self.last_error = Some(message.clone());
         cx.notify();

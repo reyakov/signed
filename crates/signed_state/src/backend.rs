@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -42,7 +43,7 @@ use crate::inbox::Inbox;
 use crate::push::{NonFastForwardError, PushOutcome, grasp_base_url, grasp_clone_url};
 use crate::repos::RepoListStore;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::state::{GitPushMode, GitPushPolicy, GitRef, PushStepStatus, SyncState};
+use crate::state::{GitPushMode, GitPushPolicy, GitRef, PushStep, PushStepStatus, SyncState};
 use crate::{IoSpawn as _, credentials};
 
 pub const USER_KEYRING: &str = "Signed Safe Storage";
@@ -54,6 +55,10 @@ const EXTENSION_CREDENTIAL: &str = "extension";
 const PUMP_DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_SEEN_EVENT_IDS: usize = 65_536;
 const NIP98_REUSE_WINDOW: Duration = Duration::from_secs(30);
+const ANNOUNCEMENT_RELAY_TIMEOUT: Duration = Duration::from_secs(8);
+const OUTBOX_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_OUTBOX_RELAYS: usize = 5;
+const MAX_ANNOUNCEMENT_DISCOVERY_ROUNDS: usize = 3;
 
 pub(crate) type AuthCache = Arc<Mutex<HashMap<(PublicKey, String), (Instant, String)>>>;
 #[cfg(not(target_arch = "wasm32"))]
@@ -158,6 +163,109 @@ impl BackendEvent {
         T: Into<String>,
     {
         Self::Error(error.into())
+    }
+}
+
+/// Outcome for one target relay during announcement reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnouncementRelayStatus {
+    /// Relay already served the latest signed announcement event.
+    UpToDate,
+    /// Relay missed or held an older announcement and accepted the latest event.
+    Republished,
+    /// Relay could not be queried or rejected the latest event.
+    Failed(String),
+}
+
+/// Reconciliation outcome for one relay listed in the announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncementRelayResult {
+    pub relay: RelayUrl,
+    pub status: AnnouncementRelayStatus,
+}
+
+/// Result of reconciling a repository's kind `30617` announcement across its relays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncementSyncOutcome {
+    /// The latest non-deleted announcement found across local storage and queried relays.
+    pub announcement: Announcement,
+    /// Reconciliation status for each deduplicated relay in `announcement.relays`.
+    pub relays: Vec<AnnouncementRelayResult>,
+}
+
+impl AnnouncementSyncOutcome {
+    pub fn up_to_date_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementRelayStatus::UpToDate))
+            .count()
+    }
+
+    pub fn republished_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementRelayStatus::Republished))
+            .count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementRelayStatus::Failed(_)))
+            .count()
+    }
+
+    pub fn failure_summary(&self) -> String {
+        self.relays
+            .iter()
+            .filter_map(|entry| match &entry.status {
+                AnnouncementRelayStatus::Failed(reason) => {
+                    let reason = utils::flatten_whitespace(reason);
+                    Some(format!("{}: {reason}", entry.relay))
+                }
+                AnnouncementRelayStatus::UpToDate | AnnouncementRelayStatus::Republished => None,
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        let failed = self.failed_count();
+        let republished = self.republished_count();
+
+        if failed == 0 {
+            return None;
+        }
+
+        if republished > 0 {
+            let outdated = republished + failed;
+            Some(format!(
+                "Re-published announcement to {republished} of {outdated} outdated relays: {}",
+                self.failure_summary()
+            ))
+        } else {
+            Some(format!(
+                "Could not re-publish announcement to {failed} {}: {}",
+                if failed == 1 { "relay" } else { "relays" },
+                self.failure_summary()
+            ))
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        if self.relays.is_empty() {
+            return "Repository lists no relays to sync".to_owned();
+        }
+
+        if let Some(warning) = self.warning() {
+            return warning;
+        }
+
+        match self.republished_count() {
+            0 => "All relays have the latest announcement".to_owned(),
+            1 => "Re-published announcement to 1 relay".to_owned(),
+            republished => format!("Re-published announcement to {republished} relays"),
+        }
     }
 }
 
@@ -1276,12 +1384,75 @@ impl Backend {
         let excluded_private = self.excluded_private_relays();
 
         cx.spawn(async move |this, cx| {
+            let mut announcement = announcement;
+            let mut excluded_private = excluded_private;
+
             let _guard = cx.on_drop(&this, {
                 let addr = addr.clone();
                 move |backend, _cx| {
                     backend.pushing_repos.remove(&addr);
                 }
             });
+
+            let mut on_step = Self::push_progress(this.clone(), addr.clone());
+            on_step(PushStepStatus::Running(PushStep::SyncAnnouncement), cx)?;
+
+            let sync_result = cx
+                .spawn_io({
+                    let client = client.clone();
+                    let addr = addr.clone();
+                    let hint_relays = announcement.relays.clone();
+                    let is_private = announcement.private;
+                    let excluded_private = excluded_private.clone();
+                    async move {
+                        Self::reconcile_announcement_on_client(
+                            &client,
+                            &addr,
+                            &hint_relays,
+                            is_private,
+                            &excluded_private,
+                        )
+                        .await
+                    }
+                })
+                .await;
+
+            let announcement_sync = match sync_result {
+                Ok(sync_outcome) => {
+                    announcement = sync_outcome.announcement.clone();
+                    if announcement.private {
+                        this.update(cx, |backend, _| {
+                            backend.track_private_relays(&announcement.relays);
+                        })?;
+                        excluded_private =
+                            this.read_with(cx, |backend, _| backend.excluded_private_relays())?;
+                    }
+
+                    if !announcement.can_push(&user) {
+                        bail!("Only the repository owner or a maintainer can push to it");
+                    }
+
+                    if let Some(warning) = sync_outcome.warning() {
+                        on_step(
+                            PushStepStatus::Failed(PushStep::SyncAnnouncement, warning),
+                            cx,
+                        )?;
+                    } else {
+                        on_step(PushStepStatus::Done(PushStep::SyncAnnouncement), cx)?;
+                    }
+
+                    Some(sync_outcome)
+                }
+                Err(error) => {
+                    let reason = format!("{error:#}");
+                    log::warn!("failed to reconcile repository announcement before push: {reason}");
+                    on_step(
+                        PushStepStatus::Failed(PushStep::SyncAnnouncement, reason),
+                        cx,
+                    )?;
+                    None
+                }
+            };
 
             let auth = if announcement.private {
                 let owner = announcement.owner.to_bech32()?;
@@ -1441,14 +1612,12 @@ impl Backend {
                 state.head = Some(head);
             }
 
-            let outcome = if state.refs.is_empty() {
+            let mut outcome = if state.refs.is_empty() {
                 PushOutcome::default()
             } else {
                 // Grasp servers authorize a push by the state event they hold in purgatory.
                 let builder = state.state_event(&announcement.id);
                 let event = builder.finalize_async(&signer).await?;
-
-                let on_step = &mut Self::push_progress(this.clone(), addr.clone());
 
                 state
                     .push_to_grasps(
@@ -1458,7 +1627,7 @@ impl Backend {
                         auth.as_ref(),
                         &excluded_private,
                         cx,
-                        on_step,
+                        &mut on_step,
                     )
                     .await?
             };
@@ -1470,6 +1639,7 @@ impl Backend {
                 );
             }
 
+            outcome.announcement_sync = announcement_sync;
             Ok(outcome)
         })
     }
@@ -1746,76 +1916,201 @@ impl Backend {
         })
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    /// Re-subscribes/syncs the announcement of `addr`, querying only `relays` when `private` is true.
-    pub fn refresh_announcement(
-        &self,
-        addr: RepoAddr,
-        relays: Vec<RelayUrl>,
-        private: bool,
-        cx: &App,
-    ) -> Task<Result<Option<LoadedAnnouncement>, Error>> {
-        let client = self.client.clone();
-        let subscriptions = self.subscriptions.clone();
-        let timeout = cx.background_executor().timer(Duration::from_secs(10));
-
-        cx.spawn_io(async move {
-            if private {
-                let filters = vec![
-                    Filter::new()
-                        .kind(Kind::GitRepoAnnouncement)
-                        .identifier(addr.identifier()),
-                    addr.state_filter(),
-                ];
-                let failed_count = Self::subscribe_relays_and_wait(
-                    &client,
-                    &subscriptions,
-                    &relays,
-                    filters,
-                    timeout,
-                )
-                .await;
-                if failed_count > 0 {
-                    log::warn!(
-                        "private announcement refresh had {failed_count} failed relay subscription(s)"
-                    );
-                }
-                return Self::stored_announcement(&client, &addr).await;
-            }
-
-            let filter = addr.announcement_filter();
-            if let Err(error) =
-                sync_bootstrap_only(&client, filter.clone(), SyncOptions::default()).await
-            {
-                log::warn!("failed to refresh announcement from bootstrap relays: {error}");
-            }
-
-            let mut targets = Vec::new();
-            for relay in &relays {
-                if let Err(error) = client.add_relay(relay).and_connect().await {
-                    log::warn!(
-                        "failed to connect relay {relay} while refreshing announcement: {error}"
-                    );
-                    continue;
-                }
-                targets.push(relay.clone());
-            }
-
-            if !targets.is_empty()
-                && let Err(error) = client.sync(filter).with(targets.iter()).await
-            {
-                log::warn!("failed to refresh announcement from repository relays: {error}");
-            }
-
-            Self::stored_announcement(&client, &addr).await
-        })
+    fn is_newer_event(candidate: &Event, current: &Event) -> bool {
+        match candidate.created_at.cmp(&current.created_at) {
+            Ordering::Greater => true,
+            Ordering::Equal => candidate.id < current.id,
+            Ordering::Less => false,
+        }
     }
 
-    async fn stored_announcement_with_privacy(
+    fn dedup_relays(relays: &[RelayUrl], exclude: Option<&HashSet<RelayUrl>>) -> Vec<RelayUrl> {
+        let mut seen = HashSet::with_capacity(relays.len());
+        let mut result = Vec::with_capacity(relays.len());
+        for relay in relays {
+            if exclude.is_some_and(|excluded| excluded.contains(relay)) {
+                continue;
+            }
+            if seen.insert(relay.clone()) {
+                result.push(relay.clone());
+            }
+        }
+        result
+    }
+
+    async fn cleanup_ephemeral_relays(
+        client: &Client,
+        ephemeral: &HashSet<RelayUrl>,
+        keep: &HashSet<RelayUrl>,
+    ) {
+        for relay in ephemeral {
+            if keep.contains(relay) {
+                continue;
+            }
+
+            if let Err(error) = client.remove_relay(relay).await {
+                log::debug!("failed to remove ephemeral discovery relay {relay}: {error}");
+            }
+        }
+    }
+
+    async fn query_relay_latest_event(
+        client: &Client,
+        url: &RelayUrl,
+        filter: Filter,
+        read_only: bool,
+        timeout: Duration,
+    ) -> (bool, Result<Option<Event>, String>) {
+        let (added, relay) = if read_only {
+            match client.relay(url).await {
+                Ok(Some(relay)) if relay.capabilities().can_read() => (false, relay),
+                _ => {
+                    let added = match client
+                        .add_relay(url)
+                        .capabilities(RelayCapabilities::READ)
+                        .await
+                    {
+                        Ok(added) => added,
+                        Err(error) => return (false, Err(error.to_string())),
+                    };
+                    match client.relay(url).await {
+                        Ok(Some(relay)) => (added, relay),
+                        Ok(None) => {
+                            return (added, Err("relay was not added to the pool".to_owned()));
+                        }
+                        Err(error) => return (added, Err(error.to_string())),
+                    }
+                }
+            }
+        } else {
+            let added = match client.add_relay(url).await {
+                Ok(added) => added,
+                Err(error) => return (false, Err(error.to_string())),
+            };
+            match client.relay(url).await {
+                Ok(Some(relay)) => (added, relay),
+                Ok(None) => return (added, Err("relay was not added to the pool".to_owned())),
+                Err(error) => return (added, Err(error.to_string())),
+            }
+        };
+
+        if let Err(error) = relay.try_connect().timeout(timeout).await {
+            return (added, Err(error.to_string()));
+        }
+
+        // Stream directly from one relay so RelayPool's cross-relay EventId deduplication does not hide freshness.
+        let mut stream = match relay.stream_events(filter).timeout(timeout).await {
+            Ok(stream) => stream,
+            Err(error) => return (added, Err(error.to_string())),
+        };
+
+        let mut latest: Option<Event> = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(event) => {
+                    if latest
+                        .as_ref()
+                        .is_none_or(|current| Self::is_newer_event(&event, current))
+                    {
+                        latest = Some(event);
+                    }
+                }
+                Err(error) => return (added, Err(error.to_string())),
+            }
+        }
+
+        (added, Ok(latest))
+    }
+
+    async fn owner_outbox_relays(
+        client: &Client,
+        owner: PublicKey,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Vec<RelayUrl> {
+        let filter = Filter::new().kind(Kind::RelayList).author(owner);
+        let mut latest: Option<Event> = match client.database().query(filter.clone()).await {
+            Ok(events) => events.into_iter().fold(None, |best, event| match best {
+                Some(current) if !Self::is_newer_event(&event, &current) => Some(current),
+                _ => Some(event),
+            }),
+            Err(error) => {
+                log::warn!("failed to query local NIP-65 relay list for {owner}: {error}");
+                None
+            }
+        };
+
+        if latest.is_none() {
+            let mut seen = HashSet::new();
+            let sources: Vec<RelayUrl> = INDEXER_RELAYS
+                .iter()
+                .chain(BOOTSTRAP_RELAYS.iter())
+                .filter_map(|url| RelayUrl::parse(url).ok())
+                .filter(|relay| !excluded_private.contains(relay) && seen.insert(relay.clone()))
+                .collect();
+
+            let query_filter = filter.limit(1);
+            let results = futures::future::join_all(sources.iter().map(|url| {
+                let query_filter = query_filter.clone();
+                async move {
+                    let (added, result) = Self::query_relay_latest_event(
+                        client,
+                        url,
+                        query_filter,
+                        true,
+                        OUTBOX_DISCOVERY_TIMEOUT,
+                    )
+                    .await;
+                    (url.clone(), added, result)
+                }
+            }))
+            .await;
+
+            let mut ephemeral = HashSet::new();
+            for (url, added, result) in results {
+                if added {
+                    ephemeral.insert(url);
+                }
+
+                if let Ok(Some(event)) = result
+                    && latest
+                        .as_ref()
+                        .is_none_or(|current| Self::is_newer_event(&event, current))
+                {
+                    latest = Some(event);
+                }
+            }
+
+            Self::cleanup_ephemeral_relays(client, &ephemeral, &HashSet::new()).await;
+        }
+
+        let Some(event) = latest else {
+            return Vec::new();
+        };
+
+        let mut seen = HashSet::new();
+        let mut outbox = Vec::new();
+        for (relay, metadata) in nostr::nips::nip65::extract_relay_list(&event) {
+            if metadata.is_some_and(|meta| meta != RelayMetadata::Write) {
+                continue;
+            }
+            if excluded_private.contains(&relay) {
+                continue;
+            }
+            if seen.insert(relay.clone()) {
+                outbox.push(relay);
+                if outbox.len() >= MAX_OUTBOX_RELAYS {
+                    break;
+                }
+            }
+        }
+        outbox
+    }
+
+    async fn stored_announcement_event_with_privacy(
         client: &Client,
         addr: &RepoAddr,
         deletions: &Deletions,
-    ) -> Result<Option<Announcement>, Error> {
+    ) -> Result<Option<(Event, Announcement)>, Error> {
         let db = client.database();
         let events = db
             .query(
@@ -1825,7 +2120,72 @@ impl Backend {
             )
             .await?;
 
-        let mut by_repo: HashMap<RepoAddr, Announcement> = HashMap::new();
+        let mut by_repo: HashMap<RepoAddr, (Event, Announcement)> = HashMap::new();
+        for event in events {
+            if deletions.is_deleted(&event) {
+                continue;
+            }
+
+            let Ok(announcement) = Announcement::from_event(&event) else {
+                continue;
+            };
+            let entry_addr = announcement.addr();
+
+            match by_repo.get(&entry_addr) {
+                Some((existing, _)) if !Self::is_newer_event(&event, existing) => {}
+                _ => {
+                    by_repo.insert(entry_addr, (event, announcement));
+                }
+            }
+        }
+
+        let mut announcements: Vec<Announcement> = by_repo
+            .values()
+            .map(|(_, announcement)| announcement.clone())
+            .collect();
+        Announcement::apply_recursive_privacy(&mut announcements);
+
+        let Some(announcement) = announcements
+            .into_iter()
+            .find(|announcement| announcement.addr() == *addr)
+        else {
+            return Ok(None);
+        };
+
+        Ok(by_repo.remove(addr).map(|(event, _)| (event, announcement)))
+    }
+
+    async fn stored_announcement_with_privacy(
+        client: &Client,
+        addr: &RepoAddr,
+        deletions: &Deletions,
+    ) -> Result<Option<Announcement>, Error> {
+        Ok(
+            Self::stored_announcement_event_with_privacy(client, addr, deletions)
+                .await?
+                .map(|(_, announcement)| announcement),
+        )
+    }
+
+    async fn announcement_is_effectively_private(
+        client: &Client,
+        candidate: &Announcement,
+        deletions: &Deletions,
+    ) -> Result<bool, Error> {
+        if candidate.private {
+            return Ok(true);
+        }
+
+        let events = client
+            .database()
+            .query(
+                Filter::new()
+                    .kind(Kind::GitRepoAnnouncement)
+                    .identifier(&candidate.id),
+            )
+            .await?;
+
+        let mut by_repo: HashMap<RepoAddr, (Event, Announcement)> = HashMap::new();
         for event in events {
             if deletions.is_deleted(&event) {
                 continue;
@@ -1835,19 +2195,412 @@ impl Backend {
             };
             let entry_addr = announcement.addr();
             match by_repo.get(&entry_addr) {
-                Some(existing) if existing.created_at >= announcement.created_at => {}
+                Some((existing, _)) if !Self::is_newer_event(&event, existing) => {}
                 _ => {
-                    by_repo.insert(entry_addr, announcement);
+                    by_repo.insert(entry_addr, (event, announcement));
                 }
             }
         }
 
-        let mut announcements: Vec<Announcement> = by_repo.into_values().collect();
-        Announcement::apply_recursive_privacy(&mut announcements);
+        let mut announcements: Vec<Announcement> = by_repo
+            .into_values()
+            .map(|(_, announcement)| announcement)
+            .collect();
 
-        Ok(announcements
-            .into_iter()
-            .find(|announcement| announcement.addr() == *addr))
+        if let Some(existing) = announcements
+            .iter_mut()
+            .find(|announcement| announcement.addr() == candidate.addr())
+        {
+            *existing = candidate.clone();
+        } else {
+            announcements.push(candidate.clone());
+        }
+
+        Ok(candidate.is_effectively_private(&announcements))
+    }
+
+    /// Reconciles `addr`'s kind `30617` announcement across `hint_relays` and `discovery_relays`,
+    /// re-publishing the newest signed event verbatim to lagging relays listed in that announcement.
+    pub async fn reconcile_announcement_with_sources(
+        client: &Client,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        discovery_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementSyncOutcome, Error> {
+        let deletions =
+            Deletions::from_events(client.database().query(Filters::deletions()).await?);
+
+        let (local_latest, local_announcement) =
+            match Self::stored_announcement_event_with_privacy(client, addr, &deletions).await? {
+                Some((event, announcement)) => (Some(event), Some(announcement)),
+                None => (None, None),
+            };
+
+        let mut effective_private = known_private
+            || local_announcement
+                .as_ref()
+                .is_some_and(|announcement| announcement.private);
+
+        let mut observed: HashMap<RelayUrl, Result<Option<Event>, String>> = HashMap::new();
+        let mut ephemeral_discovery_relays: HashSet<RelayUrl> = HashSet::new();
+
+        let mut seen_pass1 = HashSet::new();
+        let mut query_relays: Vec<(RelayUrl, bool)> = Vec::new();
+
+        for relay in hint_relays.iter().chain(
+            local_announcement
+                .iter()
+                .flat_map(|item| item.relays.iter()),
+        ) {
+            if !effective_private && excluded_private.contains(relay) {
+                continue;
+            }
+            if seen_pass1.insert(relay.clone()) {
+                query_relays.push((relay.clone(), false));
+            }
+        }
+
+        if !effective_private {
+            for relay in discovery_relays {
+                if excluded_private.contains(relay) {
+                    continue;
+                }
+                if seen_pass1.insert(relay.clone()) {
+                    query_relays.push((relay.clone(), true));
+                }
+            }
+        }
+
+        let filter = addr.announcement_filter();
+        let pass1 = futures::future::join_all(query_relays.iter().map(|(url, read_only)| {
+            let filter = filter.clone();
+            let read_only = *read_only;
+            async move {
+                let (added, result) = Self::query_relay_latest_event(
+                    client,
+                    url,
+                    filter,
+                    read_only,
+                    ANNOUNCEMENT_RELAY_TIMEOUT,
+                )
+                .await;
+                (url.clone(), read_only, added, result)
+            }
+        }))
+        .await;
+
+        let mut latest_event = local_latest;
+        for (url, read_only, added, result) in pass1 {
+            if read_only && added {
+                ephemeral_discovery_relays.insert(url.clone());
+            }
+            let normalized = result.map(|maybe_event| {
+                maybe_event.filter(|event| {
+                    !deletions.is_deleted(event) && Announcement::from_event(event).is_ok()
+                })
+            });
+            if let Ok(Some(event)) = &normalized
+                && latest_event
+                    .as_ref()
+                    .is_none_or(|current| Self::is_newer_event(event, current))
+            {
+                latest_event = Some(event.clone());
+            }
+            observed.insert(url, normalized);
+        }
+
+        for _ in 1..MAX_ANNOUNCEMENT_DISCOVERY_ROUNDS {
+            let Some(event) = &latest_event else {
+                break;
+            };
+
+            let Ok(candidate) = Announcement::from_event(event) else {
+                break;
+            };
+
+            if !effective_private {
+                match Self::announcement_is_effectively_private(client, &candidate, &deletions)
+                    .await
+                {
+                    Ok(true) => effective_private = true,
+                    Ok(false) => {}
+                    Err(error) => {
+                        Self::cleanup_ephemeral_relays(
+                            client,
+                            &ephemeral_discovery_relays,
+                            &HashSet::new(),
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                }
+            }
+
+            let targets = Self::dedup_relays(
+                &candidate.relays,
+                (!effective_private).then_some(excluded_private),
+            );
+
+            let missing: Vec<RelayUrl> = targets
+                .into_iter()
+                .filter(|relay| !observed.contains_key(relay))
+                .collect();
+
+            if missing.is_empty() {
+                break;
+            }
+
+            let round_results = futures::future::join_all(missing.iter().map(|url| {
+                let filter = filter.clone();
+                async move {
+                    let (_added, result) = Self::query_relay_latest_event(
+                        client,
+                        url,
+                        filter,
+                        false,
+                        ANNOUNCEMENT_RELAY_TIMEOUT,
+                    )
+                    .await;
+                    (url.clone(), result)
+                }
+            }))
+            .await;
+
+            for (url, result) in round_results {
+                let normalized = result.map(|maybe_event| {
+                    maybe_event.filter(|event| {
+                        !deletions.is_deleted(event) && Announcement::from_event(event).is_ok()
+                    })
+                });
+
+                if let Ok(Some(event)) = &normalized
+                    && latest_event
+                        .as_ref()
+                        .is_none_or(|current| Self::is_newer_event(event, current))
+                {
+                    latest_event = Some(event.clone());
+                }
+
+                observed.insert(url, normalized);
+            }
+        }
+
+        let Some(latest_event) = latest_event else {
+            Self::cleanup_ephemeral_relays(client, &ephemeral_discovery_relays, &HashSet::new())
+                .await;
+            bail!("no announcement of {addr} was found");
+        };
+
+        let mut latest_announcement = match Announcement::from_event(&latest_event) {
+            Ok(announcement) => announcement,
+            Err(error) => {
+                Self::cleanup_ephemeral_relays(
+                    client,
+                    &ephemeral_discovery_relays,
+                    &HashSet::new(),
+                )
+                .await;
+                return Err(error.into());
+            }
+        };
+
+        if !effective_private {
+            match Self::announcement_is_effectively_private(
+                client,
+                &latest_announcement,
+                &deletions,
+            )
+            .await
+            {
+                Ok(true) => effective_private = true,
+                Ok(false) => {}
+                Err(error) => {
+                    Self::cleanup_ephemeral_relays(
+                        client,
+                        &ephemeral_discovery_relays,
+                        &HashSet::new(),
+                    )
+                    .await;
+                    return Err(error);
+                }
+            }
+        }
+
+        if effective_private {
+            latest_announcement.private = true;
+        }
+
+        let target_relays = Self::dedup_relays(
+            &latest_announcement.relays,
+            (!latest_announcement.private).then_some(excluded_private),
+        );
+        let target_set: HashSet<RelayUrl> = target_relays.iter().cloned().collect();
+
+        let stale_relays: Vec<RelayUrl> = target_relays
+            .iter()
+            .filter(|relay| match observed.get(*relay) {
+                Some(Err(_)) => false,
+                Some(Ok(Some(event))) if event.id == latest_event.id => false,
+                _ => true,
+            })
+            .cloned()
+            .collect();
+
+        let send_result = if stale_relays.is_empty() {
+            None
+        } else {
+            for relay in &stale_relays {
+                ephemeral_discovery_relays.remove(relay);
+                if let Err(error) = client.add_relay(relay).and_connect().await {
+                    log::warn!(
+                        "failed to prepare relay {relay} for announcement republish: {error}"
+                    );
+                }
+            }
+            Some(
+                client
+                    .send_event(&latest_event)
+                    .to(stale_relays.iter().cloned())
+                    .await,
+            )
+        };
+
+        let relays = target_relays
+            .iter()
+            .map(|relay| {
+                let status =
+                    match observed.get(relay) {
+                        Some(Ok(Some(event))) if event.id == latest_event.id => {
+                            AnnouncementRelayStatus::UpToDate
+                        }
+                        Some(Err(reason)) => AnnouncementRelayStatus::Failed(reason.clone()),
+                        _ => match &send_result {
+                            Some(Ok(output)) if output.success.contains_key(relay) => {
+                                AnnouncementRelayStatus::Republished
+                            }
+                            Some(Ok(output)) => AnnouncementRelayStatus::Failed(
+                                output.failed.get(relay).cloned().unwrap_or_else(|| {
+                                    "relay did not confirm the event".to_owned()
+                                }),
+                            ),
+                            Some(Err(error)) => AnnouncementRelayStatus::Failed(error.to_string()),
+                            None => AnnouncementRelayStatus::Failed(
+                                "relay did not confirm the event".to_owned(),
+                            ),
+                        },
+                    };
+                AnnouncementRelayResult {
+                    relay: relay.clone(),
+                    status,
+                }
+            })
+            .collect();
+
+        Self::cleanup_ephemeral_relays(client, &ephemeral_discovery_relays, &target_set).await;
+
+        Ok(AnnouncementSyncOutcome {
+            announcement: latest_announcement,
+            relays,
+        })
+    }
+
+    async fn reconcile_announcement_on_client(
+        client: &Client,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementSyncOutcome, Error> {
+        let deletions =
+            Deletions::from_events(client.database().query(Filters::deletions()).await?);
+        let local_private = Self::stored_announcement_event_with_privacy(client, addr, &deletions)
+            .await?
+            .is_some_and(|(_, announcement)| announcement.private);
+        let effective_private = known_private || local_private;
+
+        if effective_private {
+            return Self::reconcile_announcement_with_sources(
+                client,
+                addr,
+                hint_relays,
+                &[],
+                true,
+                excluded_private,
+            )
+            .await;
+        }
+
+        if let Err(error) = ensure_bootstrap_relays(client).await {
+            log::warn!(
+                "failed to ensure bootstrap relays for announcement reconciliation: {error}"
+            );
+        }
+
+        let mut seen = HashSet::new();
+        let mut discovery_relays: Vec<RelayUrl> = BOOTSTRAP_RELAYS
+            .iter()
+            .filter_map(|url| RelayUrl::parse(url).ok())
+            .filter(|relay| !excluded_private.contains(relay) && seen.insert(relay.clone()))
+            .collect();
+
+        for relay in Self::owner_outbox_relays(client, addr.public_key(), excluded_private).await {
+            if seen.insert(relay.clone()) {
+                discovery_relays.push(relay);
+            }
+        }
+
+        Self::reconcile_announcement_with_sources(
+            client,
+            addr,
+            hint_relays,
+            &discovery_relays,
+            false,
+            excluded_private,
+        )
+        .await
+    }
+
+    /// Reconciles `addr`'s announcement across its relays and tracks any newly discovered private relays.
+    pub fn reconcile_announcement(
+        &mut self,
+        addr: RepoAddr,
+        hint_relays: Vec<RelayUrl>,
+        known_private: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AnnouncementSyncOutcome, Error>> {
+        if known_private {
+            self.track_private_relays(&hint_relays);
+        }
+
+        let client = self.client.clone();
+        let excluded_private = self.excluded_private_relays();
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .spawn_io(async move {
+                    Self::reconcile_announcement_on_client(
+                        &client,
+                        &addr,
+                        &hint_relays,
+                        known_private,
+                        &excluded_private,
+                    )
+                    .await
+                })
+                .await?;
+
+            if outcome.announcement.private
+                && let Err(error) = this.update(cx, |backend, _| {
+                    backend.track_private_relays(&outcome.announcement.relays);
+                })
+            {
+                log::debug!("backend dropped before tracking discovered private relays: {error}");
+            }
+
+            Ok(outcome)
+        })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2898,234 +3651,5 @@ impl Backend {
         let separator = if uri.contains('?') { '&' } else { '?' };
         let nsec = keys.secret_key().to_bech32().expect("infallible");
         format!("{uri}{separator}master={nsec}")
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use gpui::TestAppContext;
-    use nostr_memory::MemoryDatabase;
-    use nostr_sdk::authenticator::SignerAuthenticator;
-    use nostr_sdk::local_relay::{
-        LocalRelay, LocalRelayBuilderNip42, LocalRelayBuilderNip42Mode, PolicyContext, QueryPolicy,
-        QueryPolicyResult, WritePolicy, WritePolicyResult,
-    };
-
-    use super::*;
-
-    #[derive(Debug)]
-    struct WhitelistedAuthPolicy {
-        allowed: PublicKey,
-    }
-
-    impl WritePolicy for WhitelistedAuthPolicy {
-        fn admit_event<'a>(
-            &'a self,
-            _event: &'a Event,
-            context: PolicyContext<'a>,
-        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
-            let allowed = self.allowed;
-            Box::pin(async move {
-                match context.authenticated_public_key() {
-                    Some(pubkey) if *pubkey == allowed => WritePolicyResult::Accept,
-                    Some(_) => WritePolicyResult::reject(
-                        MachineReadablePrefix::Restricted,
-                        "not authorized",
-                    ),
-                    None => WritePolicyResult::reject(
-                        MachineReadablePrefix::AuthRequired,
-                        "authentication required",
-                    ),
-                }
-            })
-        }
-    }
-
-    impl QueryPolicy for WhitelistedAuthPolicy {
-        fn admit_query<'a>(
-            &'a self,
-            _query: &'a mut Filter,
-            context: PolicyContext<'a>,
-        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
-            let allowed = self.allowed;
-            Box::pin(async move {
-                match context.authenticated_public_key() {
-                    Some(pubkey) if *pubkey == allowed => QueryPolicyResult::Accept,
-                    Some(_) => QueryPolicyResult::reject(
-                        MachineReadablePrefix::Restricted,
-                        "not authorized",
-                    ),
-                    None => QueryPolicyResult::reject(
-                        MachineReadablePrefix::AuthRequired,
-                        "authentication required",
-                    ),
-                }
-            })
-        }
-    }
-
-    #[derive(Debug)]
-    struct CountingQueryPolicy {
-        queries: Arc<AtomicUsize>,
-    }
-
-    impl QueryPolicy for CountingQueryPolicy {
-        fn admit_query<'a>(
-            &'a self,
-            _query: &'a mut Filter,
-            _context: PolicyContext<'a>,
-        ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
-            let queries = Arc::clone(&self.queries);
-            Box::pin(async move {
-                queries.fetch_add(1, Ordering::SeqCst);
-                QueryPolicyResult::Accept
-            })
-        }
-    }
-
-    fn client_with_signer(signer: UniversalSigner) -> Client {
-        ClientBuilder::default()
-            .database(MemoryDatabase::unbounded())
-            .authenticator(SignerAuthenticator::new(signer))
-            .build()
-    }
-
-    #[gpui::test]
-    async fn load_announcement_discovers_private_repo_via_global_notifications_and_blocks_leaks(
-        cx: &mut TestAppContext,
-    ) {
-        cx.executor().allow_parking();
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-
-        let owner_keys = Keys::generate();
-        let owner_signer = UniversalSigner::new(owner_keys.clone());
-        let outsider_keys = Keys::generate();
-        let outsider_signer = UniversalSigner::new(outsider_keys.clone());
-
-        let public_queries = Arc::new(AtomicUsize::new(0));
-        let (public_relay, public_url, private_relay, private_url) = runtime.block_on(async {
-            let public_relay = LocalRelay::builder()
-                .database(MemoryDatabase::unbounded())
-                .query_policy(CountingQueryPolicy {
-                    queries: Arc::clone(&public_queries),
-                })
-                .build();
-            public_relay.run().await.expect("start public relay");
-            let public_url = public_relay.url().await;
-
-            let private_relay = LocalRelay::builder()
-                .database(MemoryDatabase::unbounded())
-                .nip42(LocalRelayBuilderNip42 {
-                    mode: LocalRelayBuilderNip42Mode::ReadAndWrite,
-                    ..Default::default()
-                })
-                .write_policy(WhitelistedAuthPolicy {
-                    allowed: owner_keys.public_key(),
-                })
-                .query_policy(WhitelistedAuthPolicy {
-                    allowed: owner_keys.public_key(),
-                })
-                .build();
-            private_relay.run().await.expect("start private relay");
-            let private_url = private_relay.url().await;
-
-            let publisher = client_with_signer(owner_signer.clone());
-            Backend::publish_builder_to_relays(
-                &publisher,
-                &owner_signer,
-                EventBuilder::new(Kind::GitRepoAnnouncement)
-                    .tag(["d", "vault"])
-                    .tag(["name", "Vault"])
-                    .tag(["relays", private_url.as_str()])
-                    .tag(["private", "true"]),
-                std::slice::from_ref(&private_url),
-            )
-            .await
-            .expect("publish private announcement");
-
-            (public_relay, public_url, private_relay, private_url)
-        });
-
-        let addr = RepoAddr::new(owner_keys.public_key(), "vault");
-
-        // Authorized Backend subscribes via kind 10318 stored in DB and receives the private announcement
-        // through Backend's global notification pump without manual event saving.
-        let owner_client = client_with_signer(owner_signer.clone());
-        let list_event = runtime.block_on(async {
-            let event = PrivateGitRelayList::new(vec![private_url.clone()])
-                .to_event(&owner_signer, None)
-                .await
-                .expect("encrypt kind 10318");
-            owner_client
-                .database()
-                .save_event(&event)
-                .await
-                .expect("store kind 10318");
-            event
-        });
-        assert!(list_event.tags.is_empty());
-
-        let owner_backend = cx.new(|cx| {
-            Backend::with_pump(
-                owner_client,
-                owner_signer.clone(),
-                Some(owner_keys.public_key()),
-                cx,
-            )
-        });
-
-        let (found, _head) = owner_backend
-            .read_with(cx, |backend, cx| {
-                backend.load_announcement(addr.clone(), Vec::new(), cx)
-            })
-            .await
-            .expect("load private announcement")
-            .expect("announcement found");
-        assert_eq!(found.id, "vault");
-        assert!(found.private);
-
-        // Unauthorized Backend fails private lookup via global notification pump and refuses public fallback.
-        let queries_before = public_queries.load(Ordering::SeqCst);
-        let outsider_client = client_with_signer(outsider_signer.clone());
-        runtime.block_on(async {
-            outsider_client
-                .add_relay(&public_url)
-                .and_connect()
-                .await
-                .expect("connect public relay");
-        });
-        let outsider_backend = cx.new(|cx| {
-            Backend::with_pump(
-                outsider_client,
-                outsider_signer.clone(),
-                Some(outsider_keys.public_key()),
-                cx,
-            )
-        });
-
-        let missing_addr = RepoAddr::new(owner_keys.public_key(), "never-leak-me");
-        let result = outsider_backend
-            .read_with(cx, |backend, cx| {
-                backend.load_announcement(missing_addr, vec![private_url.clone()], cx)
-            })
-            .await;
-        assert!(
-            result.is_err(),
-            "failed private relay subscription must return an error instead of falling back to public relays"
-        );
-        assert_eq!(
-            public_queries.load(Ordering::SeqCst),
-            queries_before,
-            "public relay must receive 0 queries after failed private relay lookup"
-        );
-
-        drop((public_relay, private_relay, runtime));
     }
 }

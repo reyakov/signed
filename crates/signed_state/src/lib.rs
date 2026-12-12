@@ -13,7 +13,10 @@ mod repo;
 mod repos;
 mod state;
 
-pub use backend::{Backend, BackendEvent};
+pub use backend::{
+    AnnouncementRelayResult, AnnouncementRelayStatus, AnnouncementSyncOutcome, Backend,
+    BackendEvent,
+};
 pub use bootstrap::{
     subscribe_relays_eose, sync_bootstrap_only, user_grasp_list_servers, user_private_git_relays,
 };

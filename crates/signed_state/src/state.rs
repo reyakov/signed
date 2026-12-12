@@ -49,6 +49,8 @@ pub enum GitPushPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushStep {
     AnnounceRepository,
+    /// Reconcile the repository announcement across its relays.
+    SyncAnnouncement,
     /// Publish the state event to one grasp server.
     StageStateEvent(RelayUrl),
     /// Git push to one grasp server.
@@ -68,6 +70,7 @@ impl PushStep {
     pub fn label(&self) -> String {
         match self {
             Self::AnnounceRepository => "Announce repository".to_owned(),
+            Self::SyncAnnouncement => "Sync repository announcement".to_owned(),
             Self::StageStateEvent(relay) => format!("Publish state event -> {relay}"),
             Self::BroadcastStateEvent => "Publish state event to relays".to_owned(),
             Self::PushObjects(relay) => format!(

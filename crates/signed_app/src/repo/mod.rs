@@ -48,6 +48,7 @@ use ui::popover::Popover;
 use ui::sidebar::{Sidebar, SidebarEntry};
 use ui::spinner::Spinner;
 use ui::theme::ActiveTheme as _;
+use ui::toast::Toast;
 use ui::tooltip::Tooltip;
 
 mod about;
@@ -178,6 +179,7 @@ pub struct RepoDetailView {
     browsed_commit: Option<FileCommit>,
     refs: RefSwitcher,
     tasks: Vec<Task<Result<(), Error>>>,
+    sync_announcement_task: Option<Task<()>>,
     /// Profiles rendered by the header and maintainers.
     pub(super) directory: Entity<ProfileDirectory>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -341,6 +343,7 @@ impl RepoDetailView {
             browsed_commit: None,
             refs,
             tasks: Vec::new(),
+            sync_announcement_task: None,
             directory: ProfileDirectory::new(cx),
             #[cfg(not(target_arch = "wasm32"))]
             sync_progress: false,
@@ -1478,6 +1481,36 @@ impl RepoDetailView {
         self.tasks.push(task);
     }
 
+    fn sync_announcement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.store.read(cx).syncing_announcement {
+            return;
+        }
+
+        self.error = None;
+        cx.notify();
+
+        let sync = self
+            .store
+            .update(cx, |store, cx| store.sync_announcement(cx));
+
+        self.sync_announcement_task =
+            Some(cx.spawn_in(window, async move |this, cx| match sync.await {
+                Ok(outcome) => {
+                    let icon = if outcome.failed_count() > 0 || outcome.relays.is_empty() {
+                        IconRole::Warning
+                    } else {
+                        IconRole::Check
+                    };
+                    log_dropped(this.update_in(cx, |_this, _window, cx| {
+                        cx.toast(Toast::new(outcome.summary()).icon(icon));
+                    }));
+                }
+                Err(_) => {
+                    log_dropped(this.update(cx, |_, cx| cx.notify()));
+                }
+            }));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn push_repository(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
@@ -1942,6 +1975,7 @@ impl RepoDetailView {
         let description = header.description.clone();
 
         let announcement_for_menu = Arc::clone(&header.announcement);
+        let store_for_menu = self.store.clone();
         let weak_menu_items = cx.weak_entity();
         let weak_craft = cx.weak_entity();
         let ngit_for_popover = ngit_command.clone();
@@ -2091,6 +2125,30 @@ impl RepoDetailView {
                                         }
                                     }
                                 })];
+
+                                if !announcement_for_menu.private || current_user.is_some() {
+                                    let syncing_announcement =
+                                        store_for_menu.read(cx).syncing_announcement;
+
+                                    items.push(
+                                        MenuItem::new("Sync announcement")
+                                            .disabled(syncing_announcement)
+                                            .handler({
+                                                let weak = weak_menu_items.clone();
+                                                move |window, cx| {
+                                                    if let Err(error) =
+                                                        weak.update(cx, |this, cx| {
+                                                            this.sync_announcement(window, cx);
+                                                        })
+                                                    {
+                                                        log::warn!(
+                                                            "failed to sync announcement: {error}"
+                                                        );
+                                                    }
+                                                }
+                                            }),
+                                    );
+                                }
 
                                 #[cfg(not(target_arch = "wasm32"))]
                                 if can_push {

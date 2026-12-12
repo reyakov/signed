@@ -481,7 +481,7 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     )
     .await?;
 
-    let (mut announcement, mut head) = load_announcement(&backend, &addr, &[], cx)
+    let (mut announcement, head) = load_announcement(&backend, &addr, &[], cx)
         .await?
         .with_context(|| format!("no announcement of {addr} was found"))?;
 
@@ -489,15 +489,12 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         let refresh_addr = addr.clone();
         let relays = announcement.relays.clone();
         let is_private = announcement.private;
-        if let Some((refreshed, refreshed_head)) = backend
-            .read_with(cx, |backend, cx| {
-                backend.refresh_announcement(refresh_addr, relays, is_private, cx)
+        let synced = backend
+            .update(cx, |backend, cx| {
+                backend.reconcile_announcement(refresh_addr, relays, is_private, cx)
             })
-            .await?
-        {
-            announcement = refreshed;
-            head = refreshed_head;
-        }
+            .await?;
+        announcement = synced.announcement;
     }
 
     if !announcement.can_push(&user) {
@@ -523,6 +520,14 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
             backend.push_checkout_commit(announcement, path, head, commit.clone(), args.force, cx)
         })
         .await?;
+
+    if let Some(sync) = &outcome.announcement_sync {
+        if let Some(warning) = sync.warning() {
+            eprintln!("warning: {warning}");
+        } else if sync.republished_count() > 0 {
+            println!("{}", sync.summary());
+        }
+    }
 
     println!(
         "synced {branch} up to {}",

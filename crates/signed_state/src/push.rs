@@ -5,6 +5,8 @@ use nostr::prelude::Url;
 use nostr_sdk::prelude::*;
 use signed_git::RefRejection;
 
+use crate::backend::AnnouncementSyncOutcome;
+
 /// One or more refs were rejected because updating them requires `--force`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NonFastForwardError {
@@ -71,6 +73,8 @@ pub struct PushOutcome {
     pub servers: Vec<GraspServer>,
     /// The newest state event a grasp relay accepted for this push.
     pub state_event: Option<Event>,
+    /// Outcome of reconciling the kind `30617` announcement before pushing.
+    pub announcement_sync: Option<AnnouncementSyncOutcome>,
 }
 
 impl PushOutcome {
@@ -92,6 +96,13 @@ impl PushOutcome {
             })
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// `None` when pre-push announcement reconciliation was skipped or succeeded on every relay.
+    pub fn announcement_warning(&self) -> Option<String> {
+        self.announcement_sync
+            .as_ref()
+            .and_then(AnnouncementSyncOutcome::warning)
     }
 
     /// `None` when every server accepted the push or nothing was pushed.
