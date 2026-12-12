@@ -13,6 +13,7 @@ use nostr::prelude::*;
 use percent_encoding::percent_decode_str;
 
 use crate::GixResultExt as _;
+use crate::auth::GitHttpAuth;
 use crate::diff::{CommitDiff, DiffStatus, FileDiff, HunkCollector};
 use crate::history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
 use crate::nip34::{GraspSignals, Nip34Binding, Nip34Json, Nip34Kind, Nip34Metadata};
@@ -149,14 +150,18 @@ impl Repo {
     }
 
     /// Clones the first working URL into `path` and fetches the NIP-34 refs.
-    pub fn clone<U: AsRef<str>>(clone_urls: &[U], path: &Path) -> Result<Self> {
+    pub fn clone<U: AsRef<str>>(
+        clone_urls: &[U],
+        path: &Path,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<Self> {
         if path.exists() {
             anyhow::bail!("destination {} already exists", path.display());
         }
 
         let mut last_error = None;
         for url in clone_urls {
-            match Self::clone_from(url.as_ref(), path) {
+            match Self::clone_from(url.as_ref(), path, auth) {
                 Ok(repo) => return Ok(repo),
                 Err(error) => last_error = Some(error),
             }
@@ -169,16 +174,58 @@ impl Repo {
     }
 
     /// Clones a single URL into `path`.
-    fn clone_from(url: &str, path: &Path) -> Result<Self> {
-        let url = Self::transport_url(url);
-        let url = gix::url::parse(url).into_anyhow()?;
+    fn clone_from(url: &str, path: &Path, auth: Option<&GitHttpAuth>) -> Result<Self> {
+        let transport_url = Self::transport_url(url);
+        let extra_header = auth.and_then(|auth| auth.extra_header(&transport_url));
+        let parsed_url = gix::url::parse(transport_url.as_str()).into_anyhow()?;
 
         let mut prepare =
-            gix::prepare_clone(url, path)?.with_fetch_options(Self::nostr_fetch_options()?);
+            gix::prepare_clone(parsed_url, path)?.with_fetch_options(Self::nostr_fetch_options()?);
+
+        if let Some(header) = extra_header {
+            let url_for_options = transport_url;
+            prepare = prepare.configure_connection(move |connection| {
+                Self::apply_http_auth(connection, &url_for_options, Some(&header))
+            });
+        }
+
         let (mut checkout, _fetch) = prepare.fetch_then_checkout(Discard, &IS_INTERRUPTED)?;
         let (repo, _checkout) = checkout.main_worktree(Discard, &IS_INTERRUPTED)?;
 
         Ok(Self::new(repo))
+    }
+
+    /// Attaches an HTTP `Authorization` header to a `gix` remote connection when present.
+    fn apply_http_auth(
+        connection: &mut gix::remote::Connection<
+            '_,
+            '_,
+            '_,
+            Box<dyn gix::protocol::transport::client::blocking_io::Transport + Send>,
+        >,
+        url: &str,
+        extra_header: Option<&str>,
+    ) -> gix::Result<()> {
+        let Some(header) = extra_header else {
+            return Ok(());
+        };
+
+        let remote = connection.remote();
+        let options = remote.repo().transport_options(
+            gix::bstr::BStr::new(url),
+            remote.name().map(gix::remote::Name::as_bstr),
+        )?;
+
+        if let Some(mut boxed) = options {
+            if let Some(http_options) =
+                boxed.downcast_mut::<gix::protocol::transport::client::blocking_io::http::Options>()
+            {
+                http_options.extra_headers.push(header.to_owned());
+            }
+            connection.set_transport_options(boxed);
+        }
+
+        Ok(())
     }
 
     /// Returns the underlying gix repository.
@@ -1339,10 +1386,22 @@ impl Repo {
     }
 
     /// Fetches `origin` including the `refs/nostr/*` PR refs.
-    pub fn fetch(&self) -> Result<()> {
-        self.inner
-            .find_remote("origin")?
-            .connect(gix::remote::Direction::Fetch)?
+    pub fn fetch(&self, auth: Option<&GitHttpAuth>) -> Result<()> {
+        let remote = self.inner.find_remote("origin")?;
+        let url = remote
+            .url(gix::remote::Direction::Fetch)
+            .map(|url| url.to_string());
+
+        let extra_header = url
+            .as_deref()
+            .and_then(|url| auth.and_then(|auth| auth.extra_header(url)));
+
+        let mut connection = remote.connect(gix::remote::Direction::Fetch)?;
+        if let (Some(url), Some(header)) = (url.as_deref(), extra_header.as_deref()) {
+            Self::apply_http_auth(&mut connection, url, Some(header)).into_anyhow()?;
+        }
+
+        connection
             .prepare_fetch(Discard, Self::nostr_fetch_options()?)?
             .receive(Discard, &IS_INTERRUPTED)?;
 
@@ -1350,9 +1409,17 @@ impl Repo {
     }
 
     /// Pushes `commit` to `reference` at `url`.
-    pub fn push_ref(&self, url: &str, commit: &str, reference: &str) -> Result<()> {
-        let output = Self::run_git(
+    pub fn push_ref(
+        &self,
+        url: &str,
+        commit: &str,
+        reference: &str,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<()> {
+        let output = Self::run_git_with_auth(
             self.workdir_or_dot(),
+            url,
+            auth,
             &["push", url, &format!("{commit}:{reference}")],
             "git push",
         )?;
@@ -1367,23 +1434,37 @@ impl Repo {
     }
 
     /// Pushes `main` to the grasp repository at `base_url`.
-    pub fn push_main(&self, base_url: &str, owner: &str, repo_id: &str) -> Result<()> {
+    pub fn push_main(
+        &self,
+        base_url: &str,
+        owner: &str,
+        repo_id: &str,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<()> {
         self.push_refspecs(
             base_url,
             owner,
             repo_id,
             &["refs/heads/main:refs/heads/main"],
+            auth,
         )
     }
 
     /// Mirrors branches and tags to `base_url`, using forced refspecs only when `force` is set.
-    pub fn push_all(&self, base_url: &str, owner: &str, repo_id: &str, force: bool) -> Result<()> {
+    pub fn push_all(
+        &self,
+        base_url: &str,
+        owner: &str,
+        repo_id: &str,
+        force: bool,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<()> {
         let refspecs = if force {
             ["+refs/heads/*:refs/heads/*", "+refs/tags/*:refs/tags/*"]
         } else {
             ["refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"]
         };
-        self.push_refspecs(base_url, owner, repo_id, &refspecs)
+        self.push_refspecs(base_url, owner, repo_id, &refspecs, auth)
     }
 
     /// Pushes explicit refspecs to the grasp repository at `base_url`.
@@ -1393,6 +1474,7 @@ impl Repo {
         owner: &str,
         repo_id: &str,
         refspecs: &[&str],
+        auth: Option<&GitHttpAuth>,
     ) -> Result<()> {
         let url = format!("{base_url}/{owner}/{repo_id}.git");
 
@@ -1401,7 +1483,7 @@ impl Repo {
         args.push(&url);
         args.extend_from_slice(refspecs);
 
-        let output = Self::run_git(self.workdir_or_dot(), &args, "git push")?;
+        let output = Self::run_git_with_auth(self.workdir_or_dot(), &url, auth, &args, "git push")?;
 
         if !output.status.success() {
             bail!(
@@ -1413,9 +1495,19 @@ impl Repo {
     }
 
     /// Lists branches and tags advertised by the remote at `url`.
-    pub fn ls_remote(&self, url: &str) -> Result<Vec<(String, String)>> {
+    pub fn ls_remote(
+        &self,
+        url: &str,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<Vec<(String, String)>> {
         let url = Self::transport_url(url);
-        let output = Self::run_git(self.workdir_or_dot(), &["ls-remote", &url], "git ls-remote")?;
+        let output = Self::run_git_with_auth(
+            self.workdir_or_dot(),
+            &url,
+            auth,
+            &["ls-remote", &url],
+            "git ls-remote",
+        )?;
 
         if !output.status.success() {
             bail!(
@@ -1440,10 +1532,12 @@ impl Repo {
     }
 
     /// The branch the remote at `url` advertises as its default, `None` when it names none.
-    pub fn remote_head(&self, url: &str) -> Result<Option<String>> {
+    pub fn remote_head(&self, url: &str, auth: Option<&GitHttpAuth>) -> Result<Option<String>> {
         let url = Self::transport_url(url);
-        let output = Self::run_git(
+        let output = Self::run_git_with_auth(
             self.workdir_or_dot(),
+            &url,
+            auth,
             &["ls-remote", "--symref", &url, "HEAD"],
             "git ls-remote",
         )?;
@@ -1511,7 +1605,12 @@ impl Repo {
     }
 
     /// Fetches `refspec` from the first working URL.
-    pub fn fetch_refs<U: AsRef<str>>(&self, urls: &[U], refspec: &str) -> Result<()> {
+    pub fn fetch_refs<U: AsRef<str>>(
+        &self,
+        urls: &[U],
+        refspec: &str,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<()> {
         let refspec = gix::refspec::parse(
             gix::bstr::BStr::new(refspec),
             gix::refspec::parse::Operation::Fetch,
@@ -1523,21 +1622,35 @@ impl Repo {
         let mut last_error = None;
 
         for url in urls {
-            let url = Self::transport_url(url.as_ref());
+            let transport_url = Self::transport_url(url.as_ref());
+            let extra_header = auth.and_then(|auth| auth.extra_header(&transport_url));
+
             let outcome = (|| -> Result<()> {
                 let options = gix::remote::ref_map::Options {
                     extra_refspecs: vec![refspec.clone()],
                     ..Default::default()
                 };
-                self.inner
-                    .remote_at(url.as_str())
-                    .with_context(|| format!("fetch from {url} failed"))?
+
+                let remote = self
+                    .inner
+                    .remote_at(transport_url.as_str())
+                    .with_context(|| format!("fetch from {transport_url} failed"))?;
+
+                let mut connection = remote
                     .connect(gix::remote::Direction::Fetch)
-                    .with_context(|| format!("fetch from {url} failed"))?
+                    .with_context(|| format!("fetch from {transport_url} failed"))?;
+
+                if let Some(header) = extra_header.as_deref() {
+                    Self::apply_http_auth(&mut connection, &transport_url, Some(header))
+                        .into_anyhow()
+                        .with_context(|| format!("fetch from {transport_url} failed"))?;
+                }
+
+                connection
                     .prepare_fetch(Discard, options)
-                    .with_context(|| format!("fetch from {url} failed"))?
+                    .with_context(|| format!("fetch from {transport_url} failed"))?
                     .receive(Discard, &IS_INTERRUPTED)
-                    .with_context(|| format!("fetch from {url} failed"))?;
+                    .with_context(|| format!("fetch from {transport_url} failed"))?;
                 Ok(())
             })();
 
@@ -1595,6 +1708,26 @@ impl Repo {
     /// Runs `git` in `dir` and returns its output.
     pub(crate) fn run_git(dir: &Path, args: &[&str], what: &str) -> Result<std::process::Output> {
         Self::git_command(dir)
+            .args(args)
+            .stderr(Stdio::piped())
+            .output()
+            .with_context(|| format!("failed to spawn `{what}`"))
+    }
+
+    /// Runs `git` in `dir`, attaching an HTTP `Authorization` header for `url` when configured.
+    pub(crate) fn run_git_with_auth(
+        dir: &Path,
+        url: &str,
+        auth: Option<&GitHttpAuth>,
+        args: &[&str],
+        what: &str,
+    ) -> Result<std::process::Output> {
+        let mut command = Self::git_command(dir);
+        if let Some(header) = auth.and_then(|auth| auth.extra_header(url)) {
+            command.arg("-c").arg(format!("http.extraHeader={header}"));
+        }
+
+        command
             .args(args)
             .stderr(Stdio::piped())
             .output()
@@ -1737,6 +1870,36 @@ impl Repo {
             config.set_raw_value("nostr.repo", naddr).into_anyhow()?;
             Ok(())
         })
+    }
+
+    /// Sets or removes `nostr.private` in the repository's local Git config.
+    pub fn set_nostr_private(&self, private: bool) -> Result<()> {
+        self.edit_local_config(|config| {
+            if private {
+                config
+                    .set_raw_value("nostr.private", "true")
+                    .into_anyhow()?;
+            } else if let Ok(mut section) = config.section_mut("nostr", None) {
+                while section.remove("private").is_some() {}
+            }
+            Ok(())
+        })
+    }
+
+    /// Returns whether `nostr.private` is enabled in the repository's local Git config.
+    pub fn is_nostr_private(&self) -> bool {
+        let config_path = self.inner.common_dir().join("config");
+        let Ok(config) =
+            gix::config::File::from_path_no_includes(config_path, gix::config::Source::Local)
+        else {
+            return false;
+        };
+
+        config
+            .boolean("nostr.private")
+            .ok()
+            .flatten()
+            .unwrap_or(false)
     }
 
     /// Writes `nak`'s `nip34.json` into the worktree and keeps the file out of the repository.

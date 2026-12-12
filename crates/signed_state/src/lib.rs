@@ -14,7 +14,9 @@ mod repos;
 mod state;
 
 pub use backend::{Backend, BackendEvent};
-pub use bootstrap::{sync_bootstrap_only, user_grasp_list_servers};
+pub use bootstrap::{
+    subscribe_relays_eose, sync_bootstrap_only, user_grasp_list_servers, user_private_git_relays,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use checkouts::CheckoutsStore;
 use gpui::{App, AppContext, AsyncApp, Task};

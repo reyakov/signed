@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -10,7 +11,7 @@ use helpers::{
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::PublicKey;
-use signed_core::{Deletions, Filters};
+use signed_core::{Announcement, Deletions, Filters, RepoAddr};
 use signed_state::{Backend, BackendEvent, IoSpawn as _, RepoListStore};
 use ui::avatar::Avatar;
 use ui::common::{Sizable as _, StyledExt as _, v_flex};
@@ -68,18 +69,37 @@ impl ProfileView {
             directory.track([public_key], cx);
         });
 
-        let repositories = Arc::new(repository_items(store.read(cx), &public_key));
+        let include_private = backend.read(cx).current_user() == Some(public_key);
+        let repositories = Arc::new(repository_items(
+            store.read(cx),
+            &public_key,
+            include_private,
+        ));
         let weak = cx.weak_entity();
         let mut subscriptions = vec![];
 
         subscriptions.push(cx.observe(&store, |this, _store, cx| {
-            let repositories = repository_items(this.store.read(cx), &this.public_key);
+            let include_private =
+                Backend::global(cx).read(cx).current_user() == Some(this.public_key);
+            let repositories =
+                repository_items(this.store.read(cx), &this.public_key, include_private);
             this.repositories = Arc::new(repositories);
             cx.notify();
         }));
 
         subscriptions.push(
-            cx.subscribe(&backend, |this, _backend, event, cx| match event {
+            cx.subscribe(&backend, |this, backend, event, cx| match event {
+                BackendEvent::SignerChanged | BackendEvent::PrivateRelaysChanged => {
+                    let author = this.public_key;
+                    let include_private = backend.read(cx).current_user() == Some(author);
+                    let repositories =
+                        repository_items(this.store.read(cx), &author, include_private);
+
+                    this.repositories = Arc::new(repositories);
+                    this.reload_activity(cx);
+
+                    cx.notify();
+                }
                 BackendEvent::Synced => {
                     this.reload_activity(cx);
                 }
@@ -119,11 +139,25 @@ impl ProfileView {
     /// Queries the author's local activity, ignoring results a newer query replaced.
     fn reload_activity(&mut self, cx: &mut Context<Self>) {
         self.activity_request = self.activity_request.wrapping_add(1);
+
         let request = self.activity_request;
         let author = self.public_key;
 
         let backend = Backend::global(cx);
         let client = backend.read(cx).client();
+        let include_private = backend.read(cx).current_user() == Some(author);
+
+        let hidden_private_repos: HashSet<RepoAddr> = if include_private {
+            HashSet::new()
+        } else {
+            self.store
+                .read(cx)
+                .announcements
+                .iter()
+                .filter(|announcement| announcement.private)
+                .map(Announcement::addr)
+                .collect()
+        };
 
         let work = cx.spawn_io(async move {
             let events = client
@@ -134,7 +168,12 @@ impl ProfileView {
             let deletion_events = client.database().query(Filters::deletions()).await?;
             let deletions = Deletions::from_events(deletion_events);
 
-            Ok::<_, anyhow::Error>(activity_items(author, events, &deletions))
+            Ok::<_, anyhow::Error>(activity_items(
+                author,
+                events,
+                &deletions,
+                &hidden_private_repos,
+            ))
         });
 
         let task = cx.spawn(async move |this, cx| {

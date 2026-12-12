@@ -749,13 +749,29 @@ impl NewPullRequestView {
         let namespace = GitCache::fork_namespace(&announcement);
         let clone_urls: Vec<Url> = announcement.clone.clone();
 
-        let base_clone_urls: Vec<Url> = self
-            .store
-            .read(cx)
-            .announcement
-            .as_ref()
-            .map(|a| a.clone.clone())
-            .unwrap_or_default();
+        let (base_private, base_clone_urls): (bool, Vec<Url>) = {
+            let store = self.store.read(cx);
+            (
+                store.is_private(),
+                store
+                    .announcement
+                    .as_ref()
+                    .map(|a| a.clone.clone())
+                    .unwrap_or_default(),
+            )
+        };
+
+        let needs_auth = base_private || announcement.private;
+
+        let auth_task = needs_auth.then(|| {
+            let backend = Backend::global(cx);
+            let urls: Vec<String> = base_clone_urls
+                .iter()
+                .chain(&clone_urls)
+                .map(ToString::to_string)
+                .collect();
+            backend.read(cx).git_http_auth(urls, cx)
+        });
 
         self.fork_generation = self.fork_generation.wrapping_add(1);
         let generation = self.fork_generation;
@@ -766,48 +782,65 @@ impl NewPullRequestView {
         cx.notify();
 
         let task: gpui::Task<Result<(), anyhow::Error>> = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn({
-                    let namespace = namespace.clone();
-                    let mirror_path = mirror_path.clone();
+            let auth = match auth_task {
+                Some(task) => match task.await {
+                    Ok(auth) => Ok(Some(auth)),
+                    Err(error) => Err(error),
+                },
+                None => Ok(None),
+            };
 
-                    async move {
-                        GitCache::global().ensure_clone(&base, &base_clone_urls)?;
+            let result = match auth {
+                Ok(auth) => {
+                    cx.background_spawn({
+                        let namespace = namespace.clone();
+                        let mirror_path = mirror_path.clone();
 
-                        let repo = Repo::open(&mirror_path)?;
-                        repo.delete_refs_with_prefix("refs/fork")?;
-                        repo.fetch_refs(
-                            &clone_urls,
-                            &format!("+refs/heads/*:refs/fork/{namespace}/*"),
-                        )?;
+                        async move {
+                            GitCache::global().ensure_clone(
+                                &base,
+                                &base_clone_urls,
+                                auth.as_ref(),
+                            )?;
 
-                        let strip = |refs: Vec<String>, prefix: &str| {
-                            let mut names: Vec<String> = refs
-                                .into_iter()
-                                .filter_map(|name| {
-                                    name.strip_prefix(prefix)
-                                        .map(|rest| rest.trim_start_matches('/').to_owned())
-                                })
-                                .filter(|name| !name.is_empty())
-                                .collect();
-                            names.sort();
-                            names
-                        };
+                            let repo = Repo::open(&mirror_path)?;
+                            repo.delete_refs_with_prefix("refs/fork")?;
+                            repo.fetch_refs(
+                                &clone_urls,
+                                &format!("+refs/heads/*:refs/fork/{namespace}/*"),
+                                auth.as_ref(),
+                            )?;
 
-                        let base_branches = strip(
-                            repo.refs_with_prefix("refs/remotes/origin")?,
-                            "refs/remotes/origin",
-                        );
+                            let strip = |refs: Vec<String>, prefix: &str| {
+                                let mut names: Vec<String> = refs
+                                    .into_iter()
+                                    .filter_map(|name| {
+                                        name.strip_prefix(prefix)
+                                            .map(|rest| rest.trim_start_matches('/').to_owned())
+                                    })
+                                    .filter(|name| !name.is_empty())
+                                    .collect();
+                                names.sort();
+                                names
+                            };
 
-                        let compare_branches = strip(
-                            repo.refs_with_prefix(&format!("refs/fork/{namespace}"))?,
-                            &format!("refs/fork/{namespace}"),
-                        );
+                            let base_branches = strip(
+                                repo.refs_with_prefix("refs/remotes/origin")?,
+                                "refs/remotes/origin",
+                            );
 
-                        Ok::<_, anyhow::Error>((base_branches, compare_branches))
-                    }
-                })
-                .await;
+                            let compare_branches = strip(
+                                repo.refs_with_prefix(&format!("refs/fork/{namespace}"))?,
+                                &format!("refs/fork/{namespace}"),
+                            );
+
+                            Ok::<_, anyhow::Error>((base_branches, compare_branches))
+                        }
+                    })
+                    .await
+                }
+                Err(error) => Err(error),
+            };
 
             if let Err(error) = cx.update_window(handle, |_, window, cx| {
                 this.update(cx, |this, cx| {

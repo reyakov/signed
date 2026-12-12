@@ -367,3 +367,80 @@ fn can_push_and_push_authors_include_owner_for_subordinate_forks() {
     assert!(!announcement.can_push(&outsider));
     assert_eq!(announcement.push_authors(), vec![owner, maintainer]);
 }
+
+#[test]
+fn parses_exact_private_tag_and_ignores_malformed_values() {
+    let private_event = announcement_event(&[&["d", "secret"], &["private", "true"]]);
+    assert!(
+        Announcement::from_event(&private_event)
+            .expect("parses")
+            .private
+    );
+
+    let non_private_cases: [&[&[&str]]; 5] = [
+        &[&["d", "repo"]],
+        &[&["d", "repo"], &["private"]],
+        &[&["d", "repo"], &["private", "false"]],
+        &[&["d", "repo"], &["private", "1"]],
+        &[&["d", "repo"], &["private", "true", "extra"]],
+    ];
+
+    for tags in non_private_cases {
+        let event = announcement_event(tags);
+        assert!(
+            !Announcement::from_event(&event).expect("parses").private,
+            "unexpected private flag for tags: {tags:?}"
+        );
+    }
+}
+
+#[test]
+fn apply_recursive_privacy_propagates_through_maintainers_and_handles_cycles() {
+    let key_a = Keys::new(SecretKey::from_hex(OWNER_KEYS[0]).expect("secret A")).public_key();
+    let key_b = Keys::new(SecretKey::from_hex(OWNER_KEYS[1]).expect("secret B")).public_key();
+    let key_c = Keys::new(SecretKey::from_hex(OWNER_KEYS[2]).expect("secret C")).public_key();
+    let hex_a = key_a.to_hex();
+    let hex_b = key_b.to_hex();
+    let hex_c = key_c.to_hex();
+
+    let mut chain = vec![
+        owned_announcements(0, &[&["d", "shared"], &["maintainers", &hex_b]])
+            .pop()
+            .expect("A"),
+        owned_announcements(1, &[&["d", "shared"], &["maintainers", &hex_c, &hex_a]])
+            .pop()
+            .expect("B"),
+        owned_announcements(
+            2,
+            &[
+                &["d", "shared"],
+                &["maintainers", &hex_a],
+                &["private", "true"],
+            ],
+        )
+        .pop()
+        .expect("C"),
+        owned_announcements(0, &[&["d", "other"], &["maintainers", &hex_c]])
+            .pop()
+            .expect("other"),
+    ];
+
+    Announcement::apply_recursive_privacy(&mut chain);
+
+    assert!(chain[0].private);
+    assert!(chain[1].private);
+    assert!(chain[2].private);
+    assert!(!chain[3].private);
+
+    let mut cycle = vec![
+        owned_announcements(0, &[&["d", "cycle"], &["maintainers", &hex_b]])
+            .pop()
+            .expect("cycle A"),
+        owned_announcements(1, &[&["d", "cycle"], &["maintainers", &hex_a]])
+            .pop()
+            .expect("cycle B"),
+    ];
+    Announcement::apply_recursive_privacy(&mut cycle);
+    assert!(!cycle[0].private);
+    assert!(!cycle[1].private);
+}

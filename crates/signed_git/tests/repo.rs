@@ -4,8 +4,8 @@ use std::process::Command;
 use nostr::prelude::*;
 use signed_core::{Announcement, RepoAddr};
 use signed_git::{
-    DiffStatus, GitCache, LocalRepo, Nip34Binding, Nip34Kind, Nip34Metadata, NostrOwner,
-    PatchParser, RefRejection, Repo, WorktreeSnapshot,
+    DiffStatus, GitCache, GitHttpAuth, LocalRepo, Nip34Binding, Nip34Kind, Nip34Metadata,
+    NostrOwner, PatchParser, RefRejection, Repo, WorktreeSnapshot,
 };
 
 #[test]
@@ -28,7 +28,7 @@ fn concurrent_ensure_clone_succeeds_for_every_caller() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(work_dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "repo", false)
+        .push_all(&base_url, "npub1test", "repo", false, None)
         .expect("push");
 
     let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -40,7 +40,7 @@ fn concurrent_ensure_clone_succeeds_for_every_caller() {
         for _ in 0..4 {
             scope.spawn(|| {
                 cache
-                    .ensure_clone(&addr, &[&clone_url])
+                    .ensure_clone(&addr, &[&clone_url], None)
                     .expect("ensure_clone");
             });
         }
@@ -61,7 +61,7 @@ fn ensure_clone_recovers_from_a_leftover_directory() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(work_dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "repo", false)
+        .push_all(&base_url, "npub1test", "repo", false, None)
         .expect("push");
 
     let cache_dir = tempfile::tempdir().expect("tempdir");
@@ -74,7 +74,7 @@ fn ensure_clone_recovers_from_a_leftover_directory() {
     std::fs::create_dir_all(&leftover).expect("mkdir");
 
     cache
-        .ensure_clone(&addr, &[&clone_url])
+        .ensure_clone(&addr, &[&clone_url], None)
         .expect("ensure_clone");
 
     assert!(cache.open(&addr).expect("open").is_some());
@@ -115,7 +115,7 @@ fn push_all_mirrors_branches_and_tags() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "my-repo", false)
+        .push_all(&base_url, "npub1test", "my-repo", false, None)
         .expect("push");
 
     let refs = git_in(&server_repo, &["show-ref"]).expect("server refs");
@@ -140,7 +140,7 @@ fn ls_remote_lists_branches_and_tags_only() {
     let base_url = format!("file://{}", server.path().display());
     let local = Repo::open(dir).expect("open");
     local
-        .push_all(&base_url, "npub1test", "my-repo", false)
+        .push_all(&base_url, "npub1test", "my-repo", false, None)
         .expect("push");
 
     // Refs outside heads and tags, and the HEAD symref line, are not listed.
@@ -148,7 +148,7 @@ fn ls_remote_lists_branches_and_tags_only() {
     git_run(&server_repo, &["update-ref", "refs/nostr/abc", &main]);
 
     let remote = local
-        .ls_remote(&format!("file://{}", server_repo.display()))
+        .ls_remote(&format!("file://{}", server_repo.display()), None)
         .expect("ls-remote");
     let names: Vec<String> = remote.iter().map(|(name, _)| name.clone()).collect();
 
@@ -189,13 +189,13 @@ fn remote_head_reads_the_default_branch() {
     commit_all(&repo, "initial");
 
     let base_url = format!("file://{}", server.path().display());
-    repo.push_main(&base_url, "npub1test", "my-repo")
+    repo.push_main(&base_url, "npub1test", "my-repo", None)
         .expect("push");
     git_run(&server_repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
     let url = format!("file://{}", server_repo.display());
     assert_eq!(
-        repo.remote_head(&url).expect("remote head"),
+        repo.remote_head(&url, None).expect("remote head"),
         Some("main".to_owned())
     );
 }
@@ -214,7 +214,7 @@ fn push_all_force_updates_diverged_remote_branches() {
     let base_url = format!("file://{}", server.path().display());
     let local = Repo::open(dir).expect("open");
     local
-        .push_all(&base_url, "npub1test", "my-repo", false)
+        .push_all(&base_url, "npub1test", "my-repo", false, None)
         .expect("initial push");
     let before = git_in(&server_repo, &["rev-parse", "refs/heads/main"]).expect("server main");
 
@@ -225,7 +225,7 @@ fn push_all_force_updates_diverged_remote_branches() {
 
     assert!(
         local
-            .push_all(&base_url, "npub1test", "my-repo", false)
+            .push_all(&base_url, "npub1test", "my-repo", false, None)
             .is_err()
     );
     assert_eq!(
@@ -234,7 +234,7 @@ fn push_all_force_updates_diverged_remote_branches() {
     );
 
     local
-        .push_all(&base_url, "npub1test", "my-repo", true)
+        .push_all(&base_url, "npub1test", "my-repo", true, None)
         .expect("force push");
 
     assert_eq!(
@@ -258,7 +258,7 @@ fn push_refspecs_deletes_server_refs_missing_locally() {
     let base_url = format!("file://{}", server.path().display());
     let local = Repo::open(dir).expect("open");
     local
-        .push_all(&base_url, "npub1test", "my-repo", false)
+        .push_all(&base_url, "npub1test", "my-repo", false, None)
         .expect("initial push");
 
     git_run(dir, &["branch", "-D", "feature"]);
@@ -275,6 +275,7 @@ fn push_refspecs_deletes_server_refs_missing_locally() {
                 ":refs/heads/feature",
                 ":refs/tags/v1",
             ],
+            None,
         )
         .expect("push with deletions");
 
@@ -297,7 +298,7 @@ fn fetch_refs_brings_server_only_branches_into_local() {
     let base_url = format!("file://{}", server.path().display());
     Repo::open(dir)
         .expect("open")
-        .push_all(&base_url, "npub1test", "my-repo", false)
+        .push_all(&base_url, "npub1test", "my-repo", false, None)
         .expect("push");
     let feature = git_in(dir, &["rev-parse", "refs/heads/feature"]).expect("feature oid");
 
@@ -306,7 +307,11 @@ fn fetch_refs_brings_server_only_branches_into_local() {
     let other = Repo::open(other_dir.path()).expect("open other");
     let server_url = format!("file://{}/npub1test/my-repo.git", server.path().display());
     other
-        .fetch_refs(&[&server_url], "+refs/heads/feature:refs/heads/feature")
+        .fetch_refs(
+            &[&server_url],
+            "+refs/heads/feature:refs/heads/feature",
+            None,
+        )
         .expect("fetch ref");
 
     assert_eq!(
@@ -499,14 +504,14 @@ fn clone_fetches_the_nostr_refs_in_one_pass() {
     commit_all(&repo, "initial");
     let head = git_in(dir.path(), &["rev-parse", "HEAD"]).expect("head");
     let base_url = format!("file://{}", server.path().display());
-    repo.push_all(&base_url, "npub1test", "repo", false)
+    repo.push_all(&base_url, "npub1test", "repo", false, None)
         .expect("push");
     git_run(&server_repo, &["update-ref", "refs/nostr/abc", &head]);
 
     let clone_dir = tempfile::tempdir().expect("tempdir");
     let clone = clone_dir.path().join("clone");
     let url = format!("file://{}", server_repo.display());
-    Repo::clone(&[&url], &clone).expect("clone");
+    Repo::clone(&[&url], &clone, None).expect("clone");
 
     assert_eq!(
         git_in(&clone, &["rev-parse", "refs/nostr/abc"]).expect("nostr ref"),
@@ -536,8 +541,14 @@ fn publishing_a_commit_advances_the_remote_tip() {
     let base_url = format!("file://{}", server.path().display());
 
     let root_refspec = format!("+{root}:{refname}");
-    repo.push_refspecs(&base_url, "npub1test", "my-repo", &[root_refspec.as_str()])
-        .expect("publish root");
+    repo.push_refspecs(
+        &base_url,
+        "npub1test",
+        "my-repo",
+        &[root_refspec.as_str()],
+        None,
+    )
+    .expect("publish root");
     assert_eq!(
         git_in(&server_repo, &["rev-parse", refname.as_str()]).expect("server tip"),
         root
@@ -554,6 +565,7 @@ fn publishing_a_commit_advances_the_remote_tip() {
         "npub1test",
         "my-repo",
         &[second_refspec.as_str()],
+        None,
     )
     .expect("publish second");
     assert_eq!(
@@ -791,7 +803,12 @@ fn working_copy_cloned_from_the_mirror_matches_head_and_origin() {
 
     let destination = dir.path().join("folder").join("My_Repo");
     std::fs::create_dir_all(destination.parent().unwrap()).expect("parent");
-    Repo::clone(&[format!("file://{}", mirror.display())], &destination).expect("clone");
+    Repo::clone(
+        &[format!("file://{}", mirror.display())],
+        &destination,
+        None,
+    )
+    .expect("clone");
     Repo::open(&destination)
         .expect("open")
         .set_origin("https://gitnostr.com/npub1test/my-repo.git")
@@ -816,7 +833,7 @@ fn fast_forward_branches_moves_the_mirror_and_keeps_local_work() {
     let work = work_dir.path();
     let base_url = format!("file://{}", dir.path().display());
     work_repo
-        .push_all(&base_url, "npub1test", "repo", false)
+        .push_all(&base_url, "npub1test", "repo", false, None)
         .expect("push");
 
     let mirror = dir.path().join("mirror");
@@ -835,7 +852,7 @@ fn fast_forward_branches_moves_the_mirror_and_keeps_local_work() {
     std::fs::write(work.join("new.txt"), b"new\n").expect("write");
     commit_all(&work_repo, "new commit");
     work_repo
-        .push_all(&base_url, "npub1test", "repo", false)
+        .push_all(&base_url, "npub1test", "repo", false, None)
         .expect("push");
     git_run(&mirror, &["fetch", "origin"]);
     let remote = git_in(&mirror, &["rev-parse", "refs/remotes/origin/main"]).expect("remote");
@@ -880,6 +897,7 @@ fn fetch_repo_refs_imports_heads_under_a_prefix() {
             "npub1base",
             "base",
             false,
+            None,
         )
         .expect("push");
 
@@ -908,6 +926,7 @@ fn fetch_repo_refs_imports_heads_under_a_prefix() {
             &format!("file://{}", fork_server.display()),
             &tip,
             "refs/heads/feature",
+            None,
         )
         .expect("push");
 
@@ -916,6 +935,7 @@ fn fetch_repo_refs_imports_heads_under_a_prefix() {
         .fetch_refs(
             &[dead, format!("file://{}", fork_server.display())],
             "+refs/heads/*:refs/fork/npub1fork/fork/*",
+            None,
         )
         .expect("fetch");
 
@@ -1400,6 +1420,7 @@ fn written_nip34_json_matches_nak_and_stays_out_of_git() {
         maintainers: Vec::new(),
         upstream: None,
         hashtags: Vec::new(),
+        private: false,
     };
     let metadata = Nip34Metadata::from_announcement(&announcement).expect("metadata");
 
@@ -1541,4 +1562,333 @@ fn grasp_urls_are_recognised_by_shape() {
     assert!(!Repo::is_grasp_url(&format!(
         "ssh://gitnostr.com/{npub}/my-repo.git"
     )));
+}
+
+#[test]
+fn nostr_private_config_roundtrips_true_false_and_unset() {
+    let (_dir, repo) = fixture(&[("a.txt", b"one")]);
+    assert!(!repo.is_nostr_private());
+
+    repo.set_nostr_private(true).expect("set true");
+    assert!(repo.is_nostr_private());
+
+    repo.set_nostr_private(false).expect("unset");
+    assert!(!repo.is_nostr_private());
+}
+
+#[test]
+fn cache_evict_removes_cloned_mirror() {
+    let server = tempfile::tempdir().expect("tempdir");
+    let server_repo = bare_server(server.path(), "npub1test", "evict-repo");
+    let (work_dir, work_repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&work_repo, "initial");
+
+    let base_url = format!("file://{}", server.path().display());
+    Repo::open(work_dir.path())
+        .expect("open")
+        .push_all(&base_url, "npub1test", "evict-repo", false, None)
+        .expect("push");
+
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let cache = GitCache::new(cache_dir.path().to_path_buf());
+    let addr = RepoAddr::new(Keys::generate().public_key(), "evict-repo");
+    let clone_url = format!("file://{}", server_repo.display());
+
+    cache
+        .ensure_clone(&addr, &[&clone_url], None)
+        .expect("ensure_clone");
+    assert!(cache.open(&addr).expect("open").is_some());
+
+    cache.evict(&addr);
+    assert!(cache.open(&addr).expect("open after evict").is_none());
+}
+
+#[test]
+fn http_auth_covers_clone_fetch_ls_remote_remote_head_and_push_refspecs() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let server_dir = tempfile::tempdir().expect("server dir");
+    let bare_repo = bare_server(server_dir.path(), "npub1test", "private-repo");
+    git_run(&bare_repo, &["config", "http.receivepack", "true"]);
+
+    let (work_dir, work_repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&work_repo, "initial");
+    git_run(&bare_repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = listener.local_addr().expect("local addr");
+    let base_url = format!("http://{address}");
+    let repo_url = format!("{base_url}/npub1test/private-repo.git");
+
+    let keys = Keys::generate();
+    let expected_header =
+        futures::executor::block_on(signed_core::git_http_authorization(&repo_url, &keys))
+            .expect("sign NIP-98")
+            .expect("HTTP URL produces header");
+    let auth = GitHttpAuth::single(&repo_url, expected_header.clone());
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let server_root = server_dir.path().to_path_buf();
+    let expected_for_server = expected_header;
+    let canonical_repo_url = Url::parse(&repo_url).expect("canonical URL");
+    let expected_pubkey = keys.public_key();
+    let shutdown_for_server = Arc::clone(&shutdown);
+
+    let server_handle = std::thread::spawn(move || {
+        while let Ok((stream, _)) = listener.accept() {
+            if shutdown_for_server.load(Ordering::SeqCst) {
+                break;
+            }
+            handle_git_http_connection(
+                stream,
+                &server_root,
+                &expected_for_server,
+                &canonical_repo_url,
+                expected_pubkey,
+            );
+        }
+    });
+
+    fn read_chunked_body<R: BufRead>(reader: &mut R) -> Vec<u8> {
+        let mut body = Vec::new();
+        loop {
+            let mut size_line = String::new();
+            if reader.read_line(&mut size_line).unwrap_or(0) == 0 {
+                break;
+            }
+            let size_hex = size_line.trim().split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(size_hex, 16).unwrap_or(0);
+            if chunk_size == 0 {
+                let mut trailer = String::new();
+                while reader.read_line(&mut trailer).unwrap_or(0) > 0 {
+                    if trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                    trailer.clear();
+                }
+                break;
+            }
+            let mut chunk = vec![0u8; chunk_size];
+            if reader.read_exact(&mut chunk).is_err() {
+                break;
+            }
+            body.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            let _ = reader.read_exact(&mut crlf);
+        }
+        body
+    }
+
+    fn handle_git_http_connection(
+        mut stream: TcpStream,
+        root: &Path,
+        expected_auth: &str,
+        canonical_url: &Url,
+        expected_pubkey: PublicKey,
+    ) {
+        let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let target = parts.next().unwrap_or("").to_owned();
+        let (path_info, query_string) = target
+            .split_once('?')
+            .map_or((target.as_str(), ""), |(path, query)| (path, query));
+
+        let mut authorization: Option<String> = None;
+        let mut content_type: Option<String> = None;
+        let mut content_length: usize = 0;
+        let mut chunked = false;
+
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(value.to_owned());
+                } else if name.eq_ignore_ascii_case("content-type") {
+                    content_type = Some(value.to_owned());
+                } else if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().unwrap_or(0);
+                } else if name.eq_ignore_ascii_case("transfer-encoding")
+                    && value.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
+            }
+        }
+
+        let body = if chunked {
+            read_chunked_body(&mut reader)
+        } else if content_length > 0 {
+            let mut buffer = vec![0u8; content_length];
+            if reader.read_exact(&mut buffer).is_err() {
+                return;
+            }
+            buffer
+        } else {
+            Vec::new()
+        };
+
+        let verified = authorization.as_deref().is_some_and(|header| {
+            header == expected_auth
+                && nostr::nips::nip98::verify_auth_header(
+                    header,
+                    canonical_url,
+                    nostr::nips::nip98::HttpMethod::GET,
+                    Timestamp::now(),
+                    None,
+                )
+                .ok()
+                    == Some(expected_pubkey)
+        });
+
+        if !verified {
+            let response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Nostr method=\"GET\"\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUnauthorized";
+            let _ = stream.write_all(response.as_bytes());
+            return;
+        }
+
+        let mut command = Command::new("git");
+        command
+            .arg("http-backend")
+            .env("GIT_PROJECT_ROOT", root)
+            .env("GIT_HTTP_EXPORT_ALL", "1")
+            .env("PATH_INFO", path_info)
+            .env("QUERY_STRING", query_string)
+            .env("REQUEST_METHOD", &method)
+            .env("CONTENT_LENGTH", body.len().to_string())
+            .env("REMOTE_USER", "nostr")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(content_type) = &content_type {
+            command.env("CONTENT_TYPE", content_type);
+        }
+
+        let mut child = command.spawn().expect("spawn git http-backend");
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(&body);
+        }
+        let output = child.wait_with_output().expect("git http-backend output");
+        let raw = output.stdout;
+
+        let (header_bytes, response_body) = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|position| (&raw[..position], &raw[position + 4..]))
+            .or_else(|| {
+                raw.windows(2)
+                    .position(|window| window == b"\n\n")
+                    .map(|position| (&raw[..position], &raw[position + 2..]))
+            })
+            .unwrap_or((&[][..], raw.as_slice()));
+
+        let mut status = "200 OK".to_owned();
+        let mut forwarded_headers = String::new();
+        for line in String::from_utf8_lossy(header_bytes).lines() {
+            if let Some(value) = line.strip_prefix("Status:") {
+                status = value.trim().to_owned();
+            } else if !line.trim().is_empty() {
+                forwarded_headers.push_str(line.trim_end_matches('\r'));
+                forwarded_headers.push_str("\r\n");
+            }
+        }
+
+        let head = format!(
+            "HTTP/1.1 {status}\r\n{forwarded_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+            response_body.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(response_body);
+    }
+
+    // Without auth, push_refspecs fails with 401.
+    assert!(
+        work_repo
+            .push_refspecs(
+                &base_url,
+                "npub1test",
+                "private-repo",
+                &["refs/heads/main:refs/heads/main"],
+                None,
+            )
+            .is_err()
+    );
+
+    // With NIP-98 auth, push_refspecs succeeds.
+    work_repo
+        .push_refspecs(
+            &base_url,
+            "npub1test",
+            "private-repo",
+            &["refs/heads/main:refs/heads/main"],
+            Some(&auth),
+        )
+        .expect("authenticated push_refspecs");
+
+    // ls_remote and remote_head require auth.
+    assert!(work_repo.ls_remote(&repo_url, None).is_err());
+    let listed = work_repo
+        .ls_remote(&repo_url, Some(&auth))
+        .expect("authenticated ls_remote");
+    assert!(listed.iter().any(|(name, _)| name == "refs/heads/main"));
+
+    assert!(work_repo.remote_head(&repo_url, None).is_err());
+    assert_eq!(
+        work_repo
+            .remote_head(&repo_url, Some(&auth))
+            .expect("authenticated remote_head"),
+        Some("main".to_owned())
+    );
+
+    // Repo::clone requires auth.
+    let clone_parent = tempfile::tempdir().expect("clone parent");
+    let denied_clone = clone_parent.path().join("denied");
+    assert!(Repo::clone(&[&repo_url], &denied_clone, None).is_err());
+
+    let allowed_clone = clone_parent.path().join("allowed");
+    let cloned =
+        Repo::clone(&[&repo_url], &allowed_clone, Some(&auth)).expect("authenticated Repo::clone");
+    assert_eq!(cloned.head(), work_repo.head());
+
+    // Push a second commit and verify Repo::fetch requires auth and pulls the update.
+    std::fs::write(work_dir.path().join("b.txt"), b"two").expect("write second file");
+    commit_all(&work_repo, "second");
+    let second_head = work_repo.head().expect("second head");
+    work_repo
+        .push_refspecs(
+            &base_url,
+            "npub1test",
+            "private-repo",
+            &["refs/heads/main:refs/heads/main"],
+            Some(&auth),
+        )
+        .expect("authenticated second push");
+
+    assert!(cloned.fetch(None).is_err());
+    cloned.fetch(Some(&auth)).expect("authenticated fetch");
+    assert_eq!(
+        git_in(&allowed_clone, &["rev-parse", "refs/remotes/origin/main"]).expect("fetched tip"),
+        second_head
+    );
+
+    shutdown.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(address);
+    server_handle.join().expect("server thread exits cleanly");
 }

@@ -1,12 +1,15 @@
+use std::collections::HashSet;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
     SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div,
 };
 use nostr::prelude::{Event, Kind, PublicKey, Timestamp};
-use signed_core::{Announcement, Deletions, GitEvent};
+use signed_core::{Announcement, Deletions, GitEvent, RepoAddr};
 use signed_state::RepoListStore;
-use ui::common::{StyledExt as _, h_flex, v_flex};
+use ui::badge::Badge;
+use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::icons::{Icon, IconRole};
 use ui::theme::ActiveTheme as _;
 use utils::relative_time;
@@ -25,10 +28,15 @@ pub(super) struct RepositoryItem {
 }
 
 /// The repositories `author` announced, with their last activity label.
-pub(super) fn repository_items(store: &RepoListStore, author: &PublicKey) -> Vec<RepositoryItem> {
+pub(super) fn repository_items(
+    store: &RepoListStore,
+    author: &PublicKey,
+    include_private: bool,
+) -> Vec<RepositoryItem> {
     store
         .announcements_of(author)
         .into_iter()
+        .filter(|announcement| include_private || !announcement.private)
         .map(|announcement| {
             let description = announcement
                 .description
@@ -92,14 +100,33 @@ impl RenderOnce for RepositoryRow {
                     .items_center()
                     .gap_3()
                     .child(
-                        div()
+                        h_flex()
                             .flex_1()
                             .min_w_0()
-                            .text_sm()
-                            .font_semibold()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(self.item.name),
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(self.item.name),
+                            )
+                            .when(announcement.private, |row| {
+                                row.child(
+                                    Badge::new(
+                                        (
+                                            ElementId::from("profile-repo-private"),
+                                            SharedString::from(announcement.event_id.to_hex()),
+                                        ),
+                                        "Private",
+                                    )
+                                    .icon(Icon::named(IconRole::Lock))
+                                    .xsmall(),
+                                )
+                            }),
                     )
                     .when_some(self.item.activity, |this, activity| {
                         this.child(
@@ -144,12 +171,20 @@ pub(super) fn activity_items(
     author: PublicKey,
     events: impl IntoIterator<Item = Event>,
     deletions: &Deletions,
+    hidden_private_repos: &HashSet<RepoAddr>,
 ) -> Vec<ActivityItem> {
     let mut items: Vec<ActivityItem> = events
         .into_iter()
         .filter(|event| event.pubkey == author)
         .filter(|event| !deletions.is_deleted(event))
         .filter(GitEvent::is_git_activity)
+        .filter(|event| {
+            hidden_private_repos.is_empty()
+                || !event.tags.coordinates().any(|coordinate| {
+                    coordinate.kind == Kind::GitRepoAnnouncement
+                        && hidden_private_repos.contains(&RepoAddr::from(coordinate))
+                })
+        })
         .map(|event| ActivityItem {
             id: SharedString::from(event.id.to_hex()),
             kind: event.kind,

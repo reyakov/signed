@@ -5,17 +5,17 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use anyhow::Result;
 #[cfg(target_arch = "wasm32")]
 use anyhow::anyhow;
+#[cfg(target_arch = "wasm32")]
+use gpui::http_client::HttpClient;
 use nostr::prelude::Url;
 use signed_core::{Announcement, RepoAddr};
 
-use crate::{CommitDiff, CommitList, FileCommit, WorktreeSnapshot};
-
+use crate::auth::GitHttpAuth;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::repo::Repo;
 #[cfg(target_arch = "wasm32")]
 use crate::web::WebRepo;
-#[cfg(target_arch = "wasm32")]
-use gpui::http_client::HttpClient;
+use crate::{CommitDiff, CommitList, FileCommit, WorktreeSnapshot};
 
 static GLOBAL: OnceLock<GitCache> = OnceLock::new();
 
@@ -114,7 +114,12 @@ impl GitCache {
 
     /// Returns the cached repository, cloning from one of `clone_urls` on first use.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn ensure_clone<U: AsRef<str>>(&self, addr: &RepoAddr, clone_urls: &[U]) -> Result<Repo> {
+    pub fn ensure_clone<U: AsRef<str>>(
+        &self,
+        addr: &RepoAddr,
+        clone_urls: &[U],
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<Repo> {
         let path = self.repo_path(addr);
 
         // Lock the clone lock for this path to prevent concurrent clones.
@@ -123,7 +128,7 @@ impl GitCache {
 
         // Refreshes the cached repository if it is already cloned, or clones it from one of `clone_urls` otherwise.
         if let Ok(Some(repo)) = self.open(addr) {
-            if let Err(error) = repo.fetch() {
+            if let Err(error) = repo.fetch(auth) {
                 log::warn!("failed to refresh the cached repository: {error:#}");
             }
             return Ok(repo);
@@ -140,20 +145,52 @@ impl GitCache {
             std::fs::remove_dir_all(&path)?;
         }
 
-        Repo::clone(clone_urls, &path)
+        Repo::clone(clone_urls, &path, auth)
     }
 
     /// Returns the mirror of `addr`, contacting the first of `clone_urls` that answers.
     #[cfg(target_arch = "wasm32")]
-    pub async fn ensure_clone(&self, addr: &RepoAddr, clone_urls: &[Url]) -> Result<Arc<WebRepo>> {
+    pub async fn ensure_clone(
+        &self,
+        addr: &RepoAddr,
+        clone_urls: &[Url],
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<Arc<WebRepo>> {
         if let Some(mirror) = self.open(addr)? {
             return Ok(mirror);
         }
-        let mirror = Arc::new(WebRepo::open(Arc::clone(&self.http), clone_urls).await?);
+
+        let mirror =
+            Arc::new(WebRepo::open(Arc::clone(&self.http), clone_urls, auth.cloned()).await?);
+
         let mut mirrors = self.locked();
+
         Ok(Arc::clone(
             mirrors.entry(self.repo_path(addr)).or_insert(mirror),
         ))
+    }
+
+    /// Removes the cached mirror for `addr` from disk or memory.
+    pub fn evict(&self, addr: &RepoAddr) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = self.repo_path(addr);
+            let clone_lock = self.clone_lock(&path);
+            let _clone_guard = clone_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+            if let Err(error) = std::fs::remove_dir_all(&path)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "failed to evict cached repository at {}: {error}",
+                    path.display()
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.locked().remove(&self.repo_path(addr));
+        }
     }
 
     /// Re-lists the refs of the mirror at `key`; `true` when HEAD moved.
@@ -233,6 +270,11 @@ impl GitCache {
             .expect("git cache is initialized by signed_state::init")
     }
 
+    /// Returns the installed process-wide cache, or `None` when not initialized.
+    pub fn try_global() -> Option<&'static Self> {
+        GLOBAL.get()
+    }
+
     /// A folder name for a checkout of `name`, `repository` when nothing safe is left.
     pub fn checkout_name(name: &str) -> String {
         let name = Self::sanitize_path_component(name);
@@ -245,14 +287,19 @@ impl GitCache {
     }
 
     /// Makes the repository of `addr` readable and returns the key its content is read through.
-    pub async fn ensure_mirror(&self, addr: &RepoAddr, clone_urls: &[Url]) -> Result<PathBuf> {
+    pub async fn ensure_mirror(
+        &self,
+        addr: &RepoAddr,
+        clone_urls: &[Url],
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<PathBuf> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            self.ensure_clone(addr, clone_urls)?;
+            self.ensure_clone(addr, clone_urls, auth)?;
         }
         #[cfg(target_arch = "wasm32")]
         {
-            self.ensure_clone(addr, clone_urls).await?;
+            self.ensure_clone(addr, clone_urls, auth).await?;
         }
         Ok(self.repo_path(addr))
     }

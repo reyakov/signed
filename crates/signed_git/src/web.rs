@@ -10,6 +10,7 @@ use futures::AsyncReadExt as _;
 use gpui::http_client::{AsyncBody, HttpClient, Request};
 use nostr::prelude::Url;
 
+use crate::auth::GitHttpAuth;
 use crate::diff::{CommitDiff, DiffStatus, FileDiff, blob_diff};
 use crate::history::{CommitList, FileCommit, MAX_LISTED_COMMITS};
 use crate::protocol::{self as git, EntryKind, Object};
@@ -19,6 +20,7 @@ type Queue = BinaryHeap<Reverse<(i64, String)>>;
 
 pub struct WebRepo {
     http: Arc<dyn HttpClient>,
+    auth: Option<GitHttpAuth>,
     state: Mutex<State>,
 }
 
@@ -40,7 +42,11 @@ struct State {
 }
 
 impl WebRepo {
-    pub(crate) async fn open(http: Arc<dyn HttpClient>, clone_urls: &[Url]) -> Result<Self> {
+    pub(crate) async fn open(
+        http: Arc<dyn HttpClient>,
+        clone_urls: &[Url],
+        auth: Option<GitHttpAuth>,
+    ) -> Result<Self> {
         if clone_urls.is_empty() {
             bail!("the announcement lists no clone URLs");
         }
@@ -48,10 +54,11 @@ impl WebRepo {
         let mut failures = Vec::new();
         for clone_url in clone_urls {
             let url = git::transport_url(clone_url.as_str());
-            match Self::advertise(Arc::clone(&http), &url).await {
+            match Self::advertise(Arc::clone(&http), &url, auth.as_ref()).await {
                 Ok(advertisement) => {
                     return Ok(Self {
                         http,
+                        auth,
                         state: Mutex::new(State {
                             url,
                             capabilities: advertisement.capabilities,
@@ -80,7 +87,8 @@ impl WebRepo {
     /// Re-lists the refs; `true` when HEAD moved.
     pub(crate) async fn refresh(&self) -> Result<bool> {
         let url = self.lock().url.clone();
-        let advertisement = Self::advertise(Arc::clone(&self.http), &url).await?;
+        let advertisement =
+            Self::advertise(Arc::clone(&self.http), &url, self.auth.as_ref()).await?;
 
         let (old_head, new_head, haves) = {
             let mut state = self.lock();
@@ -100,9 +108,11 @@ impl WebRepo {
         if old_head == new_head {
             return Ok(false);
         }
+
         if let Some(new_head) = &new_head {
             self.ensure_history(new_head, &haves).await?;
         }
+
         Ok(true)
     }
 
@@ -135,10 +145,12 @@ impl WebRepo {
                     Some(path) => self.read_at(head, path).await?,
                     None => None,
                 };
+
                 let head_commit = self
                     .commit(head)
                     .await?
                     .with_context(|| format!("HEAD commit {head} is missing from the mirror"))?;
+
                 (entries, readme_path, readme, Some(head_commit))
             }
             None => (Vec::new(), None, None, None),
@@ -168,11 +180,13 @@ impl WebRepo {
 
         let commits = self.walk(&head, &HashSet::new())?;
         let total = commits.len();
+
         let commits = commits
             .into_iter()
             .take(MAX_LISTED_COMMITS)
             .map(|(id, commit)| commit.file_commit(id, false))
             .collect();
+
         Ok(CommitList::new(total, commits))
     }
 
@@ -181,9 +195,12 @@ impl WebRepo {
         if !is_object_id(id) {
             return Ok(None);
         }
+
         self.ensure_tree(id).await?;
+
         let state = self.lock();
         let commit = commit_data(&state, id)?;
+
         Ok(Some(commit.file_commit(id.to_owned(), true)))
     }
 
@@ -214,6 +231,7 @@ impl WebRepo {
                 .await?;
         }
         let hidden = self.ancestors(base)?;
+
         Ok(self
             .walk(tip, &hidden)?
             .into_iter()
@@ -238,6 +256,7 @@ impl WebRepo {
         let mut seen = HashSet::new();
         let mut queue = vec![a.to_owned()];
         let mut bases = Vec::new();
+
         while let Some(id) = queue.pop() {
             if !seen.insert(id.clone()) {
                 continue;
@@ -256,13 +275,17 @@ impl WebRepo {
     /// Every blob path in the tree of `id`, directories first.
     pub(crate) async fn entries_at(&self, id: &str) -> Result<Vec<PathBuf>> {
         self.ensure_tree(id).await?;
+
         let state = self.lock();
+
         let mut entries: Vec<(PathBuf, bool)> = Vec::new();
         let mut queue = vec![(root_tree(&state, id)?, PathBuf::new())];
+
         while let Some((tree, dir)) = queue.pop() {
             let Some(Object::Tree(data)) = state.objects.get(&tree) else {
                 bail!("commit {id} has trees missing from the mirror");
             };
+
             for entry in git::parse_tree(data)? {
                 let path = dir.join(String::from_utf8_lossy(&entry.name).as_ref());
                 match entry.kind {
@@ -284,6 +307,7 @@ impl WebRepo {
                 .then_with(|| a.as_os_str().cmp(b.as_os_str()))
         });
         entries.dedup_by(|a, b| a.0 == b.0);
+
         Ok(entries.into_iter().map(|(path, _)| path).collect())
     }
 
@@ -295,16 +319,20 @@ impl WebRepo {
             let mut tree = root_tree(&state, id)?;
             let mut components = rel.components().peekable();
             let mut blob = None;
+
             while let Some(component) = components.next() {
                 let Component::Normal(name) = component else {
                     return Ok(None);
                 };
+
                 let Some(Object::Tree(data)) = state.objects.get(&tree) else {
                     bail!("commit {id} has trees missing from the mirror");
                 };
+
                 let entry = git::parse_tree(data)?
                     .into_iter()
                     .find(|entry| entry.name == name.as_encoded_bytes());
+
                 match entry {
                     Some(entry) if entry.kind == EntryKind::Tree => tree = entry.id,
                     Some(entry) if components.peek().is_none() => {
@@ -322,10 +350,13 @@ impl WebRepo {
         let Some(blob) = blob else {
             return Ok(None);
         };
+
         if !self.holds(&blob) {
             self.fetch(&[&blob], None, None, &[]).await?;
         }
+
         let state = self.lock();
+
         match state.objects.get(&blob) {
             Some(Object::Blob(data)) => Ok(Some(data.clone())),
             _ => bail!("{blob} is not on the mirror"),
@@ -344,6 +375,7 @@ impl WebRepo {
                 .or_else(|| state.refs.iter().find(|(name, _)| name == r#ref))
                 .map(|(_, id)| id.clone())
         };
+
         let Some(id) = id else {
             return Ok(None);
         };
@@ -358,6 +390,7 @@ impl WebRepo {
                 None => bail!("{ref} is not on the mirror"),
             }
         };
+
         self.commit(&target).await
     }
 
@@ -369,10 +402,22 @@ impl WebRepo {
         self.lock().objects.contains_key(id)
     }
 
-    async fn advertise(http: Arc<dyn HttpClient>, url: &str) -> Result<git::Advertisement> {
-        let request = Request::get(format!("{url}/info/refs?service=git-upload-pack"))
-            .body(AsyncBody::from(()))?;
+    async fn advertise(
+        http: Arc<dyn HttpClient>,
+        url: &str,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<git::Advertisement> {
+        let mut builder = Request::get(format!("{url}/info/refs?service=git-upload-pack"));
+
+        if let Some(auth) = auth
+            && let Some(authorization) = auth.header_value(url).await?
+        {
+            builder = builder.header("Authorization", authorization);
+        }
+
+        let request = builder.body(AsyncBody::from(()))?;
         let body = Self::request(&http, request).await?;
+
         git::parse_info_refs(&body)
     }
 
@@ -403,28 +448,40 @@ impl WebRepo {
             let state = self.lock();
             (state.url.clone(), state.capabilities.clone())
         };
+
         let advertised = |capability: &str| capabilities.iter().any(|known| known == capability);
         let mut requested: Vec<&str> = ["ofs-delta", "no-progress", "side-band-64k"]
             .into_iter()
             .filter(|capability| advertised(capability))
             .collect();
+
         let filter = filter.filter(|_| advertised("filter"));
         if filter.is_some() {
             requested.push("filter");
         }
+
         let deepen = deepen.filter(|_| advertised("shallow"));
         let side_band = advertised("side-band-64k");
         let haves: Vec<&str> = haves.iter().map(String::as_str).collect();
         let body = git::upload_pack_request(wants, &requested, deepen, filter, &haves);
 
-        let request = Request::post(format!("{url}/git-upload-pack"))
+        let mut builder = Request::post(format!("{url}/git-upload-pack"))
             .header("Content-Type", "application/x-git-upload-pack-request")
-            .header("Accept", "application/x-git-upload-pack-result")
-            .body(AsyncBody::from(body))?;
+            .header("Accept", "application/x-git-upload-pack-result");
+
+        if let Some(auth) = &self.auth
+            && let Some(authorization) = auth.header_value(&url).await?
+        {
+            builder = builder.header("Authorization", authorization);
+        }
+
+        let request = builder.body(AsyncBody::from(body))?;
         let response = Self::request(&self.http, request).await?;
         let pack = git::unpack_upload_pack(&response, side_band)?;
+
         let objects = git::parse_pack(&pack, &self.lock().objects)?;
         self.lock().objects.extend(objects);
+
         Ok(())
     }
 
@@ -433,11 +490,14 @@ impl WebRepo {
         if root_tree(&self.lock(), commit).is_ok() {
             return Ok(());
         }
+
         if !is_object_id(commit) {
             bail!("{commit} is not on the mirror");
         }
+
         self.fetch(&[commit], Some(1), Some("blob:none"), &[])
             .await?;
+
         root_tree(&self.lock(), commit)
             .map(drop)
             .map_err(|_| anyhow!("{commit} is not on the mirror"))
@@ -447,9 +507,11 @@ impl WebRepo {
     async fn ensure_history(&self, tip: &str, haves: &[String]) -> Result<()> {
         let mut known: Vec<String> = {
             let state = self.lock();
+
             if state.history.as_deref() == Some(tip) {
                 return Ok(());
             }
+
             state
                 .history
                 .iter()
@@ -457,6 +519,7 @@ impl WebRepo {
                 .cloned()
                 .collect()
         };
+
         for have in haves {
             if have != tip && !known.contains(have) {
                 known.push(have.clone());
@@ -469,6 +532,7 @@ impl WebRepo {
             bail!("{tip} is not on the mirror");
         }
         state.history = Some(tip.to_owned());
+
         Ok(())
     }
 
@@ -478,6 +542,7 @@ impl WebRepo {
         let mut queue = Queue::new();
         let mut seen = HashSet::new();
         let mut commits = Vec::new();
+
         enqueue(&state, hidden, &mut queue, &mut seen, tip)?;
 
         while let Some(Reverse((_, id))) = queue.pop() {
@@ -487,6 +552,7 @@ impl WebRepo {
             }
             commits.push((id, commit));
         }
+
         Ok(commits)
     }
 
@@ -503,10 +569,12 @@ impl WebRepo {
         let state = self.lock();
         let mut blobs = HashMap::new();
         let mut queue = vec![(root_tree(&state, commit)?, PathBuf::new())];
+
         while let Some((tree, dir)) = queue.pop() {
             let Some(Object::Tree(data)) = state.objects.get(&tree) else {
                 bail!("commit {commit} has trees missing from the mirror");
             };
+
             for entry in git::parse_tree(data)? {
                 let path = dir.join(String::from_utf8_lossy(&entry.name).as_ref());
                 match entry.kind {
@@ -518,6 +586,7 @@ impl WebRepo {
                 }
             }
         }
+
         Ok(blobs)
     }
 
@@ -540,6 +609,7 @@ impl WebRepo {
             });
             missing
         };
+
         if !missing.is_empty() {
             let wants: Vec<&str> = missing.iter().map(String::as_str).collect();
             self.fetch(&wants, None, None, &[]).await?;
@@ -557,13 +627,16 @@ impl WebRepo {
                         None => Ok(&[]),
                     }
                 };
+
                 let status = match (&before, &after) {
                     (None, Some(_)) => DiffStatus::Added,
                     (Some(_), None) => DiffStatus::Deleted,
                     _ => DiffStatus::Modified,
                 };
+
                 let (binary, hunks, insertions, deletions) =
                     blob_diff(blob(&before)?, blob(&after)?)?;
+
                 Ok(FileDiff::new(
                     path, None, status, insertions, deletions, binary, hunks,
                 ))
@@ -595,10 +668,12 @@ fn enqueue(
     if hidden.contains(id) || !seen.insert(id.to_owned()) {
         return Ok(());
     }
+
     queue.push(Reverse((
         commit_data(state, id)?.committer_time,
         id.to_owned(),
     )));
+
     Ok(())
 }
 
@@ -624,12 +699,14 @@ fn root_tree(state: &State, commit: &str) -> Result<String> {
 fn reachable(state: &State, tip: &str) -> Result<HashSet<String>> {
     let mut seen = HashSet::new();
     let mut queue = vec![tip.to_owned()];
+
     while let Some(id) = queue.pop() {
         if !seen.insert(id.clone()) {
             continue;
         }
         queue.extend(commit_data(state, &id)?.parents);
     }
+
     Ok(seen)
 }
 

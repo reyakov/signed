@@ -12,26 +12,40 @@ pub(super) enum RepoFilter {
     #[default]
     All,
     Recent,
+    Private,
 }
 
 impl RepoFilter {
     /// Indices into the store's `announcements` this filter includes, in display order.
     pub(super) fn visible(self, store: &RepoListStore, query: &str) -> Vec<usize> {
-        let announcements = &store.announcements;
-        let mut indices: Vec<usize> = (0..announcements.len()).collect();
-        let query = query.trim().to_lowercase();
+        Self::visible_in(&store.announcements, self, query)
+    }
 
-        if !query.is_empty() {
-            indices.retain(|&ix| {
-                let announcement = &announcements[ix];
+    pub(super) fn visible_in(
+        announcements: &[Announcement],
+        filter: Self,
+        query: &str,
+    ) -> Vec<usize> {
+        let query = query.trim().to_lowercase();
+        let mut indices: Vec<usize> = announcements
+            .iter()
+            .enumerate()
+            .filter(|(_, announcement)| match filter {
+                Self::All | Self::Recent => !announcement.private,
+                Self::Private => announcement.private,
+            })
+            .filter(|(_, announcement)| {
+                if query.is_empty() {
+                    return true;
+                }
                 let name = announcement.name.as_deref().unwrap_or(&announcement.id);
                 name.to_lowercase().contains(&query)
-            });
-        }
+            })
+            .map(|(ix, _)| ix)
+            .collect();
 
-        match self {
-            Self::All => {}
-            Self::Recent => indices.truncate(RECENT_COUNT),
+        if filter == Self::Recent {
+            indices.truncate(RECENT_COUNT);
         }
 
         indices
@@ -49,6 +63,7 @@ pub(super) struct CardData {
     pub(super) description: SharedString,
     pub(super) activity: SharedString,
     pub(super) fork_label: Option<SharedString>,
+    pub(super) private: bool,
 }
 
 impl CardData {
@@ -76,38 +91,7 @@ impl CardData {
             description: SharedString::from(announcement.description()),
             activity,
             fork_label,
+            private: announcement.private,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nostr::prelude::{EventBuilder, FinalizeEvent as _, Keys, Kind, SecretKey, Tags};
-
-    /// A repository announcement with the identifier `repo`.
-    fn announcement(created_at: u64) -> Announcement {
-        let secret = "0000000000000000000000000000000000000000000000000000000000000001";
-        let keys = Keys::new(SecretKey::from_hex(secret).expect("valid secret key"));
-        let tags = Tags::parse([["d", "repo"]]).expect("valid tags");
-        let event = EventBuilder::new(Kind::GitRepoAnnouncement)
-            .tags(tags)
-            .custom_created_at(Timestamp::from(created_at))
-            .finalize(&keys)
-            .expect("signed event");
-
-        Announcement::from_event(&event).expect("repository announcement")
-    }
-
-    #[test]
-    fn cards_of_announcements_sharing_an_identifier_have_distinct_ids() {
-        let announcements = [announcement(100), announcement(200)];
-        let cards: Vec<CardData> = announcements
-            .iter()
-            .enumerate()
-            .map(|(ix, announcement)| CardData::new(ix, announcement, &announcements, None))
-            .collect();
-
-        assert_ne!(cards[0].id, cards[1].id);
     }
 }

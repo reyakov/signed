@@ -2,19 +2,17 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::StatefulInteractiveElement as _;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
     IntoElement, ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, Styled as _, Subscription, Task, WeakEntity, Window, div, list, px,
-    rems, uniform_list,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, list, px, rems, uniform_list,
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::{EventId, Kind, Url};
 use signed_core::{GitEvent, PullRequest, RepoAddr};
-use signed_git::GitCache;
-use signed_git::{FileCommit, PatchParser};
+use signed_git::{FileCommit, GitCache, PatchParser};
 use signed_state::{Backend, RepoStore};
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant, GroupedBadge};
@@ -33,8 +31,7 @@ use utils::relative_time;
 
 use crate::app::AppRoot;
 use crate::pull_requests::dialogs::update::UpdatePrDialog;
-use crate::shared::commit_diff::CommitDiffView;
-use crate::shared::commit_diff::DiffPane;
+use crate::shared::commit_diff::{CommitDiffView, DiffPane};
 use crate::shared::labels::{ProfileDirectoryExt as _, ShortIdExt as _};
 use crate::shared::log_dropped;
 use crate::shared::widgets::status_badge;
@@ -261,6 +258,8 @@ impl PullRequestDetailView {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
 
+        let is_private = self.store.read(cx).is_private();
+
         let PrBinding {
             patch,
             has_patch_link,
@@ -301,51 +300,74 @@ impl PullRequestDetailView {
             let git = if use_nostr {
                 None
             } else {
-                Some(
-                    cx.background_spawn(async move {
-                        let cache = GitCache::global();
-                        let key = cache.ensure_mirror(&addr, &clone_urls).await?;
-                        let head = cache
-                            .head(&key)
-                            .await?
-                            .ok_or_else(|| anyhow::anyhow!("the repository has no commits"))?;
-                        let tip =
-                            tip.ok_or_else(|| anyhow::anyhow!("pull request has no tip commit"))?;
+                let auth = if is_private {
+                    let url_strings: Vec<String> =
+                        clone_urls.iter().map(ToString::to_string).collect();
 
-                        let base = match base {
-                            Some(base) => base,
-                            None => {
-                                cache.merge_base(&key, &tip, &head).await?.ok_or_else(|| {
-                                    anyhow::anyhow!("Tip and HEAD share no merge base")
-                                })?
-                            }
-                        };
+                    let auth_task = cx.update(|cx| {
+                        let backend = Backend::global(cx);
+                        backend.read(cx).git_http_auth(url_strings, cx)
+                    });
 
-                        let diff = cache.range_diff(&key, &base, &tip).await?;
+                    match auth_task.await {
+                        Ok(auth) => Ok(Some(auth)),
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(None)
+                };
 
-                        let mut rows = Vec::new();
-                        for commit in cache.commit_range(&key, &base, &tip).await? {
-                            let (insertions, deletions) =
-                                match cache.commit_diff(&key, &commit.id).await {
-                                    Ok(diff) => (
-                                        diff.files.iter().map(|file| file.insertions).sum(),
-                                        diff.files.iter().map(|file| file.deletions).sum(),
-                                    ),
-                                    Err(error) => {
-                                        log::warn!(
-                                            "failed to read stats for commit {}: {error}",
-                                            commit.id
-                                        );
-                                        (0, 0)
-                                    }
+                Some(match auth {
+                    Ok(auth) => {
+                        cx.background_spawn(async move {
+                            let cache = GitCache::global();
+                            let key = cache
+                                .ensure_mirror(&addr, &clone_urls, auth.as_ref())
+                                .await?;
+
+                            let head = cache
+                                .head(&key)
+                                .await?
+                                .ok_or_else(|| anyhow::anyhow!("the repository has no commits"))?;
+
+                            let tip = tip
+                                .ok_or_else(|| anyhow::anyhow!("pull request has no tip commit"))?;
+
+                            let base =
+                                match base {
+                                    Some(base) => base,
+                                    None => cache.merge_base(&key, &tip, &head).await?.ok_or_else(
+                                        || anyhow::anyhow!("Tip and HEAD share no merge base"),
+                                    )?,
                                 };
-                            rows.push(CommitRow::new(commit, insertions, deletions));
-                        }
 
-                        Ok::<_, anyhow::Error>((diff, rows, key))
-                    })
-                    .await,
-                )
+                            let diff = cache.range_diff(&key, &base, &tip).await?;
+                            let mut rows = Vec::new();
+
+                            for commit in cache.commit_range(&key, &base, &tip).await? {
+                                let (insertions, deletions) =
+                                    match cache.commit_diff(&key, &commit.id).await {
+                                        Ok(diff) => (
+                                            diff.files.iter().map(|file| file.insertions).sum(),
+                                            diff.files.iter().map(|file| file.deletions).sum(),
+                                        ),
+                                        Err(error) => {
+                                            log::warn!(
+                                                "failed to read stats for commit {}: {error}",
+                                                commit.id
+                                            );
+                                            (0, 0)
+                                        }
+                                    };
+                                rows.push(CommitRow::new(commit, insertions, deletions));
+                            }
+
+                            Ok::<_, anyhow::Error>((diff, rows, key))
+                        })
+                        .await
+                    }
+                    Err(error) => Err(error),
+                })
             };
 
             let (diff, commits, worktree) = match git {

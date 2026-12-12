@@ -18,7 +18,7 @@ portable-pty = "0.9"
 settings = { path = "crates/settings" }
 signed_app = { path = "crates/signed_app" }
 
-nostr = { git = "https://github.com/rust-nostr/nostr", features = ["nip59", "nip49", "nip44", "os-rng"] }
+nostr = { git = "https://github.com/rust-nostr/nostr", features = ["nip59", "nip49", "nip44", "nip98", "os-rng"] }
 nostr-lmdb = { git = "https://github.com/rust-nostr/nostr" }
 nostr-gossip-memory = { git = "https://github.com/rust-nostr/nostr" }
 nostr-connect = { git = "https://github.com/rust-nostr/nostr" }

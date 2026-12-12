@@ -21,6 +21,7 @@ pub struct Announcement {
     pub maintainers: Vec<PublicKey>,
     pub upstream: Option<Upstream>,
     pub hashtags: Vec<String>,
+    pub private: bool,
 }
 
 /// Why an event is not a repository announcement.
@@ -87,6 +88,7 @@ impl Announcement {
         let mut euc: Option<String> = None;
         let mut maintainers: Vec<PublicKey> = Vec::new();
         let mut upstream: Option<Upstream> = None;
+        let mut private = false;
 
         for tag in event.tags.iter() {
             match Nip34Tag::parse(tag.iter()) {
@@ -106,6 +108,10 @@ impl Announcement {
                     upstream = Some(Upstream::parse(raw));
                 }
             }
+
+            if tag.len() == 2 && tag.kind() == "private" && tag.content() == Some("true") {
+                private = true;
+            }
         }
 
         Ok(Self {
@@ -122,6 +128,7 @@ impl Announcement {
             maintainers,
             upstream,
             hashtags,
+            private,
         })
     }
 
@@ -180,6 +187,47 @@ impl Announcement {
     /// Matches `Kind::RepoState` events authored by the owner or any listed maintainer.
     pub fn state_filter(&self) -> Filter {
         self.addr().state_filter_for(self.push_authors())
+    }
+
+    /// Returns whether this announcement or any recursive same-id maintainer announcement is private.
+    pub fn is_effectively_private(&self, announcements: &[Announcement]) -> bool {
+        if self.private {
+            return true;
+        }
+
+        let mut visited = HashSet::from([self.owner]);
+        let mut stack = self.maintainers.clone();
+
+        while let Some(maintainer) = stack.pop() {
+            if !visited.insert(maintainer) {
+                continue;
+            }
+
+            for candidate in announcements.iter().filter(|announcement| {
+                announcement.id == self.id && announcement.owner == maintainer
+            }) {
+                if candidate.private {
+                    return true;
+                }
+                stack.extend(candidate.maintainers.iter().copied());
+            }
+        }
+
+        false
+    }
+
+    /// Propagates `private = true` across announcements whose recursive maintainer set marks them private.
+    pub fn apply_recursive_privacy(announcements: &mut [Announcement]) {
+        let effective: Vec<bool> = announcements
+            .iter()
+            .map(|announcement| announcement.is_effectively_private(announcements))
+            .collect();
+
+        for (announcement, is_private) in announcements.iter_mut().zip(effective) {
+            if is_private {
+                announcement.private = true;
+            }
+        }
     }
 
     /// Returns deduplicated `git clone` commands for the advertised URLs.

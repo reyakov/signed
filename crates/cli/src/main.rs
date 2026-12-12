@@ -6,13 +6,13 @@ use anyhow::{Context as _, bail};
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use gpui::{AsyncApp, Entity};
 use nostr::nips::nip19::Nip19Coordinate;
-use nostr::prelude::{PublicKey, RelayUrl, ToBech32 as _};
+use nostr::prelude::{FromBech32 as _, PublicKey, RelayUrl, ToBech32 as _};
 use paths::APP_ID;
 use settings::SettingsStore;
-use signed_cli::{load_announcement, open, sign_in};
-use signed_core::RepoAddr;
+use signed_cli::{load_announcement, open, sign_in, try_restore_user};
+use signed_core::{Filters, RepoAddr};
 use signed_git::{GitCache, Repo};
-use signed_state::{Backend, CheckoutsStore};
+use signed_state::{Backend, CheckoutsStore, sync_bootstrap_only, user_private_git_relays};
 
 /// Command line interface for Signed.
 #[derive(Parser)]
@@ -42,6 +42,8 @@ struct CloneArgs {
     repo: String,
     /// Destination directory, the repository's name in the current directory when omitted.
     path: Option<PathBuf>,
+    #[command(flatten)]
+    signing: Signing,
 }
 
 #[derive(Args)]
@@ -60,6 +62,9 @@ struct PublishArgs {
     /// Grasp server to publish to; the account's grasp list is used when omitted.
     #[arg(long = "grasp-server", value_name = "URL")]
     grasp_servers: Vec<String>,
+    /// Publish as a GRASP-08 private repository.
+    #[arg(long)]
+    private: bool,
     #[command(flatten)]
     signing: Signing,
 }
@@ -184,11 +189,38 @@ async fn clone(args: CloneArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         .parse::<RepoAddr>()
         .with_context(|| format!("`{repo}` is not a repository address"))?;
 
-    let (backend, _receiver, _subscription) = open(cx)?;
+    let relay_hints: Vec<RelayUrl> =
+        Nip19Coordinate::from_bech32(repo.strip_prefix("nostr:").unwrap_or(repo))
+            .map(|coordinate| coordinate.relays)
+            .unwrap_or_default();
 
-    let (announcement, _head) = load_announcement(&backend, &addr, cx)
-        .await?
-        .with_context(|| format!("no announcement of {addr} was found"))?;
+    let (backend, receiver, _subscription) = open(cx)?;
+    let restored_user = try_restore_user(
+        &backend,
+        &receiver,
+        args.signing.passphrase_file.as_deref(),
+        cx,
+    )
+    .await?;
+
+    let mut loaded = load_announcement(&backend, &addr, &relay_hints, cx).await;
+    let needs_unlock = restored_user.is_none()
+        && cx.update(|cx| backend.read(cx).passphrase_required())
+        && (matches!(loaded, Ok(None)) || loaded.is_err());
+
+    if needs_unlock {
+        sign_in(
+            &backend,
+            &receiver,
+            args.signing.passphrase_file.as_deref(),
+            cx,
+        )
+        .await?;
+        loaded = load_announcement(&backend, &addr, &relay_hints, cx).await;
+    }
+
+    let (announcement, _head) =
+        loaded?.with_context(|| format!("no announcement of {addr} was found"))?;
 
     let destination = match args.path {
         Some(path) => path,
@@ -202,11 +234,33 @@ async fn clone(args: CloneArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         )),
     };
 
+    let auth = if announcement.private {
+        sign_in(
+            &backend,
+            &receiver,
+            args.signing.passphrase_file.as_deref(),
+            cx,
+        )
+        .await?;
+        let url_strings: Vec<String> = announcement.clone.iter().map(ToString::to_string).collect();
+        let auth_task = cx.update(|cx| backend.read(cx).git_http_auth(url_strings, cx));
+        Some(auth_task.await?)
+    } else {
+        None
+    };
+
     let urls = announcement.clone.clone();
+    let is_private = announcement.private;
+
     let clone = {
         let destination = destination.clone();
-        cx.background_executor()
-            .spawn(async move { Repo::clone(&urls, &destination).map(|_| ()) })
+        cx.background_executor().spawn(async move {
+            let repo = Repo::clone(&urls, &destination, auth.as_ref())?;
+            if is_private {
+                repo.set_nostr_private(true)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
     };
     clone.await?;
 
@@ -269,7 +323,11 @@ async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     };
 
     let servers = if servers.is_empty() {
-        account_grasp_servers(&backend, user, cx).await?
+        if args.private {
+            account_private_git_relays(&backend, user, cx).await?
+        } else {
+            account_grasp_servers(&backend, user, cx).await?
+        }
     } else {
         servers
     };
@@ -277,7 +335,7 @@ async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let description = args.description.unwrap_or_default();
     let announcement = backend
         .update(cx, |backend, cx| {
-            backend.publish_local_repo(path, &name, &description, servers, branch, cx)
+            backend.publish_local_repo(path, &name, &description, servers, branch, args.private, cx)
         })
         .await?;
 
@@ -293,6 +351,48 @@ async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     println!("naddr: {naddr}");
 
     Ok(())
+}
+
+/// Reads the account's kind 10318 private Git relays, refusing to fall back to public defaults.
+async fn account_private_git_relays(
+    backend: &Entity<Backend>,
+    user: PublicKey,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<Vec<RelayUrl>> {
+    let (client, signer) = cx.update(|cx| {
+        let backend = backend.read(cx);
+        (backend.client(), backend.signer())
+    });
+
+    let relays = cx
+        .background_executor()
+        .spawn(async move {
+            let list = match user_private_git_relays(&client, &signer, user).await? {
+                Some(list) => Some(list),
+                None => {
+                    if let Err(error) = sync_bootstrap_only(
+                        &client,
+                        Filters::private_git_relay_list(user).limit(1),
+                        Default::default(),
+                    )
+                    .await
+                    {
+                        tracing::warn!("failed to sync kind 10318 from bootstrap relays: {error}");
+                    }
+                    user_private_git_relays(&client, &signer, user).await?
+                }
+            };
+            Ok::<_, anyhow::Error>(list.map(|list| list.relays).unwrap_or_default())
+        })
+        .await?;
+
+    if relays.is_empty() {
+        bail!(
+            "private repositories require --grasp-server or a configured private Git relay list (kind 10318)"
+        );
+    }
+
+    Ok(relays)
 }
 
 /// The grasp servers the account published, or the configured defaults while it has none.
@@ -341,10 +441,6 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         .with_context(|| format!("cannot find the repository folder {}", path.display()))?;
     let addr = local_addr(&path, cx).await?;
 
-    let (mut announcement, mut head) = load_announcement(&backend, &addr, cx)
-        .await?
-        .with_context(|| format!("no announcement of {addr} was found"))?;
-
     let user = sign_in(
         &backend,
         &receiver,
@@ -353,15 +449,18 @@ async fn sync(args: SyncArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     )
     .await?;
 
+    let (mut announcement, mut head) = load_announcement(&backend, &addr, &[], cx)
+        .await?
+        .with_context(|| format!("no announcement of {addr} was found"))?;
+
     if !announcement.can_push(&user) {
-        let client = cx.update(|cx| backend.read(cx).client());
         let refresh_addr = addr.clone();
         let relays = announcement.relays.clone();
-        if let Some((refreshed, refreshed_head)) = cx
-            .background_executor()
-            .spawn(
-                async move { Backend::refresh_announcement(&client, &refresh_addr, &relays).await },
-            )
+        let is_private = announcement.private;
+        if let Some((refreshed, refreshed_head)) = backend
+            .read_with(cx, |backend, cx| {
+                backend.refresh_announcement(refresh_addr, relays, is_private, cx)
+            })
             .await?
         {
             announcement = refreshed;

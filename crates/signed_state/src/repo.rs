@@ -88,6 +88,7 @@ pub struct RepoStore {
     #[cfg(not(target_arch = "wasm32"))]
     pub sync_statuses: Vec<CheckoutSyncStatus>,
     // Avoids re-subscribing and re-fetching on every refresh.
+    remote_subscribed: bool,
     repo_relays: HashSet<RelayUrl>,
     state_authors: HashSet<PublicKey>,
     // Covers NIP-22 comments and statuses without an `a` tag.
@@ -114,10 +115,15 @@ impl RepoStore {
             this.refresh(cx);
         });
 
+        let known_public = hint
+            .as_ref()
+            .is_some_and(|announcement| !announcement.private);
+
         let announced_relays = hint
             .as_ref()
             .map(|announcement| announcement.relays.clone())
             .unwrap_or_default();
+
         let push_authors = hint
             .as_ref()
             .map(Announcement::push_authors)
@@ -125,11 +131,13 @@ impl RepoStore {
 
         cx.defer(move |cx| {
             let result = weak.update(cx, |this, cx| {
-                this.subscribe_remote(cx);
+                this.refresh(cx);
+                if known_public {
+                    this.subscribe_remote(cx);
+                }
                 this.connect_announced_relays(&announced_relays, &push_authors, cx);
                 #[cfg(not(target_arch = "wasm32"))]
                 this.start_sync_poll(cx);
-                this.refresh(cx);
             });
 
             if let Err(error) = result {
@@ -194,9 +202,9 @@ impl RepoStore {
         }
 
         let push_authors = announcement.push_authors();
+        self.refresh(cx);
         self.subscribe_remote(cx);
         self.connect_announced_relays(&announcement.relays, &push_authors, cx);
-        self.refresh(cx);
     }
 
     fn subscribe_backend(cx: &mut Context<Self>) -> Subscription {
@@ -246,6 +254,12 @@ impl RepoStore {
         self.addr.as_ref()
     }
 
+    pub fn is_private(&self) -> bool {
+        self.announcement
+            .as_ref()
+            .is_some_and(|announcement| announcement.private)
+    }
+
     fn connect_announced_relays(
         &mut self,
         relays: &[RelayUrl],
@@ -256,6 +270,7 @@ impl RepoStore {
             return;
         };
 
+        let is_private = self.is_private();
         let backend = Backend::global(cx);
 
         let new_authors: Vec<PublicKey> = authors
@@ -270,9 +285,15 @@ impl RepoStore {
             let existing_relays: Vec<RelayUrl> = self.repo_relays.iter().cloned().collect();
 
             backend.update(cx, |backend, cx| {
-                backend.subscribe_bootstrap(vec![state_filter.clone()], cx);
-                if !existing_relays.is_empty() {
-                    backend.connect_repo_relays(existing_relays, vec![state_filter], cx);
+                if is_private {
+                    if !existing_relays.is_empty() {
+                        backend.subscribe_private_relays(existing_relays, vec![state_filter], cx);
+                    }
+                } else {
+                    backend.subscribe_bootstrap(vec![state_filter.clone()], cx);
+                    if !existing_relays.is_empty() {
+                        backend.connect_repo_relays(existing_relays, vec![state_filter], cx);
+                    }
                 }
             });
         }
@@ -300,11 +321,19 @@ impl RepoStore {
         };
 
         backend.update(cx, |backend, cx| {
-            backend.connect_repo_relays(new_relays, filters, cx);
+            if is_private {
+                backend.subscribe_private_relays(new_relays, filters, cx);
+            } else {
+                backend.connect_repo_relays(new_relays, filters, cx);
+            }
         });
     }
 
     fn sync_maintainer_relays(&mut self, maintainers: &[PublicKey], cx: &mut Context<Self>) {
+        if self.is_private() {
+            return;
+        }
+
         let strategy = SettingsStore::try_global(cx)
             .map(|store| store.read(cx).settings().event_fetching)
             .unwrap_or_default();
@@ -358,10 +387,14 @@ impl RepoStore {
     }
 
     fn subscribe_remote(&mut self, cx: &mut Context<Self>) {
+        if self.is_private() || self.remote_subscribed {
+            return;
+        }
         let Some(addr) = self.addr.clone() else {
             return;
         };
 
+        self.remote_subscribed = true;
         self.state_authors.insert(addr.public_key());
         let backend = Backend::global(cx);
 
@@ -398,25 +431,47 @@ impl RepoStore {
         let checkout_paths = CheckoutsStore::global(cx).read(cx).associations_of(&addr);
 
         let work = cx.spawn_io(async move {
-            let (announcements, activity, deletion_events) = async {
+            let (same_id_events, activity, deletion_events) = async {
                 let db = client.database();
-                let announcements = db.query(addr.announcement_filter()).await?;
+                let same_id_events = db
+                    .query(
+                        Filter::new()
+                            .kind(Kind::GitRepoAnnouncement)
+                            .identifier(addr.identifier()),
+                    )
+                    .await?;
                 let activity = db.query(addr.activity_filter()).await?;
                 let deletion_events = db.query(Filters::deletions()).await?;
 
-                Ok::<_, Error>((announcements, activity, deletion_events))
+                Ok::<_, Error>((same_id_events, activity, deletion_events))
             }
             .await?;
 
             let deletions = Deletions::from_events(deletion_events);
 
-            let all_announcements = announcements
-                .into_iter()
-                .filter(|e| !deletions.is_deleted(e));
+            let mut by_repo: HashMap<RepoAddr, Announcement> = HashMap::new();
+            for event in same_id_events {
+                if deletions.is_deleted(&event) {
+                    continue;
+                }
+                let Ok(parsed) = Announcement::from_event(&event) else {
+                    continue;
+                };
+                let entry_addr = parsed.addr();
+                match by_repo.get(&entry_addr) {
+                    Some(existing) if existing.created_at >= parsed.created_at => {}
+                    _ => {
+                        by_repo.insert(entry_addr, parsed);
+                    }
+                }
+            }
 
-            let announcement = utils::latest(all_announcements)
-                .map(|event| Announcement::from_event(&event))
-                .transpose()?;
+            let mut same_id_announcements: Vec<Announcement> = by_repo.into_values().collect();
+            Announcement::apply_recursive_privacy(&mut same_id_announcements);
+
+            let announcement = same_id_announcements
+                .into_iter()
+                .find(|candidate| candidate.addr() == addr);
 
             let state_filter = announcement
                 .as_ref()
@@ -635,6 +690,10 @@ impl RepoStore {
                     this.announcement = announcement;
                 }
 
+                if !this.is_private() && !this.remote_subscribed {
+                    this.subscribe_remote(cx);
+                }
+
                 let relays = this
                     .announcement
                     .as_ref()
@@ -694,11 +753,16 @@ impl RepoStore {
                     root_filters.push(Filters::statuses_for(new_roots.iter().copied()));
 
                     let announced: Vec<RelayUrl> = this.repo_relays.iter().cloned().collect();
+                    let is_private = this.is_private();
                     let backend = Backend::global(cx);
 
                     backend.update(cx, |backend, cx| {
-                        backend.subscribe_bootstrap(root_filters.clone(), cx);
-                        backend.connect_repo_relays(announced, root_filters, cx);
+                        if is_private {
+                            backend.subscribe_private_relays(announced, root_filters, cx);
+                        } else {
+                            backend.subscribe_bootstrap(root_filters.clone(), cx);
+                            backend.connect_repo_relays(announced, root_filters, cx);
+                        }
                     });
                 }
 
@@ -846,10 +910,40 @@ impl RepoStore {
             return Task::ready(Err(Error::msg(message)));
         };
 
+        let is_private = self.is_private();
+        let repo_relays = self
+            .announcement
+            .as_ref()
+            .map(|a| a.relays.clone())
+            .unwrap_or_default();
+
+        if is_private && repo_relays.is_empty() {
+            return self.action_error("private repository lists no relays", cx);
+        }
+
         let backend = Backend::global(cx);
-        let (signer, client, user) = {
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let (signer, client, user, excluded_private, auth_cache) = {
             let backend = backend.read(cx);
-            (backend.signer(), backend.client(), backend.current_user())
+            (
+                backend.signer(),
+                backend.client(),
+                backend.current_user(),
+                backend.excluded_private_relays(),
+                backend.auth_cache(),
+            )
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let (signer, client, user, excluded_private) = {
+            let backend = backend.read(cx);
+            (
+                backend.signer(),
+                backend.client(),
+                backend.current_user(),
+                backend.excluded_private_relays(),
+            )
         };
 
         let Some(user) = user else {
@@ -866,24 +960,21 @@ impl RepoStore {
         #[cfg(not(target_arch = "wasm32"))]
         let base_npub = owner.to_bech32().unwrap_or_else(|error| match error {});
 
-        #[cfg(not(target_arch = "wasm32"))]
-        let push_relays = self
-            .announcement
-            .as_ref()
-            .map(|a| a.relays.clone())
-            .unwrap_or_default();
-
         // GRASP-06 hosting falls back to the settings defaults.
         //
         // That happens when the author has no published grasp list.
-        let defaults: Vec<RelayUrl> = settings::SettingsStore::global(cx)
-            .read(cx)
-            .settings()
-            .grasp_servers
-            .servers()
-            .iter()
-            .filter_map(|url| RelayUrl::parse(url).ok())
-            .collect();
+        let defaults: Vec<RelayUrl> = if is_private {
+            Vec::new()
+        } else {
+            settings::SettingsStore::global(cx)
+                .read(cx)
+                .settings()
+                .grasp_servers
+                .servers()
+                .iter()
+                .filter_map(|url| RelayUrl::parse(url).ok())
+                .collect()
+        };
 
         cx.spawn(async move |this, cx| {
             let root_patch = match Self::publish_patch_series(
@@ -895,6 +986,8 @@ impl RepoStore {
                 &series,
                 "root",
                 None,
+                is_private.then_some(repo_relays.as_slice()),
+                &excluded_private,
             )
             .await
             {
@@ -908,25 +1001,25 @@ impl RepoStore {
                 }
             };
 
-            // GRASP-06 pushes the tip to the author's own grasp servers at `/prs/<author-npub>/<repo-id>.git`.
-            // Contributing to another project never depends on that project's servers.
-            //
-            // Resolve the servers from the author's latest grasp list.
-            let author_servers = {
-                let query_client = client.clone();
-                let published = cx
-                    .spawn_io(
-                        async move { user_grasp_list_servers(&query_client, user).await },
-                    )
-                    .await;
+            // GRASP-08 forbids GRASP-06 hosting on private services and
+            // keeps private git data strictly inside the repository's relays.
+            let author_targets: Vec<(String, String)> = if is_private {
+                Vec::new()
+            } else {
+                let author_servers = {
+                    let query_client = client.clone();
+                    let published = cx
+                        .spawn_io(async move {
+                            user_grasp_list_servers(&query_client, user).await
+                        })
+                        .await;
 
-                match published {
-                    Ok(published) if !published.is_empty() => published,
-                    _ => defaults,
-                }
-            };
+                    match published {
+                        Ok(published) if !published.is_empty() => published,
+                        _ => defaults,
+                    }
+                };
 
-            let author_targets: Vec<(String, String)> = {
                 let mut targets = Vec::new();
                 for server in &author_servers {
                     let Some(base) = grasp_base_url(server) else {
@@ -943,7 +1036,7 @@ impl RepoStore {
             #[cfg(not(target_arch = "wasm32"))]
             let base_targets: Vec<(String, String)> = {
                 let mut targets = Vec::new();
-                for relay in &push_relays {
+                for relay in &repo_relays {
                     let Some(base) = grasp_base_url(relay) else {
                         continue;
                     };
@@ -1001,25 +1094,36 @@ impl RepoStore {
             if let Some(path) = push_from.as_ref() {
                 let tip = current_commit.to_string();
                 let reference = format!("refs/nostr/{}", event.id.to_hex());
+                let targets: Vec<(String, String)> = author_targets
+                    .into_iter()
+                    .chain(base_targets)
+                    .collect();
+
+                let auth = if is_private {
+                    let target_urls: Vec<String> =
+                        targets.iter().map(|(url, _)| url.clone()).collect();
+                    Some(
+                        Backend::build_git_http_auth(&signer, user, &auth_cache, &target_urls)
+                            .await?,
+                    )
+                } else {
+                    None
+                };
 
                 let (pushed, failures) = cx
                     .background_spawn({
                         let path = path.clone();
                         let tip = tip.clone();
                         let reference = reference.clone();
-                        let targets: Vec<(String, String)> = author_targets
-                            .into_iter()
-                            .chain(base_targets)
-                            .collect();
 
                         async move {
                             let mut failures = Vec::new();
                             let mut pushed = 0;
 
                             for (url, label) in &targets {
-                                match Repo::open(&path)
-                                    .and_then(|repo| repo.push_ref(url, &tip, &reference))
-                                {
+                                match Repo::open(&path).and_then(|repo| {
+                                    repo.push_ref(url, &tip, &reference, auth.as_ref())
+                                }) {
                                     Ok(()) => pushed += 1,
                                     Err(e) => failures.push(format!("{label}: {e}")),
                                 }
@@ -1041,7 +1145,13 @@ impl RepoStore {
                 }
             }
 
-            let pr_event = match Backend::publish(&client, &event).await {
+            let publish_result = if is_private {
+                Backend::publish_to_relays(&client, &event, &repo_relays).await
+            } else {
+                Backend::publish_public(&client, &event, &excluded_private).await
+            };
+
+            let pr_event = match publish_result {
                 Ok(()) => event,
                 Err(e) => {
                     this.update(cx, |this, cx| {
@@ -1128,10 +1238,22 @@ impl RepoStore {
         self.last_error = None;
         self.last_warning = None;
 
+        let is_private = self.is_private();
+        let repo_relays = self
+            .announcement
+            .as_ref()
+            .map(|a| a.relays.clone())
+            .unwrap_or_default();
+
         let backend = Backend::global(cx);
-        let (user, client, signer) = {
+        let (user, client, signer, excluded_private) = {
             let backend = backend.read(cx);
-            (backend.current_user(), backend.client(), backend.signer())
+            (
+                backend.current_user(),
+                backend.client(),
+                backend.signer(),
+                backend.excluded_private_relays(),
+            )
         };
 
         let Some(user) = user else {
@@ -1199,6 +1321,8 @@ impl RepoStore {
                 &series,
                 "root-revision",
                 root_patch_id,
+                is_private.then_some(repo_relays.as_slice()),
+                &excluded_private,
             )
             .await
             {
@@ -1226,7 +1350,13 @@ impl RepoStore {
                 }
             };
 
-            if let Err(e) = Backend::publish_builder(&client, &signer, builder).await {
+            let publish_result = if is_private {
+                Backend::publish_builder_to_relays(&client, &signer, builder, &repo_relays).await
+            } else {
+                Backend::publish_builder_public(&client, &signer, builder, &excluded_private).await
+            };
+
+            if let Err(e) = publish_result {
                 return this.update(cx, |this, cx| {
                     this.last_error = Some(e.to_string());
                     cx.notify();
@@ -1522,16 +1652,17 @@ impl RepoStore {
         };
 
         let clone_urls = announcement.clone.clone();
+        let is_private = announcement.private;
+
+        let auth_task = is_private.then(|| {
+            let backend = Backend::global(cx);
+            let url_strings: Vec<String> = clone_urls.iter().map(ToString::to_string).collect();
+            backend.read(cx).git_http_auth(url_strings, cx)
+        });
 
         self.cloning = true;
         self.last_error = None;
         cx.notify();
-
-        let clone = {
-            let destination = destination.clone();
-            // gix handles are not `Send` and must not cross the spawn boundary.
-            cx.background_spawn(async move { Repo::clone(&clone_urls, &destination).map(|_| ()) })
-        };
 
         cx.spawn(async move |this, cx| {
             // Cancellation releases the busy flag too, not only completion.
@@ -1539,7 +1670,24 @@ impl RepoStore {
                 this.cloning = false;
                 cx.notify();
             });
-            let result = clone.await;
+
+            let result = async {
+                let auth = match auth_task {
+                    Some(task) => Some(task.await?),
+                    None => None,
+                };
+                let destination = destination.clone();
+                // gix handles are not `Send` and must not cross the spawn boundary.
+                cx.background_spawn(async move {
+                    let repo = Repo::clone(&clone_urls, &destination, auth.as_ref())?;
+                    if is_private {
+                        repo.set_nostr_private(true)?;
+                    }
+                    Ok::<_, Error>(())
+                })
+                .await
+            }
+            .await;
 
             this.update(cx, |this, cx| {
                 this.cloning = false;
@@ -1589,16 +1737,33 @@ impl RepoStore {
     ) -> Task<Result<(), Error>> {
         self.last_error = None;
 
+        let is_private = self.is_private();
+        let repo_relays = self
+            .announcement
+            .as_ref()
+            .map(|announcement| announcement.relays.clone())
+            .unwrap_or_default();
+
         let backend = Backend::global(cx);
-        let (client, signer) = {
+        let (client, signer, excluded_private) = {
             let backend = backend.read(cx);
-            (backend.client(), backend.signer())
+            (
+                backend.client(),
+                backend.signer(),
+                backend.excluded_private_relays(),
+            )
         };
 
         cx.spawn(async move |this, cx| {
-            let result = Backend::publish_builder(&client, &signer, builder)
-                .await
-                .map(|_| ());
+            let result = if is_private {
+                Backend::publish_builder_to_relays(&client, &signer, builder, &repo_relays)
+                    .await
+                    .map(|_| ())
+            } else {
+                Backend::publish_builder_public(&client, &signer, builder, &excluded_private)
+                    .await
+                    .map(|_| ())
+            };
 
             if let Err(e) = &result {
                 this.update(cx, |this, cx| {
@@ -1656,6 +1821,8 @@ impl RepoStore {
         series: &PatchSeries,
         first_marker: &str,
         reply_to: Option<EventId>,
+        target_relays: Option<&[RelayUrl]>,
+        excluded_private: &HashSet<RelayUrl>,
     ) -> Result<Event, Error>
     where
         S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
@@ -1691,14 +1858,18 @@ impl RepoStore {
             tags.push(["commit", commit]);
             tags.push(["r", commit]);
 
-            let event = Backend::publish_builder(
-                client,
-                signer,
-                EventBuilder::new(Kind::GitPatch)
-                    .content(part.clone())
-                    .tags(tags.freeze()),
-            )
-            .await?;
+            let builder = EventBuilder::new(Kind::GitPatch)
+                .content(part.clone())
+                .tags(tags.freeze());
+            let event = match target_relays {
+                Some(relays) => {
+                    Backend::publish_builder_to_relays(client, signer, builder, relays).await?
+                }
+                None => {
+                    Backend::publish_builder_public(client, signer, builder, excluded_private)
+                        .await?
+                }
+            };
 
             if root.is_none() {
                 root = Some(event.clone());

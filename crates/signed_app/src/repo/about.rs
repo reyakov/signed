@@ -49,6 +49,7 @@ impl RepoAboutView {
             ),
             cx,
         ));
+
         rows.push(row(
             "Description",
             text(
@@ -58,6 +59,16 @@ impl RepoAboutView {
                     .map(SharedString::from)
                     .unwrap_or_else(|| SharedString::from("-")),
             ),
+            cx,
+        ));
+
+        rows.push(row(
+            "Visibility",
+            text(SharedString::from(if announcement.private {
+                "Private (GRASP-08)"
+            } else {
+                "Public"
+            })),
             cx,
         ));
 

@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context as _;
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ElementId, Entity, IntoElement, ParentElement as _, SharedString, Styled as _, Window,
-    div, px,
+    App, ElementId, Entity, IntoElement, ParentElement as _, SharedString, Styled as _, WeakEntity,
+    Window, div, px,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use gpui::{AppContext as _, PathPromptOptions, WeakEntity};
+use gpui::{AppContext as _, PathPromptOptions};
 use settings::{AppearanceMode, EventFetchingStrategy, SettingsStore};
 use ui::button::{Button, ButtonVariant};
 use ui::common::{StyledExt as _, h_flex, v_flex};
@@ -26,11 +27,8 @@ use ui::tooltip::Tooltip;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::settings::PathRow;
-use crate::settings::ServerRow;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::settings::SettingsDialog;
+use crate::settings::{ServerRow, SettingsDialog};
 use crate::shared::labels::ServerInputExt as _;
-#[cfg(not(target_arch = "wasm32"))]
 use crate::shared::log_dropped;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -137,6 +135,7 @@ pub fn event_fetching_select(cx: &App) -> impl IntoElement {
 fn editor_value_row(
     id: ElementId,
     text: SharedString,
+    disabled: bool,
     on_remove: impl Fn(&mut App) + 'static,
     cx: &App,
 ) -> impl IntoElement {
@@ -157,6 +156,7 @@ fn editor_value_row(
             Button::new(id)
                 .icon(Icon::named(IconRole::Close))
                 .variant(ButtonVariant::Ghost)
+                .disabled(disabled)
                 .tooltip(Tooltip::text("Remove"))
                 .on_click(move |_, _, cx| {
                     on_remove(cx);
@@ -177,6 +177,7 @@ pub fn grasp_servers_editor(
             editor_value_row(
                 server.id.clone(),
                 server.host.clone(),
+                false,
                 move |cx| {
                     let store = SettingsStore::global(cx);
                     store.update(cx, |store, cx| {
@@ -217,6 +218,68 @@ pub fn grasp_servers_editor(
         )
 }
 
+pub fn private_relays_editor(
+    this: &WeakEntity<SettingsDialog>,
+    input: &Entity<InputState>,
+    relays: &[ServerRow],
+    busy: bool,
+    error: Option<SharedString>,
+    cx: &App,
+) -> impl IntoElement {
+    v_flex()
+        .gap_2()
+        .children(relays.iter().map(|relay| {
+            let url = relay.url.clone();
+            let this = this.clone();
+
+            editor_value_row(
+                relay.id.clone(),
+                relay.host.clone(),
+                busy,
+                move |cx| {
+                    log_dropped(this.update(cx, |dialog, cx| {
+                        dialog.remove_private_relay(url.clone(), cx);
+                    }));
+                },
+                cx,
+            )
+        }))
+        .child(
+            h_flex()
+                .gap_1()
+                .child(
+                    div().flex_1().child(
+                        Input::new("settings-private-relay-input", input.clone())
+                            .placeholder("wss://private-grasp.example"),
+                    ),
+                )
+                .child(
+                    Button::new("settings-add-private-relay")
+                        .icon(Icon::named(IconRole::Plus))
+                        .variant(ButtonVariant::Ghost)
+                        .loading(busy)
+                        .disabled(busy)
+                        .tooltip(Tooltip::text("Add private Git relay"))
+                        .on_click({
+                            let this = this.clone();
+                            move |_, window, cx| {
+                                log_dropped(this.update(cx, |dialog, cx| {
+                                    dialog.add_private_relay(window, cx);
+                                }));
+                            }
+                        }),
+                ),
+        )
+        .when_some(error, |container, error| {
+            container.child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().ramps.destructive.base)
+                    .child(error),
+            )
+        })
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn scan_paths_editor(
     this: &WeakEntity<SettingsDialog>,
@@ -230,6 +293,7 @@ pub fn scan_paths_editor(
             editor_value_row(
                 row.id.clone(),
                 row.label.clone(),
+                false,
                 move |cx| {
                     let store = SettingsStore::global(cx);
                     store.update(cx, |store, cx| {

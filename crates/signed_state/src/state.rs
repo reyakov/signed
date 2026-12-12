@@ -16,7 +16,7 @@ use nostr_sdk::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
 use signed_core::Announcement;
 #[cfg(not(target_arch = "wasm32"))]
-use signed_git::{RefRejection, Repo};
+use signed_git::{GitHttpAuth, RefRejection, Repo};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::Backend;
@@ -195,6 +195,7 @@ impl SyncState {
         &mut self,
         announcement: &Announcement,
         published_state: &[GitRef],
+        auth: Option<&GitHttpAuth>,
         cx: &mut AsyncApp,
     ) -> Result<(), Error> {
         if self.policy == GitPushPolicy::ResetRemote || self.refs.is_empty() {
@@ -223,11 +224,12 @@ impl SyncState {
             .collect();
 
         let force = self.force;
+        let auth = auth.cloned();
         let snapshot_path = path.clone();
 
         let missing = cx
             .background_spawn(async move {
-                Self::reconcile_refs(&path, &local, &urls, &published_state, force)
+                Self::reconcile_refs(&path, &local, &urls, &published_state, force, auth.as_ref())
             })
             .await?;
 
@@ -251,6 +253,7 @@ impl SyncState {
         urls: &[String],
         published_state: &[(String, String)],
         force: bool,
+        auth: Option<&GitHttpAuth>,
     ) -> Result<Vec<String>, Error> {
         let repo = Repo::open(path)?;
 
@@ -277,7 +280,7 @@ impl SyncState {
         }
 
         for url in urls {
-            let Ok(remote_refs) = repo.ls_remote(url) else {
+            let Ok(remote_refs) = repo.ls_remote(url, auth) else {
                 continue;
             };
 
@@ -318,7 +321,7 @@ impl SyncState {
 
         for (name, sources) in &missing {
             let refspec = format!("+{name}:{name}");
-            if let Err(error) = repo.fetch_refs(sources, &refspec) {
+            if let Err(error) = repo.fetch_refs(sources, &refspec, auth) {
                 log::warn!("failed to fetch {name} from grasp servers: {error}");
                 failures.push(name.clone());
             }
@@ -326,7 +329,7 @@ impl SyncState {
 
         for (name, oid, sources) in &backups {
             let refspec = format!("+{name}:refs/nostr/backup/{oid}");
-            if let Err(error) = repo.fetch_refs(sources, &refspec) {
+            if let Err(error) = repo.fetch_refs(sources, &refspec, auth) {
                 log::warn!("failed to back up {name} from grasp servers: {error}");
             }
         }
@@ -349,12 +352,15 @@ impl SyncState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "push target and auth inputs")]
     /// Push the state event and objects to the grasp servers, calling `on_step` for each step.
     pub async fn push_to_grasps<P>(
         &self,
         client: &Client,
         event: Event,
         announcement: &Announcement,
+        auth: Option<&GitHttpAuth>,
+        excluded_private: &HashSet<RelayUrl>,
         cx: &mut AsyncApp,
         on_step: &mut P,
     ) -> Result<PushOutcome, Error>
@@ -394,7 +400,12 @@ impl SyncState {
             let base = grasp_base_url(relay).unwrap_or_default();
 
             // Ensure the relay is connected before sending the event.
-            client.add_relay(relay).and_connect().await?;
+            if let Err(error) = client.add_relay(relay).and_connect().await {
+                let reason = format!("{error:#}");
+                on_step(PushStepStatus::Failed(step, reason.clone()), cx)?;
+                outcome.servers.push(GraspServer::failed(relay, reason));
+                continue;
+            }
 
             let staged = stage_state_event(client, &event, relay).await;
 
@@ -421,6 +432,7 @@ impl SyncState {
                 let mode = mode.clone();
                 let refs = refs.clone();
                 let declared = declared.clone();
+                let auth = auth.cloned();
 
                 async move {
                     let repo = Repo::open(&path)?;
@@ -434,9 +446,10 @@ impl SyncState {
                                     &owner,
                                     &repo_id,
                                     &["+refs/heads/main:refs/heads/main"],
+                                    auth.as_ref(),
                                 )
                             } else {
-                                repo.push_main(&base, &owner, &repo_id)
+                                repo.push_main(&base, &owner, &repo_id, auth.as_ref())
                             }
                         }
                         GitPushMode::Ref(name) => {
@@ -445,7 +458,13 @@ impl SyncState {
                                 return Err(anyhow!("ref {name} is not declared for this push"));
                             };
                             let refspec = format!("{prefix}{}:{}", git_ref.commit, name);
-                            repo.push_refspecs(&base, &owner, &repo_id, &[refspec.as_str()])
+                            repo.push_refspecs(
+                                &base,
+                                &owner,
+                                &repo_id,
+                                &[refspec.as_str()],
+                                auth.as_ref(),
+                            )
                         }
                         GitPushMode::All => {
                             let mut refspecs = vec![
@@ -455,7 +474,7 @@ impl SyncState {
 
                             if policy == GitPushPolicy::ResetRemote {
                                 let url = format!("{base}/{owner}/{repo_id}.git");
-                                let server_refs = repo.ls_remote(&url)?;
+                                let server_refs = repo.ls_remote(&url, auth.as_ref())?;
                                 refspecs.extend(
                                     server_refs
                                         .iter()
@@ -465,7 +484,7 @@ impl SyncState {
                             }
 
                             let refspecs = refspecs.iter().map(String::as_str).collect::<Vec<_>>();
-                            repo.push_refspecs(&base, &owner, &repo_id, &refspecs)
+                            repo.push_refspecs(&base, &owner, &repo_id, &refspecs, auth.as_ref())
                         }
                     }
                 }
@@ -490,12 +509,12 @@ impl SyncState {
             }
         }
 
-        // Fan the state out to the relays once a git server holds the objects.
-        if outcome.state_event.is_some() {
+        // GRASP-08 forbids broadcasting private state events outside the repository's relays.
+        if outcome.state_event.is_some() && !announcement.private {
             let step = PushStep::BroadcastStateEvent;
             on_step(PushStepStatus::Running(step.clone()), cx)?;
 
-            if let Err(e) = client.send_event(&event).broadcast().await {
+            if let Err(e) = Backend::publish_public(client, &event, excluded_private).await {
                 on_step(PushStepStatus::Failed(step, e.to_string()), cx)?;
                 log::warn!("failed to broadcast repository state: {e}");
             } else {
@@ -507,12 +526,15 @@ impl SyncState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[expect(clippy::too_many_arguments, reason = "announcement and auth inputs")]
     /// Announces the repository and pushes state and objects; the caller signs, so it can retract.
     pub async fn announce_and_push<P>(
         &self,
         client: &Client,
         announcement: Event,
         state_event: Event,
+        auth: Option<&GitHttpAuth>,
+        excluded_private: &HashSet<RelayUrl>,
         cx: &mut AsyncApp,
         on_step: &mut P,
     ) -> Result<Event, Error>
@@ -524,14 +546,18 @@ impl SyncState {
 
         let published = Announcement::from_event(&announcement)?;
 
-        // Ensure the relays are connected before sending the announcement event.
-        for url in &published.relays {
-            if let Err(e) = client.add_relay(url).and_connect().await {
-                log::warn!("failed to connect relay {url}: {e}");
+        let publish_result = if published.private {
+            Backend::publish_to_relays(client, &announcement, &published.relays).await
+        } else {
+            for url in &published.relays {
+                if let Err(e) = client.add_relay(url).and_connect().await {
+                    log::warn!("failed to connect relay {url}: {e}");
+                }
             }
-        }
+            Backend::publish_public(client, &announcement, excluded_private).await
+        };
 
-        if let Err(error) = Backend::publish(client, &announcement).await {
+        if let Err(error) = publish_result {
             on_step(PushStepStatus::Failed(step, error.to_string()), cx)?;
             return Err(error);
         }
@@ -541,8 +567,16 @@ impl SyncState {
         let outcome = if self.refs.is_empty() {
             PushOutcome::default()
         } else {
-            self.push_to_grasps(client, state_event, &published, cx, on_step)
-                .await?
+            self.push_to_grasps(
+                client,
+                state_event,
+                &published,
+                auth,
+                excluded_private,
+                cx,
+                on_step,
+            )
+            .await?
         };
 
         if outcome.accepted() == 0 {

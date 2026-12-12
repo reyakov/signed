@@ -4,15 +4,16 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, IntoElement, ListAlignment, ListState,
-    ObjectFit, ParentElement as _, Pixels, Render, SharedString, Styled as _, StyledImage as _,
-    Subscription, WeakEntity, Window, div, img, list, px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, IntoElement, ListAlignment,
+    ListState, ObjectFit, ParentElement as _, Pixels, Render, SharedString, Styled as _,
+    StyledImage as _, Subscription, WeakEntity, Window, div, img, list, px,
 };
 use helpers::{CardData, RepoFilter};
 use metadata::ProfileDirectory;
 use nostr::prelude::PublicKey;
-use signed_state::{Backend, RepoListStore};
+use signed_state::{Backend, BackendEvent, RepoListStore};
 use ui::avatar::Avatar;
+use ui::badge::Badge;
 use ui::button::{Button, ButtonVariant};
 use ui::card::Card;
 use ui::common::{Sizable as _, h_flex, v_flex};
@@ -45,6 +46,7 @@ pub struct ExploreView {
     directory: Entity<ProfileDirectory>,
     _search_subscription: Subscription,
     _store_subscription: Subscription,
+    _backend_subscription: Subscription,
     /// Observes the panel stack for the onboarding sidebar, set once this view is in it.
     _stack_subscription: Option<Subscription>,
 }
@@ -73,6 +75,7 @@ impl ExploreView {
 
     pub fn new(workspace: WeakEntity<AppRoot>, cx: &mut Context<Self>) -> Self {
         let store = RepoListStore::global(cx);
+        let backend = Backend::global(cx);
         let directory = ProfileDirectory::new(cx);
 
         let weak = cx.weak_entity();
@@ -86,6 +89,20 @@ impl ExploreView {
 
         let store_subscription = cx.observe(&store, |this, _store, cx| {
             this.rebuild_rows(true, cx);
+        });
+
+        let backend_subscription = cx.subscribe(&backend, |this, backend, event, cx| {
+            if matches!(
+                event,
+                BackendEvent::SignerChanged | BackendEvent::PrivateRelaysChanged
+            ) {
+                if backend.read(cx).current_user().is_none() && this.filter == RepoFilter::Private {
+                    this.filter = RepoFilter::All;
+                    this.rebuild_rows(false, cx);
+                } else {
+                    cx.notify();
+                }
+            }
         });
 
         // The root and the stack are still being updated while this view is built.
@@ -109,6 +126,7 @@ impl ExploreView {
             directory,
             _search_subscription: search_subscription,
             _store_subscription: store_subscription,
+            _backend_subscription: backend_subscription,
             _stack_subscription: None,
         }
     }
@@ -251,20 +269,39 @@ impl ExploreView {
             rendered.push(
                 Card::new(data.id.clone())
                     .name(data.name.clone())
-                    .when_some(data.fork_label.clone(), |card, label| {
+                    .when(data.private || data.fork_label.is_some(), |card| {
+                        let card_id = data.id.clone();
                         card.suffix(
                             h_flex()
                                 .flex_shrink_0()
-                                .gap_1()
-                                .text_xs()
-                                .text_color(muted_foreground)
-                                .whitespace_nowrap()
-                                .child(
-                                    Icon::named(IconRole::GitBranch)
-                                        .size(px(12.))
-                                        .color(muted_foreground),
-                                )
-                                .child(label),
+                                .items_center()
+                                .gap_2()
+                                .when(data.private, |suffix| {
+                                    suffix.child(
+                                        Badge::new(
+                                            (ElementId::from("card-private"), card_id),
+                                            "Private",
+                                        )
+                                        .icon(Icon::named(IconRole::Lock))
+                                        .xsmall(),
+                                    )
+                                })
+                                .when_some(data.fork_label.clone(), |suffix, label| {
+                                    suffix.child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(muted_foreground)
+                                            .whitespace_nowrap()
+                                            .child(
+                                                Icon::named(IconRole::GitBranch)
+                                                    .size(px(12.))
+                                                    .color(muted_foreground),
+                                            )
+                                            .child(label),
+                                    )
+                                }),
                         )
                     })
                     .description(data.description.clone())
@@ -322,6 +359,24 @@ impl ExploreView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().colors.muted_foreground;
+        let signed_in = Backend::global(cx).read(cx).current_user().is_some();
+
+        let mut options = vec![
+            SegmentedOption::new(RepoFilter::All)
+                .label("All")
+                .icon(Icon::named(IconRole::Grid)),
+            SegmentedOption::new(RepoFilter::Recent)
+                .label("Recent")
+                .icon(Icon::named(IconRole::Clock)),
+        ];
+
+        if signed_in {
+            options.push(
+                SegmentedOption::new(RepoFilter::Private)
+                    .label("Private")
+                    .icon(Icon::named(IconRole::Lock)),
+            );
+        }
 
         h_flex()
             .h_16()
@@ -331,14 +386,7 @@ impl ExploreView {
             .justify_between()
             .child(
                 Segmented::new("explore-filter", self.filter)
-                    .options(vec![
-                        SegmentedOption::new(RepoFilter::All)
-                            .label("All")
-                            .icon(Icon::named(IconRole::Grid)),
-                        SegmentedOption::new(RepoFilter::Recent)
-                            .label("Recent")
-                            .icon(Icon::named(IconRole::Clock)),
-                    ])
+                    .options(options)
                     .on_change(cx.processor(|this, filter, _, cx| {
                         this.filter = filter;
                         this.rebuild_rows(false, cx);

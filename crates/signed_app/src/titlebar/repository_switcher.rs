@@ -36,6 +36,7 @@ pub(super) struct RepositoryEntry {
     /// `label` lowercased, for the search filter.
     pub(super) label_lower: SharedString,
     pub(super) owner: Option<PublicKey>,
+    pub(super) private: bool,
 }
 
 impl RepositoryEntry {
@@ -176,6 +177,7 @@ impl Render for RepositorySwitcher {
                 let list_weak = row_weak.clone();
                 let list_radius = avatar_radius;
                 let list_muted = colors.muted;
+                let list_muted_foreground = colors.muted_foreground;
                 let list_on_open = on_open.clone();
                 let list_scroll_handle = scroll_handle.clone();
 
@@ -243,6 +245,13 @@ impl Render for RepositorySwitcher {
                                                                 .min_w_0()
                                                                 .child(entry.label.clone()),
                                                         )
+                                                        .when(entry.private, |row| {
+                                                            row.child(
+                                                                Icon::named(IconRole::Lock)
+                                                                    .small()
+                                                                    .color(list_muted_foreground),
+                                                            )
+                                                        })
                                                         .when_some(shortcut, |row, shortcut| {
                                                             row.child(shortcut)
                                                         })

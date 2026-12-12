@@ -20,26 +20,65 @@ use crate::shared::labels::{RelayHostExt as _, ServerInputExt as _};
 pub struct GraspServersState {
     /// Set while the user's kind `10317` grasp list loads.
     pub loading_servers: bool,
-    pub grasp_servers: Vec<RelayUrl>,
+    pub private: bool,
+    public_servers: Vec<RelayUrl>,
+    private_servers: Vec<RelayUrl>,
     pub servers_enabled: bool,
     /// Error from the last grasp-server edit, such as an invalid relay URL.
     pub error: Option<SharedString>,
 }
 
 impl GraspServersState {
-    /// Defaults used until the user's grasp list loads and replaces them.
-    pub fn new_default(settings: &GraspServersSettings) -> Self {
+    /// Defaults used until the user's grasp list loads and replaces the public server list.
+    pub fn new_default(settings: &GraspServersSettings, private_relays: Vec<RelayUrl>) -> Self {
         let urls = settings.servers();
 
         Self {
             loading_servers: true,
-            servers_enabled: false,
-            grasp_servers: urls
+            private: false,
+            public_servers: urls
                 .iter()
                 .filter_map(|url| RelayUrl::parse(url).ok())
                 .collect(),
-            ..Default::default()
+            private_servers: private_relays,
+            servers_enabled: false,
+            error: None,
         }
+    }
+
+    pub fn active_servers(&self) -> &[RelayUrl] {
+        if self.private {
+            &self.private_servers
+        } else {
+            &self.public_servers
+        }
+    }
+
+    fn active_servers_mut(&mut self) -> &mut Vec<RelayUrl> {
+        if self.private {
+            &mut self.private_servers
+        } else {
+            &mut self.public_servers
+        }
+    }
+
+    pub fn set_private(&mut self, private: bool) {
+        self.private = private;
+        if private {
+            self.servers_enabled = true;
+        }
+        self.error = None;
+    }
+
+    pub fn add_server(&mut self, relay: RelayUrl) {
+        let servers = self.active_servers_mut();
+        if !servers.contains(&relay) {
+            servers.push(relay);
+        }
+    }
+
+    pub fn remove_server(&mut self, relay: &RelayUrl) {
+        self.active_servers_mut().retain(|known| known != relay);
     }
 }
 
@@ -52,10 +91,16 @@ pub fn grasp_servers_field(
     let state = state.clone();
     let relay_input = relay_input.clone();
 
-    let servers = state.read(cx).grasp_servers.clone();
-    let loading_servers = state.read(cx).loading_servers;
-    let servers_enabled = state.read(cx).servers_enabled;
-    let error = state.read(cx).error.clone();
+    let (is_private, servers, loading_servers, servers_enabled, error) = {
+        let state = state.read(cx);
+        (
+            state.private,
+            state.active_servers().to_vec(),
+            !state.private && state.loading_servers,
+            state.servers_enabled,
+            state.error.clone(),
+        )
+    };
 
     let add_state = state.clone();
     let add_input = relay_input.clone();
@@ -67,7 +112,11 @@ pub fn grasp_servers_field(
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(div().text_xs().child("Grasp servers"))
+                .child(div().text_xs().child(if is_private {
+                    "Private Grasp servers"
+                } else {
+                    "Grasp servers"
+                }))
                 .child(
                     Button::new("toggle-grasp-servers")
                         .icon(Icon::named(if servers_enabled {
@@ -96,7 +145,11 @@ pub fn grasp_servers_field(
                     div()
                         .text_xs()
                         .text_color(cx.theme().colors.muted_foreground)
-                        .child("Where the repository is hosted"),
+                        .child(if is_private {
+                            "Published only to these servers. Use only GRASP-08 private servers."
+                        } else {
+                            "Where the repository is hosted"
+                        }),
                 )
                 .child(
                     v_flex().gap_1().children(
@@ -172,7 +225,7 @@ fn render_server_row(
                 .tooltip(Tooltip::text("Remove"))
                 .on_click(move |_, _, cx| {
                     state.update(cx, |state, cx| {
-                        state.grasp_servers.retain(|known| known != &relay);
+                        state.remove_server(&relay);
                         cx.notify();
                     });
                 }),
@@ -195,9 +248,7 @@ fn add_relay(
         Some((_, relay)) => {
             state.update(cx, |state, cx| {
                 state.error = None;
-                if !state.grasp_servers.contains(&relay) {
-                    state.grasp_servers.push(relay);
-                }
+                state.add_server(relay);
                 cx.notify();
             });
 
@@ -249,7 +300,7 @@ pub fn load_user_grasp_servers(
                 if let Ok(servers) = result
                     && !servers.is_empty()
                 {
-                    state.grasp_servers = servers;
+                    state.public_servers = servers;
                 }
                 cx.notify();
             });

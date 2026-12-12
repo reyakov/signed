@@ -148,7 +148,9 @@ impl TitlebarView {
             // Push progress and sync events cannot change the titlebar's data.
             if !matches!(
                 event,
-                BackendEvent::SignerChanged | BackendEvent::SignerRequired
+                BackendEvent::SignerChanged
+                    | BackendEvent::SignerRequired
+                    | BackendEvent::PrivateRelaysChanged
             ) {
                 return;
             }
@@ -271,7 +273,7 @@ impl TitlebarView {
             let repo_list = RepoListStore::global(cx).read(cx);
 
             user.as_ref()
-                .map(|user| repo_list.writable_announcements_of(user))
+                .map(|user| repo_list.accessible_announcements_for(user))
                 .unwrap_or_default()
         };
 
@@ -343,6 +345,7 @@ impl TitlebarView {
                 label_lower: SharedString::from(label.to_lowercase()),
                 label,
                 owner: Some(announcement.owner),
+                private: announcement.private,
             });
         }
 
@@ -357,6 +360,7 @@ impl TitlebarView {
                 label_lower: SharedString::from(label.to_lowercase()),
                 label,
                 owner,
+                private: false,
             });
         }
 

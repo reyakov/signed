@@ -5,7 +5,7 @@ use anyhow::Error;
 use nostr_connect::prelude::*;
 use nostr_sdk::client::SyncSummary;
 use nostr_sdk::prelude::*;
-use signed_core::Filters;
+use signed_core::{Filters, PrivateGitRelayList, PrivateRelayListError};
 
 pub const BOOTSTRAP_RELAYS: [&str; 2] = ["wss://relay.ditto.pub", "wss://index.ngit.dev"];
 pub const INDEXER_RELAYS: [&str; 2] = ["wss://indexer.coracle.social", "wss://user.kindpag.es"];
@@ -84,4 +84,77 @@ pub async fn user_grasp_list_servers(
         .collect();
 
     Ok(events.first().map(grasp_list_servers).unwrap_or_default())
+}
+
+/// Subscribes to `relays` with NIP-42-safe `REQ` and closes automatically on EOSE.
+pub async fn subscribe_relays_eose(
+    client: &Client,
+    relays: &[RelayUrl],
+    filters: Vec<Filter>,
+) -> Result<(), Error> {
+    if relays.is_empty() || filters.is_empty() {
+        return Ok(());
+    }
+
+    let mut target: HashMap<RelayUrl, Vec<Filter>> = HashMap::new();
+    for relay in relays {
+        if let Err(error) = client.add_relay(relay).and_connect().await {
+            log::warn!("failed to connect private relay {relay}: {error}");
+            continue;
+        }
+        target.insert(relay.clone(), filters.clone());
+    }
+
+    if target.is_empty() {
+        return Ok(());
+    }
+
+    let opts = SubscribeAutoCloseOptions::default()
+        .exit_policy(ReqExitPolicy::ExitOnEOSE)
+        .timeout(Some(Duration::from_secs(10)));
+
+    client.subscribe(target).close_on(opts).await?;
+
+    Ok(())
+}
+
+/// Reads and decrypts `user`'s latest valid kind 10318 private Git relay list from the local database.
+pub async fn user_private_git_relays<S>(
+    client: &Client,
+    signer: &S,
+    user: PublicKey,
+) -> Result<Option<PrivateGitRelayList>, PrivateRelayListError>
+where
+    S: AsyncGetPublicKey + AsyncNip44 + ?Sized,
+{
+    let mut events: Vec<Event> = client
+        .database()
+        .query(Filters::private_git_relay_list(user))
+        .await
+        .map_err(|error| PrivateRelayListError::Invalid(error.to_string()))?
+        .into_iter()
+        .collect();
+
+    events.sort_by(|left, right| {
+        right
+            .created_at
+            .cmp(&left.created_at)
+            .then_with(|| right.id.cmp(&left.id))
+    });
+
+    for event in &events {
+        match PrivateGitRelayList::from_event(event, signer).await {
+            Ok(list) => return Ok(Some(list)),
+            Err(PrivateRelayListError::Invalid(reason)) => {
+                log::warn!(
+                    "skipping invalid kind 10318 event {} for {}: {reason}",
+                    event.id,
+                    user
+                );
+            }
+            Err(error @ PrivateRelayListError::Signer(_)) => return Err(error),
+        }
+    }
+
+    Ok(None)
 }

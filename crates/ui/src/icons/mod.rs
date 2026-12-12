@@ -45,6 +45,7 @@ pub enum IconRole {
     Grid,
     File,
     Clock,
+    Lock,
     Unlock,
     CirclePlus,
     GitCommit,
@@ -100,6 +101,7 @@ impl IconRole {
             Self::Grid => "grid",
             Self::File => "file",
             Self::Clock => "clock",
+            Self::Lock => "lock",
             Self::Unlock => "unlock",
             Self::CirclePlus => "circle-plus",
             Self::GitCommit => "git-commit",
@@ -155,6 +157,7 @@ impl IconRole {
             Self::Grid => "icons/grid.svg",
             Self::File => "icons/file.svg",
             Self::Clock => "icons/clock.svg",
+            Self::Lock => "icons/lock.svg",
             Self::Unlock => "icons/unlock.svg",
             Self::CirclePlus => "icons/circle-plus.svg",
             Self::GitCommit => "icons/git-commit.svg",
@@ -308,5 +311,17 @@ impl RenderOnce for Icon {
                     )
                 }),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_icon_role_resolves_embedded_svg() {
+        assert_eq!(IconRole::Lock.slug(), "lock");
+        assert_eq!(IconRole::Lock.asset_path(), "icons/lock.svg");
+        assert!(Assets::get("lock.svg").is_some());
     }
 }

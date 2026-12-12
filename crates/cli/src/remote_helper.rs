@@ -1,5 +1,6 @@
 //! `git-remote-nostr`: the git remote helper for `nostr://` URLs.
 
+use std::collections::HashSet;
 use std::io::{self, BufRead as _, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -8,10 +9,10 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail};
 use gpui::AsyncApp;
 use nostr::prelude::*;
-use signed_cli::{load_announcement, open, sign_in};
-use signed_core::{Announcement, RepoAddr};
-use signed_git::{NostrOwner, Repo};
-use signed_state::{GitRef, SyncState, grasp_clone_url, stage_state_event};
+use signed_cli::{load_announcement, open, sign_in, try_restore_user};
+use signed_core::{Announcement, RepoAddr, git_http_authorization, nip11_supports_grasp08};
+use signed_git::{GitHttpAuth, NostrOwner, Repo};
+use signed_state::{Backend, GitRef, SyncState, grasp_clone_url, stage_state_event};
 
 /// Where the answer of a request goes.
 type Reply<T> = flume::Sender<anyhow::Result<T>>;
@@ -20,16 +21,23 @@ type Reply<T> = flume::Sender<anyhow::Result<T>>;
 enum Request {
     /// Loads the announcement of a repository the URL names no relay for.
     Announce(RepoAddr, Reply<Announcement>),
-    /// Signs the state of a push and stages it at the grasp relay.
+    /// Signs a GRASP-08 NIP-98 HTTP `Authorization` header for a private Git endpoint.
+    HttpAuth { url: Url, reply: Reply<String> },
+    /// Signs the state of a push, stages it at the grasp relay, and reports whether the repo is private.
     Stage {
         identifier: String,
         relay: RelayUrl,
         refs: Vec<GitRef>,
         head: Option<String>,
-        reply: Reply<()>,
+        reply: Reply<bool>,
     },
     /// Fans the staged state out to the relays once a grasp server accepted the push.
-    Broadcast(Reply<()>),
+    Broadcast {
+        private: bool,
+        relays: Vec<RelayUrl>,
+        staged_relay: RelayUrl,
+        reply: Reply<()>,
+    },
 }
 
 /// What one `push` command changes on the server.
@@ -43,6 +51,7 @@ struct Remote {
     owner: PublicKey,
     identifier: String,
     relays: Vec<RelayUrl>,
+    private: bool,
 }
 
 /// One parsed `push` refspec line.
@@ -82,6 +91,8 @@ struct Proxy {
     remote: Remote,
     relay: RelayUrl,
     endpoint: Url,
+    auth: Option<GitHttpAuth>,
+    private: bool,
     transport: Transport,
     git_commands: BufReader<io::StdinLock<'static>>,
     git_replies: BufWriter<io::StdoutLock<'static>>,
@@ -142,17 +153,82 @@ fn main() {
     });
 }
 
+/// Converts a relay `ws://`/`wss://` URL to its NIP-11 HTTP(S) document URL.
+fn relay_nip11_url(relay: &RelayUrl) -> Option<String> {
+    let parsed = Url::parse(relay.as_str()).ok()?;
+    let host = parsed.host_str()?;
+
+    let port = parsed
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+
+    let scheme = if relay.scheme().is_secure() {
+        "https"
+    } else {
+        "http"
+    };
+
+    let path = parsed.path();
+    let suffix = if path.is_empty() { "/" } else { path };
+
+    Some(format!("{scheme}://{host}{port}{suffix}"))
+}
+
+/// Probes a relay's NIP-11 document to check whether it advertises GRASP-08 support.
+fn probe_grasp08_relay(relay: &RelayUrl) -> bool {
+    let Some(url) = relay_nip11_url(relay) else {
+        return false;
+    };
+
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+
+    let Ok(response) = client
+        .get(url)
+        .header("Accept", "application/nostr+json")
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+    else {
+        return false;
+    };
+
+    let Ok(body) = response.text() else {
+        return false;
+    };
+
+    nip11_supports_grasp08(&body)
+}
+
 /// Runs the git side of the helper until git ends the session.
 fn serve(remote_name: &str, url: &str, nostr: NostrChannel) -> Result<i32> {
     let remote = Remote::resolve(url, &nostr)?;
     let (relay, endpoint) = remote.endpoint()?;
-    let transport = Transport::start(remote_name, endpoint.as_str())?;
+
+    let auth = if remote.private {
+        let header = nostr.ask(|reply| Request::HttpAuth {
+            url: endpoint.clone(),
+            reply,
+        })?;
+        Some(GitHttpAuth::single(endpoint.as_str(), header))
+    } else {
+        None
+    };
+
+    let transport = Transport::start(remote_name, endpoint.as_str(), auth.as_ref())?;
+    let private = remote.private;
 
     Proxy {
         nostr,
         remote,
         relay,
         endpoint,
+        auth,
+        private,
         transport,
         git_commands: BufReader::new(io::stdin().lock()),
         git_replies: BufWriter::new(io::stdout().lock()),
@@ -209,14 +285,44 @@ async fn answer(first: Request, requests: flume::Receiver<Request>, cx: &mut Asy
     } {
         match request {
             Request::Announce(addr, reply) => {
-                let found = load_announcement(&backend, &addr, cx)
-                    .await
+                let restored = try_restore_user(&backend, &events, None, cx).await;
+                let mut loaded = load_announcement(&backend, &addr, &[], cx).await;
+
+                let needs_unlock = matches!(restored, Ok(None))
+                    && cx.update(|cx| backend.read(cx).passphrase_required())
+                    && (matches!(loaded, Ok(None)) || loaded.is_err());
+
+                if needs_unlock && sign_in(&backend, &events, None, cx).await.is_ok() {
+                    loaded = load_announcement(&backend, &addr, &[], cx).await;
+                }
+
+                let found = loaded
                     .and_then(|found| {
                         found.with_context(|| format!("no announcement of {addr} was found"))
                     })
                     .map(|(announcement, _head)| announcement);
 
                 reply.send(found).ok();
+            }
+            Request::HttpAuth { url, reply } => {
+                let result = async {
+                    sign_in(&backend, &events, None, cx)
+                        .await
+                        .with_context(|| "could not unlock the identity")?;
+                    let signer = cx.update(|cx| backend.read(cx).signer());
+                    cx.background_executor()
+                        .spawn(async move {
+                            git_http_authorization(url.as_str(), &signer)
+                                .await?
+                                .with_context(|| {
+                                    format!("cannot build NIP-98 authorization for {url}")
+                                })
+                        })
+                        .await
+                }
+                .await;
+
+                reply.send(result).ok();
             }
             Request::Stage {
                 identifier,
@@ -226,7 +332,7 @@ async fn answer(first: Request, requests: flume::Receiver<Request>, cx: &mut Asy
                 reply,
             } => {
                 let result = async {
-                    sign_in(&backend, &events, None, cx)
+                    let user = sign_in(&backend, &events, None, cx)
                         .await
                         .with_context(|| "could not unlock the identity")?;
 
@@ -237,6 +343,9 @@ async fn answer(first: Request, requests: flume::Receiver<Request>, cx: &mut Asy
 
                     cx.background_executor()
                         .spawn(async move {
+                            let is_private = Backend::repo_is_private(&client, &identifier, &user)
+                                .await
+                                .unwrap_or(false);
                             let event = SyncState::build(&identifier, &refs, head.as_deref())
                                 .finalize_async(&signer)
                                 .await?;
@@ -244,25 +353,61 @@ async fn answer(first: Request, requests: flume::Receiver<Request>, cx: &mut Asy
                             client.add_relay(&relay).and_connect().await?;
                             stage_state_event(&client, &event, &relay).await?;
 
-                            Ok::<Event, anyhow::Error>(event)
+                            Ok::<(Event, bool), anyhow::Error>((event, is_private))
                         })
                         .await
                 }
                 .await;
 
-                staged = result.as_ref().ok().cloned();
+                let reply_value = match result {
+                    Ok((event, is_private)) => {
+                        staged = Some(event);
+                        Ok(is_private)
+                    }
+                    Err(error) => {
+                        staged = None;
+                        Err(error)
+                    }
+                };
                 // Sending fails only once git stopped waiting.
-                reply.send(result.map(|_| ())).ok();
+                reply.send(reply_value).ok();
             }
-            Request::Broadcast(reply) => {
+            Request::Broadcast {
+                private,
+                relays,
+                staged_relay,
+                reply,
+            } => {
                 let result = match staged.take() {
                     None => Ok(()),
                     Some(event) => {
-                        let client = cx.update(|cx| backend.read(cx).client());
+                        let (client, excluded_private) = cx.update(|cx| {
+                            let backend = backend.read(cx);
+                            (
+                                backend.client(),
+                                backend
+                                    .private_git_relays()
+                                    .iter()
+                                    .cloned()
+                                    .collect::<HashSet<RelayUrl>>(),
+                            )
+                        });
 
                         cx.background_executor()
                             .spawn(async move {
-                                client.send_event(&event).broadcast().await?;
+                                if private {
+                                    let remaining: Vec<RelayUrl> = relays
+                                        .into_iter()
+                                        .filter(|relay| relay != &staged_relay)
+                                        .collect();
+                                    if !remaining.is_empty() {
+                                        Backend::publish_to_relays(&client, &event, &remaining)
+                                            .await?;
+                                    }
+                                } else {
+                                    Backend::publish_public(&client, &event, &excluded_private)
+                                        .await?;
+                                }
 
                                 Ok::<(), anyhow::Error>(())
                             })
@@ -280,9 +425,19 @@ impl Request {
     /// Answers with `error`, for when the app's stores cannot be opened.
     fn fail(self, error: anyhow::Error) {
         match self {
-            Self::Announce(_, reply) => reply.send(Err(error)).ok(),
-            Self::Stage { reply, .. } | Self::Broadcast(reply) => reply.send(Err(error)).ok(),
-        };
+            Self::Announce(_, reply) => {
+                reply.send(Err(error)).ok();
+            }
+            Self::HttpAuth { reply, .. } => {
+                reply.send(Err(error)).ok();
+            }
+            Self::Stage { reply, .. } => {
+                reply.send(Err(error)).ok();
+            }
+            Self::Broadcast { reply, .. } => {
+                reply.send(Err(error)).ok();
+            }
+        }
     }
 }
 
@@ -312,18 +467,23 @@ impl Remote {
             NostrOwner::Nip05(address) => resolve_nip05(&address)?,
         };
 
-        let relays = if parsed.relays.is_empty() {
+        let (relays, private) = if parsed.relays.is_empty() {
             let addr = RepoAddr::new(owner, parsed.identifier.clone());
-
-            nostr.ask(|reply| Request::Announce(addr, reply))?.relays
+            let announcement = nostr.ask(|reply| Request::Announce(addr, reply))?;
+            (announcement.relays, announcement.private)
         } else {
-            parsed.relays
+            let private = Proxy::repository()
+                .ok()
+                .is_some_and(|repo| repo.is_nostr_private())
+                || parsed.relays.first().is_some_and(probe_grasp08_relay);
+            (parsed.relays, private)
         };
 
         Ok(Self {
             owner,
             identifier: parsed.identifier,
             relays,
+            private,
         })
     }
 
@@ -494,8 +654,13 @@ impl Push {
 
 impl Transport {
     /// Starts `git remote-http` for the git URL of the repository.
-    fn start(name: &str, url: &str) -> Result<Self> {
-        let mut child = Command::new("git")
+    fn start(name: &str, url: &str, auth: Option<&GitHttpAuth>) -> Result<Self> {
+        let mut command = Command::new("git");
+        if let Some(header) = auth.and_then(|auth| auth.extra_header(url)) {
+            command.args(["-c", &format!("http.extraHeader={header}")]);
+        }
+
+        let mut child = command
             .args(["remote-http", name, url])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -651,6 +816,7 @@ impl Proxy {
             return self.write_line("");
         }
 
+        let mut staged_private = false;
         let staged = push.state.is_some();
 
         if let Some(refs) = &push.state {
@@ -664,20 +830,22 @@ impl Proxy {
 
             // Grasp servers name no default branch in a push advertisement.
             if self.head.is_none() {
-                self.head = match repository.remote_head(self.endpoint.as_str()) {
+                self.head = match repository.remote_head(self.endpoint.as_str(), self.auth.as_ref())
+                {
                     Ok(head) => head,
                     Err(error) => return self.refuse(&push.rejected, &push.accepted, &error),
                 };
             }
 
-            if let Err(error) = self.nostr.ask(|reply| Request::Stage {
+            match self.nostr.ask(|reply| Request::Stage {
                 identifier: self.remote.identifier.clone(),
                 relay: self.relay.clone(),
                 refs: refs.clone(),
                 head: push.head(self.head.as_deref()),
                 reply,
             }) {
-                return self.refuse(&push.rejected, &push.accepted, &error);
+                Ok(private) => staged_private = private,
+                Err(error) => return self.refuse(&push.rejected, &push.accepted, &error),
             }
         }
 
@@ -694,7 +862,15 @@ impl Proxy {
         let status = self.relay_block()?;
 
         if staged && status.iter().any(|line| line.starts_with("ok ")) {
-            self.nostr.ask(Request::Broadcast)?;
+            let private = self.private || staged_private;
+            let relays = self.remote.relays.clone();
+            let staged_relay = self.relay.clone();
+            self.nostr.ask(|reply| Request::Broadcast {
+                private,
+                relays,
+                staged_relay,
+                reply,
+            })?;
         }
 
         Ok(())

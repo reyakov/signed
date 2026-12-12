@@ -1,3 +1,4 @@
+mod auth;
 mod cache;
 mod diff;
 mod history;
@@ -14,6 +15,9 @@ mod sync;
 mod web;
 mod worktree;
 
+pub use auth::GitHttpAuth;
+#[cfg(target_arch = "wasm32")]
+pub use auth::WebHttpAuthorizer;
 pub use cache::GitCache;
 pub use diff::{CommitDiff, DiffHunk, DiffLine, DiffLineKind, DiffStatus, FileDiff};
 pub use history::{CommitList, FileCommit, MAX_LISTED_COMMITS};

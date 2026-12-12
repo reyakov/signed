@@ -13,6 +13,7 @@ use ui::dialog::{Dialog, DialogHandle};
 use ui::field::Field;
 use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState};
+use ui::switch::Switch;
 use ui::theme::ActiveTheme as _;
 use ui::tooltip::Tooltip;
 
@@ -59,7 +60,9 @@ impl CreateRepoDialog {
             .build(cx);
 
         let relay_input = InputState::new(cx);
-        let grasp_state = cx.new(|_| GraspServersState::new_default(&grasp_settings));
+        let private_relays = Backend::global(cx).read(cx).private_git_relays().to_vec();
+        let grasp_state =
+            cx.new(|_| GraspServersState::new_default(&grasp_settings, private_relays));
 
         cx.new(|cx| {
             cx.defer_in(window, move |this: &mut Self, window, cx| {
@@ -92,7 +95,10 @@ impl CreateRepoDialog {
         let name = self.name_input.read(cx).value().trim().to_owned();
         let description = self.desc_input.read(cx).value().trim().to_owned();
         let folder = PathBuf::from(self.folder_input.read(cx).value().trim());
-        let servers = self.grasp_state.read(cx).grasp_servers.clone();
+        let (private, servers) = {
+            let state = self.grasp_state.read(cx);
+            (state.private, state.active_servers().to_vec())
+        };
 
         let Some(_user) = backend.read(cx).current_user() else {
             self.error = Some("Sign in to create a repository".into());
@@ -107,7 +113,14 @@ impl CreateRepoDialog {
         }
 
         if servers.is_empty() {
-            self.error = Some("Add at least one grasp server".into());
+            self.error = Some(
+                if private {
+                    "Add at least one private grasp server"
+                } else {
+                    "Add at least one grasp server"
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -117,7 +130,7 @@ impl CreateRepoDialog {
         cx.notify();
 
         let task = backend.update(cx, |backend, cx| {
-            backend.create_repository(&name, &description, folder, servers, cx)
+            backend.create_repository(&name, &description, folder, servers, private, cx)
         });
 
         let workspace = self.workspace.clone();
@@ -211,6 +224,23 @@ impl Render for CreateRepoDialog {
                                                 }),
                                         ),
                                 ),
+                        )
+                        .child(
+                            Field::new("repo-private", "Visibility").child(
+                                Switch::new("repo-private-switch")
+                                    .label("Private repository")
+                                    .checked(grasp_state.read(cx).private)
+                                    .disabled(busy)
+                                    .on_change({
+                                        let grasp_state = grasp_state.clone();
+                                        move |checked, _window, cx| {
+                                            grasp_state.update(cx, |state, cx| {
+                                                state.set_private(checked);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }),
+                            ),
                         )
                         .child(grasp_servers_field(&grasp_state, &relay_input, cx))
                         .when_some(error.clone(), |el, error| {

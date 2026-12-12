@@ -59,6 +59,7 @@ impl RepoListStore {
                     this.state_synced_authors.clear();
                     true
                 }
+                BackendEvent::PrivateRelaysChanged => true,
                 BackendEvent::RepoUpdates(_) => true,
                 BackendEvent::Synced => true,
                 _ => false,
@@ -71,8 +72,8 @@ impl RepoListStore {
 
         cx.defer(move |cx| {
             weak.update(cx, |this, cx| {
-                this.subscribe_remote(cx);
                 this.refresh(cx);
+                this.subscribe_remote(cx);
             })
             .ok();
         });
@@ -104,6 +105,15 @@ impl RepoListStore {
             .collect()
     }
 
+    /// Repositories the user can push to or private repositories accessible to the user.
+    pub fn accessible_announcements_for(&self, user: &PublicKey) -> Vec<Announcement> {
+        self.announcements
+            .iter()
+            .filter(|announcement| announcement.can_push(user) || announcement.private)
+            .cloned()
+            .collect()
+    }
+
     fn subscribe_remote(&mut self, cx: &mut Context<Self>) {
         let backend = Backend::global(cx);
 
@@ -126,7 +136,7 @@ impl RepoListStore {
             return;
         };
 
-        let pending: Vec<(RepoAddr, Vec<RelayUrl>, Vec<PublicKey>)> = self
+        let pending: Vec<(RepoAddr, Vec<RelayUrl>, Vec<PublicKey>, bool)> = self
             .announcements
             .iter()
             .filter(|announcement| announcement.can_push(&me) && !announcement.relays.is_empty())
@@ -139,18 +149,30 @@ impl RepoListStore {
                     .filter(|author| synced.is_none_or(|seen| !seen.contains(author)))
                     .collect();
 
-                (!new_authors.is_empty()).then(|| (addr, announcement.relays.clone(), new_authors))
+                (!new_authors.is_empty()).then(|| {
+                    (
+                        addr,
+                        announcement.relays.clone(),
+                        new_authors,
+                        announcement.private,
+                    )
+                })
             })
             .collect();
 
-        for (addr, relays, new_authors) in pending {
+        for (addr, relays, new_authors, is_private) in pending {
             self.state_synced_authors
                 .entry(addr.clone())
                 .or_default()
                 .extend(new_authors.iter().copied());
 
             backend.update(cx, |backend, cx| {
-                backend.connect_repo_relays(relays, vec![addr.state_filter_for(new_authors)], cx);
+                let filters = vec![addr.state_filter_for(new_authors)];
+                if is_private {
+                    backend.subscribe_private_relays(relays, filters, cx);
+                } else {
+                    backend.connect_repo_relays(relays, filters, cx);
+                }
             });
         }
     }
@@ -169,7 +191,18 @@ impl RepoListStore {
         self.refresh.begin();
 
         let backend = Backend::global(cx);
-        let client = backend.read(cx).client();
+        let (client, current_user, private_relays) = {
+            let backend = backend.read(cx);
+            (
+                backend.client(),
+                backend.current_user(),
+                backend
+                    .private_git_relays()
+                    .iter()
+                    .cloned()
+                    .collect::<HashSet<RelayUrl>>(),
+            )
+        };
 
         let work = cx.spawn_io(async move {
             let filter = Filters::all_announcements();
@@ -200,6 +233,17 @@ impl RepoListStore {
             }
 
             let mut announcements: Vec<Announcement> = by_repo.into_values().collect();
+            Announcement::apply_recursive_privacy(&mut announcements);
+            announcements.retain(|announcement| {
+                !announcement.private
+                    || current_user.is_some_and(|me| {
+                        announcement.can_push(&me)
+                            || announcement
+                                .relays
+                                .iter()
+                                .any(|relay| private_relays.contains(relay))
+                    })
+            });
             announcements.sort_by_key(|a| std::cmp::Reverse(a.created_at));
 
             let mut last_activity: HashMap<RepoAddr, Timestamp> = announcements

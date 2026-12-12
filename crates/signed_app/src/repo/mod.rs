@@ -610,6 +610,7 @@ impl RepoDetailView {
     ) {
         let addr = announcement.addr();
         let clone_urls: Vec<Url> = announcement.clone.clone();
+        let is_private = announcement.private;
 
         let disk = {
             let addr = addr.clone();
@@ -632,17 +633,39 @@ impl RepoDetailView {
             let data = match disk {
                 Ok(Some(data)) => Ok(data),
                 Ok(None) => {
-                    let addr = addr.clone();
-                    let clone_urls = clone_urls.clone();
-                    cx.background_spawn(async move {
-                        let cache = GitCache::global();
-                        let repo = cache.ensure_clone(&addr, &clone_urls)?;
-                        Ok::<_, Error>(RepoData::from_snapshot(
-                            repo.snapshot()?,
-                            repo.workdir().map(Path::to_path_buf),
-                        ))
-                    })
-                    .await
+                    let auth = if is_private {
+                        let url_strings: Vec<String> =
+                            clone_urls.iter().map(ToString::to_string).collect();
+
+                        let auth_task = cx.update(|_window, cx| {
+                            let backend = Backend::global(cx);
+                            backend.read(cx).git_http_auth(url_strings, cx)
+                        })?;
+
+                        match auth_task.await {
+                            Ok(auth) => Ok(Some(auth)),
+                            Err(error) => Err(error),
+                        }
+                    } else {
+                        Ok(None)
+                    };
+
+                    match auth {
+                        Ok(auth) => {
+                            let addr = addr.clone();
+                            let clone_urls = clone_urls.clone();
+                            cx.background_spawn(async move {
+                                let cache = GitCache::global();
+                                let repo = cache.ensure_clone(&addr, &clone_urls, auth.as_ref())?;
+                                Ok::<_, Error>(RepoData::from_snapshot(
+                                    repo.snapshot()?,
+                                    repo.workdir().map(Path::to_path_buf),
+                                ))
+                            })
+                            .await
+                        }
+                        Err(error) => Err(error),
+                    }
                 }
                 Err(error) => Err(error),
             };
@@ -678,12 +701,22 @@ impl RepoDetailView {
     ) {
         let addr = announcement.addr();
         let urls = announcement.clone.clone();
+        let is_private = announcement.private;
+        let auth_task = is_private.then(|| {
+            let backend = Backend::global(cx);
+            let url_strings: Vec<String> = urls.iter().map(ToString::to_string).collect();
+            backend.read(cx).git_http_auth(url_strings, cx)
+        });
 
         let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
             let cache = GitCache::global();
             let had_mirror = cache.open(&addr).is_ok_and(|mirror| mirror.is_some());
             let data = async {
-                let key = cache.ensure_mirror(&addr, &urls).await?;
+                let auth = match auth_task {
+                    Some(task) => Some(task.await?),
+                    None => None,
+                };
+                let key = cache.ensure_mirror(&addr, &urls, auth.as_ref()).await?;
                 let snapshot = cache.snapshot(&key).await?;
                 Ok::<_, Error>(RepoData::from_snapshot(snapshot, Some(key)))
             }
@@ -717,20 +750,47 @@ impl RepoDetailView {
             return;
         }
 
-        let Some(addr) = self.store.read(cx).addr().cloned() else {
-            return;
+        let (addr, is_private, clone_urls) = {
+            let store = self.store.read(cx);
+            let Some(addr) = store.addr().cloned() else {
+                return;
+            };
+            let urls: Vec<String> = store
+                .announcement
+                .as_ref()
+                .map(|announcement| announcement.clone.iter().map(ToString::to_string).collect())
+                .unwrap_or_default();
+            (addr, store.is_private(), urls)
         };
+
+        let auth_task = is_private.then(|| {
+            let backend = Backend::global(cx);
+            backend.read(cx).git_http_auth(clone_urls, cx)
+        });
 
         self.mirror_refresh.begin();
 
         let task: Task<Result<(), Error>> = cx.spawn_in(window, async move |this, cx| {
+            let auth = match auth_task {
+                Some(task) => match task.await {
+                    Ok(auth) => Some(auth),
+                    Err(error) => {
+                        log::debug!("best-effort private fetch auth failed: {error}");
+                        None
+                    }
+                },
+                None => None,
+            };
+
             let refresh = cx
                 .background_spawn(async move {
                     let Some(repo) = GitCache::global().open(&addr)? else {
                         return Ok::<_, Error>(None);
                     };
 
-                    if let Err(error) = repo.fetch() {
+                    if (!is_private || auth.is_some())
+                        && let Err(error) = repo.fetch(auth.as_ref())
+                    {
                         log::debug!("best-effort fetch failed: {error}");
                     }
                     let moved = match repo.fast_forward_branches() {
@@ -1551,39 +1611,49 @@ impl RepoDetailView {
             .iter()
             .map(|url| url.to_string())
             .collect();
-
-        let probe = cx.background_spawn(async move {
-            let mut deleted: Vec<String> = Vec::new();
-            // A server that cannot be listed may still hold refs the reset deletes.
-            let mut unreachable: Vec<String> = Vec::new();
-            let repo = Repo::open(&mirror)?;
-
-            let local: HashSet<String> = repo
-                .ref_state()?
-                .refs
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect();
-
-            for url in &urls {
-                match repo.ls_remote(url) {
-                    Ok(remote_refs) => {
-                        for (name, _) in remote_refs {
-                            if !local.contains(&name) && !deleted.contains(&name) {
-                                deleted.push(name);
-                            }
-                        }
-                    }
-                    Err(_) => unreachable.push(url.clone()),
-                }
-            }
-
-            deleted.sort();
-            Ok::<_, Error>((deleted, unreachable))
+        let auth_task = announcement.private.then(|| {
+            let backend = Backend::global(cx);
+            backend.read(cx).git_http_auth(urls.clone(), cx)
         });
 
         let task = cx.spawn_in(window, async move |this, cx| {
-            let probe = probe.await;
+            let probe = async {
+                let auth = match auth_task {
+                    Some(task) => Some(task.await?),
+                    None => None,
+                };
+                cx.background_spawn(async move {
+                    let mut deleted: Vec<String> = Vec::new();
+                    // A server that cannot be listed may still hold refs the reset deletes.
+                    let mut unreachable: Vec<String> = Vec::new();
+                    let repo = Repo::open(&mirror)?;
+
+                    let local: HashSet<String> = repo
+                        .ref_state()?
+                        .refs
+                        .into_iter()
+                        .map(|(name, _)| name)
+                        .collect();
+
+                    for url in &urls {
+                        match repo.ls_remote(url, auth.as_ref()) {
+                            Ok(remote_refs) => {
+                                for (name, _) in remote_refs {
+                                    if !local.contains(&name) && !deleted.contains(&name) {
+                                        deleted.push(name);
+                                    }
+                                }
+                            }
+                            Err(_) => unreachable.push(url.clone()),
+                        }
+                    }
+
+                    deleted.sort();
+                    Ok::<_, Error>((deleted, unreachable))
+                })
+                .await
+            }
+            .await;
 
             this.update_in(cx, |this, _window, cx| match probe {
                 Ok((deleted, unreachable)) => {
@@ -1892,6 +1962,7 @@ impl RepoDetailView {
                     .child(
                         h_flex()
                             .gap_2()
+                            .items_center()
                             .text_sm()
                             .font_semibold()
                             .child(Avatar::new(header.avatar_seed.clone()))
@@ -1901,7 +1972,14 @@ impl RepoDetailView {
                                     .whitespace_nowrap()
                                     .text_ellipsis()
                                     .child(name),
-                            ),
+                            )
+                            .when(announcement.private, |row| {
+                                row.child(
+                                    Badge::new("repo-private-badge", "Private")
+                                        .icon(Icon::named(IconRole::Lock))
+                                        .xsmall(),
+                                )
+                            }),
                     )
                     .child(
                         div()

@@ -34,5 +34,10 @@ nostr-browser-signer.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+nostr-memory.workspace = true
+nostr-sdk = { workspace = true, features = ["local-relay"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
 [lints]
 workspace = true

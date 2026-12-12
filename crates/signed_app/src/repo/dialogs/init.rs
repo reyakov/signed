@@ -16,6 +16,7 @@ use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState};
 use ui::layout::h_flex;
 use ui::select::{Select, SelectOption};
+use ui::switch::Switch;
 use ui::theme::ActiveTheme as _;
 
 use super::grasp_servers::{GraspServersState, grasp_servers_field, load_user_grasp_servers};
@@ -53,7 +54,9 @@ impl InitRepoDialog {
     ) -> Entity<Self> {
         let settings = SettingsStore::global(cx);
         let grasp_settings = settings.read(cx).settings().grasp_servers.clone();
-        let grasp_state = cx.new(|_| GraspServersState::new_default(&grasp_settings));
+        let private_relays = Backend::global(cx).read(cx).private_git_relays().to_vec();
+        let grasp_state =
+            cx.new(|_| GraspServersState::new_default(&grasp_settings, private_relays));
         let local_path_label = local_path.display().to_string();
 
         let default_name = local_path
@@ -104,7 +107,10 @@ impl InitRepoDialog {
 
         let name = self.name_input.read(cx).value().trim().to_owned();
         let description = self.desc_input.read(cx).value().trim().to_owned();
-        let servers = self.grasp_state.read(cx).grasp_servers.clone();
+        let (private, servers) = {
+            let state = self.grasp_state.read(cx);
+            (state.private, state.active_servers().to_vec())
+        };
 
         let default_branch = self
             .selected_branch
@@ -119,7 +125,14 @@ impl InitRepoDialog {
         }
 
         if servers.is_empty() {
-            self.error = Some("Add at least one grasp server".into());
+            self.error = Some(
+                if private {
+                    "Add at least one private grasp server"
+                } else {
+                    "Add at least one grasp server"
+                }
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -137,7 +150,15 @@ impl InitRepoDialog {
 
         let local_path = self.local_path.clone();
         let task = backend.update(cx, |backend, cx| {
-            backend.publish_local_repo(local_path, &name, &description, servers, default_branch, cx)
+            backend.publish_local_repo(
+                local_path,
+                &name,
+                &description,
+                servers,
+                default_branch,
+                private,
+                cx,
+            )
         });
 
         let view = self.view.clone();
@@ -269,6 +290,23 @@ impl Render for InitRepoDialog {
                                     .selected(selected_branch.clone())
                                     .placeholder("Select branch"),
                             ),
+                    )
+                    .child(
+                        Field::new("init-private", "Visibility").child(
+                            Switch::new("init-private-switch")
+                                .label("Private repository")
+                                .checked(grasp_state.read(cx).private)
+                                .disabled(busy)
+                                .on_change({
+                                    let grasp_state = grasp_state.clone();
+                                    move |checked, _window, cx| {
+                                        grasp_state.update(cx, |state, cx| {
+                                            state.set_private(checked);
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ),
                     )
                     .child(grasp_servers_field(&grasp_state, &relay_input, cx))
                     .when_some(error.clone(), |el, error| {

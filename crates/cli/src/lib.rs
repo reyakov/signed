@@ -4,7 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, bail};
 use gpui::{App, AsyncApp, Entity, Subscription};
-use nostr::prelude::PublicKey;
+use nostr::prelude::{PublicKey, RelayUrl};
 use signed_core::{Announcement, RepoAddr};
 use signed_state::{Backend, BackendEvent};
 
@@ -75,6 +75,62 @@ pub async fn restore(
     }
 }
 
+async fn current_identity(
+    backend: &Entity<Backend>,
+    receiver: &flume::Receiver<BackendEvent>,
+    cx: &AsyncApp,
+) -> anyhow::Result<Identity> {
+    let (user, passphrase_required, restored) = cx.update(|cx| {
+        let backend = backend.read(cx);
+        (
+            backend.current_user(),
+            backend.passphrase_required(),
+            backend.session_restored(),
+        )
+    });
+
+    if let Some(public_key) = user {
+        return Ok(Identity::SignedIn(public_key));
+    }
+
+    if passphrase_required {
+        return Ok(Identity::PassphraseRequired);
+    }
+
+    if restored {
+        return Ok(Identity::SignedOut);
+    }
+
+    restore(backend, receiver, cx).await
+}
+
+/// Restores a stored identity if available without prompting interactively for a passphrase.
+pub async fn try_restore_user(
+    backend: &Entity<Backend>,
+    receiver: &flume::Receiver<BackendEvent>,
+    passphrase_file: Option<&Path>,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<Option<PublicKey>> {
+    match current_identity(backend, receiver, cx).await? {
+        Identity::SignedIn(public_key) => Ok(Some(public_key)),
+        Identity::PassphraseRequired => {
+            let Some(path) = passphrase_file else {
+                return Ok(None);
+            };
+
+            let passphrase = read_passphrase(Some(path))?;
+            let public_key = backend
+                .update(cx, |backend, cx| {
+                    backend.restore_with_passphrase(&passphrase, cx)
+                })
+                .await?;
+
+            Ok(Some(public_key))
+        }
+        Identity::SignedOut => Ok(None),
+    }
+}
+
 /// Unlocks the identity the desktop app stored on this device.
 pub async fn sign_in(
     backend: &Entity<Backend>,
@@ -82,7 +138,7 @@ pub async fn sign_in(
     passphrase_file: Option<&Path>,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<PublicKey> {
-    match restore(backend, receiver, cx).await? {
+    match current_identity(backend, receiver, cx).await? {
         Identity::SignedIn(public_key) => Ok(public_key),
         Identity::PassphraseRequired => {
             let passphrase = read_passphrase(passphrase_file)?;
@@ -102,13 +158,16 @@ pub async fn sign_in(
 pub async fn load_announcement(
     backend: &Entity<Backend>,
     addr: &RepoAddr,
+    relay_hints: &[RelayUrl],
     cx: &AsyncApp,
 ) -> anyhow::Result<Option<(Announcement, Option<String>)>> {
-    let client = cx.update(|cx| backend.read(cx).client());
     let addr = addr.clone();
+    let relay_hints = relay_hints.to_vec();
 
-    cx.background_executor()
-        .spawn(async move { Backend::load_announcement(&client, &addr).await })
+    backend
+        .read_with(cx, |backend, cx| {
+            backend.load_announcement(addr, relay_hints, cx)
+        })
         .await
 }
 
