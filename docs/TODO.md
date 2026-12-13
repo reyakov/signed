@@ -17,7 +17,7 @@
 
 - [ ] Add close issue / close PR / mark applied-merged actions, `RepoStore::set_status` exists but is only called for drafts.
 - [ ] Carry `applied-as-commits` / `merge-commit` tags on status events (nak publishes these).
-- [ ] Wire up `Repo::apply_patch` (`git am`) so patches can be applied in-app.
+- [x] Wire up `Repo::apply_patch` (`git am`) so patches can be applied in-app.
 
 ## Repository management
 

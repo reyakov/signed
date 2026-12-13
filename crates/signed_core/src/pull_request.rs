@@ -10,8 +10,19 @@ impl<'a> PullRequest<'a> {
         Self(event)
     }
 
-    /// Returns the ordered patch series, found via the root reference or the tip commit.
-    pub fn patches(&self, patches: impl IntoIterator<Item = &'a Event>) -> Vec<&'a Event> {
+    fn is_root_revision(event: &Event) -> bool {
+        event
+            .tags
+            .iter()
+            .any(|tag| tag.kind() == "t" && tag.content() == Some("root-revision"))
+    }
+
+    /// Returns the ordered patch series for `tip`, found via the root reference or the tip commit.
+    pub fn patches_for_tip(
+        &self,
+        tip: Option<&str>,
+        patches: impl IntoIterator<Item = &'a Event>,
+    ) -> Vec<&'a Event> {
         let pr = self.0;
         let patches: Vec<&'a Event> = patches.into_iter().collect();
 
@@ -19,15 +30,43 @@ impl<'a> PullRequest<'a> {
             && let Some(root) = patches.iter().find(|patch| patch.id == root_id)
         {
             let root = *root;
-            let mut series = vec![root];
-            let mut tail = root;
+            let mut known_roots = vec![root.id];
+            let mut revisions: Vec<&'a Event> = Vec::new();
+
+            loop {
+                let mut added = false;
+                for &patch in &patches {
+                    if patch.pubkey == pr.pubkey
+                        && Self::is_root_revision(patch)
+                        && !known_roots.contains(&patch.id)
+                        && patch.tags.event_ids().any(|id| known_roots.contains(&id))
+                    {
+                        known_roots.push(patch.id);
+                        revisions.push(patch);
+                        added = true;
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+
+            let start = revisions
+                .into_iter()
+                .max_by_key(|patch| (patch.created_at, patch.id))
+                .unwrap_or(root);
+
+            let mut series = vec![start];
+            let mut tail = start;
 
             loop {
                 let next = patches
                     .iter()
                     .filter(|patch| !series.contains(patch))
+                    .filter(|patch| !Self::is_root_revision(patch))
                     .filter(|patch| patch.tags.event_ids().any(|id| id == tail.id))
-                    .max_by_key(|patch| patch.created_at);
+                    .max_by_key(|patch| patch.created_at)
+                    .copied();
 
                 let Some(next) = next else {
                     break;
@@ -40,7 +79,7 @@ impl<'a> PullRequest<'a> {
             return series;
         }
 
-        let Some(tip) = pr.current_commit() else {
+        let Some(tip) = tip else {
             return Vec::new();
         };
 
@@ -65,6 +104,10 @@ impl<'a> PullRequest<'a> {
         let mut tail = last;
 
         loop {
+            if Self::is_root_revision(tail) {
+                break;
+            }
+
             let Some(prev_id) = tail.tags.event_ids().next() else {
                 break;
             };
@@ -85,14 +128,21 @@ impl<'a> PullRequest<'a> {
         series
     }
 
-    /// Joins the patch series with newlines, falling back to the event content.
-    pub fn patch(&self, patches: impl IntoIterator<Item = &'a Event>) -> String {
-        let pr = self.0;
-        let patches: Vec<&'a Event> = patches.into_iter().collect();
-        let series = self.patches(patches.iter().copied());
+    /// Returns the ordered patch series, found via the root reference or the tip commit.
+    pub fn patches(&self, patches: impl IntoIterator<Item = &'a Event>) -> Vec<&'a Event> {
+        self.patches_for_tip(self.0.current_commit().as_deref(), patches)
+    }
+
+    /// Joins the patch series for `tip` with newlines, falling back to the event content.
+    pub fn patch_for_tip(
+        &self,
+        tip: Option<&str>,
+        patches: impl IntoIterator<Item = &'a Event>,
+    ) -> String {
+        let series = self.patches_for_tip(tip, patches);
 
         if series.is_empty() {
-            return pr.content.clone();
+            return self.0.content.clone();
         }
 
         series
@@ -100,6 +150,11 @@ impl<'a> PullRequest<'a> {
             .map(|patch| patch.content.as_str())
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// Joins the patch series with newlines, falling back to the event content.
+    pub fn patch(&self, patches: impl IntoIterator<Item = &'a Event>) -> String {
+        self.patch_for_tip(self.0.current_commit().as_deref(), patches)
     }
 
     /// Returns the root author's newest update, since only the author may move the tip.

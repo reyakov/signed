@@ -30,7 +30,9 @@ use signed_git::{FileCommit, GitCache};
 use signed_state::BackendEvent;
 use signed_state::{Backend, RefreshGate, RefreshRequest, RepoListStore, RepoStore};
 #[cfg(not(target_arch = "wasm32"))]
-use signed_state::{CheckoutsStore, LocalReposStore, Nip34Binding, Nip34Kind, PushStepStatus};
+use signed_state::{
+    CheckoutsStore, LocalReposStore, Nip34Binding, Nip34Kind, PushStepStatus, RepoStoreEvent,
+};
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
 use ui::badge::Badge;
@@ -417,7 +419,16 @@ impl RepoDetailView {
         self._subscriptions.push(cx.subscribe_in(
             store,
             window,
-            |this, _store, _event, window, cx| this.sync_history_source(window, cx),
+            |this, _store, event: &RepoStoreEvent, window, cx| match event {
+                RepoStoreEvent::SyncStatusesChanged => this.sync_history_source(window, cx),
+                RepoStoreEvent::PatchApplied { checkout } => {
+                    if this.worktree.as_deref() == Some(checkout.as_path()) {
+                        this.reload_worktree(window, cx);
+                    } else if this.history.read(cx).worktree() == Some(checkout.as_path()) {
+                        this.history.update(cx, |history, cx| history.reload(cx));
+                    }
+                }
+            },
         ));
     }
 
@@ -489,14 +500,15 @@ impl RepoDetailView {
             return;
         };
 
+        let is_local_repo = self.store.read(cx).path.is_some();
         let reads_mirror = self.history.read(cx).worktree() == Some(displayed.as_path());
         let lists_mirror = self.history_source(&displayed, cx) == displayed;
 
         // A checkout that just caught up hands the list to a mirror lagging behind the sync.
-        if lists_mirror && !reads_mirror {
+        if !is_local_repo && lists_mirror && !reads_mirror {
             self.refresh_mirror(window, cx);
         } else {
-            self.reload_history_source(false, cx);
+            self.reload_history_source(!lists_mirror || is_local_repo, cx);
         }
 
         let backend = Backend::global(cx);
@@ -522,8 +534,8 @@ impl RepoDetailView {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    /// Points the commit list at its source again, reloading a mirror whose HEAD moved.
-    fn reload_history_source(&mut self, mirror_head_moved: bool, cx: &mut Context<Self>) {
+    /// Points the commit list at its source again, reloading when the worktree changed or forced.
+    fn reload_history_source(&mut self, force_reload: bool, cx: &mut Context<Self>) {
         let Some(displayed) = self.worktree.clone() else {
             return;
         };
@@ -533,7 +545,7 @@ impl RepoDetailView {
             if history.worktree() != Some(source.as_path()) {
                 history.set_worktree(Some(source));
                 history.reload(cx);
-            } else if mirror_head_moved && source == displayed {
+            } else if force_reload {
                 history.reload(cx);
             }
         });
@@ -842,7 +854,12 @@ impl RepoDetailView {
                     }
                 }
 
-                this.reload_history_source(head_changed, cx);
+                let reload_mirror = head_changed
+                    && this
+                        .worktree
+                        .as_deref()
+                        .is_some_and(|displayed| this.history_source(displayed, cx) == displayed);
+                this.reload_history_source(reload_mirror, cx);
 
                 if again {
                     this.refresh_mirror(window, cx);

@@ -32,7 +32,7 @@ pub use push::grasp_clone_url;
 pub use push::{GraspServer, NonFastForwardError, PushOutcome, stage_state_event};
 pub use refresh::{RefreshGate, RefreshRequest};
 #[cfg(not(target_arch = "wasm32"))]
-pub use repo::CheckoutSyncStatus;
+pub use repo::{AppliedPatch, CheckoutSyncStatus, PatchSource};
 pub use repo::{RepoStore, RepoStoreEvent};
 pub use repos::RepoListStore;
 use settings::SettingsStore;

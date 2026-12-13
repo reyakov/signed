@@ -147,3 +147,103 @@ fn latest_update_ignores_other_authors() {
 
     assert!(PullRequest::latest_update([&stranger, &root].into_iter(), &root).is_none());
 }
+
+#[test]
+fn pull_request_patches_uses_latest_root_revision_without_superseded_root() {
+    let p1 = patch_event("orig-1", vec![tag(&["t", "root"])], 100);
+    let p2 = patch_event(
+        "orig-2",
+        vec![tag(&["e", &p1.id.to_hex(), "", "reply"])],
+        110,
+    );
+    let pr = pr_event("description", vec![tag(&["e", &p1.id.to_hex()])]);
+
+    let r1 = patch_event(
+        "rev1-1",
+        vec![
+            tag(&["t", "root-revision"]),
+            tag(&["e", &p1.id.to_hex(), "", "reply"]),
+        ],
+        200,
+    );
+    let r2 = patch_event(
+        "rev1-2",
+        vec![tag(&["e", &r1.id.to_hex(), "", "reply"])],
+        210,
+    );
+
+    let r3 = patch_event(
+        "rev2-1",
+        vec![
+            tag(&["t", "root-revision"]),
+            tag(&["e", &r1.id.to_hex(), "", "reply"]),
+        ],
+        300,
+    );
+    let r4 = patch_event(
+        "rev2-2",
+        vec![tag(&["e", &r3.id.to_hex(), "", "reply"])],
+        310,
+    );
+
+    let stranger_keys = Keys::new(
+        SecretKey::from_hex("0000000000000000000000000000000000000000000000000000000000000002")
+            .expect("valid secret key"),
+    );
+    let s1 = EventBuilder::new(Kind::GitPatch)
+        .content("stranger-rev")
+        .tags([
+            tag(&["t", "root-revision"]),
+            tag(&["e", &p1.id.to_hex(), "", "reply"]),
+        ])
+        .custom_created_at(Timestamp::from(999))
+        .finalize(&stranger_keys)
+        .expect("signed event");
+
+    let series = PullRequest::new(&pr).patches([&p1, &p2, &r1, &r2, &r3, &r4, &s1]);
+    assert_eq!(
+        series
+            .iter()
+            .map(|patch| patch.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rev2-1", "rev2-2"]
+    );
+}
+
+#[test]
+fn pull_request_patches_for_tip_stops_at_root_revision() {
+    let original_tip = "1111111111111111111111111111111111111111";
+    let updated_tip = "3333333333333333333333333333333333333333";
+
+    let p1 = patch_event(
+        "orig-1",
+        vec![tag(&["t", "root"]), tag(&["commit", original_tip])],
+        100,
+    );
+    let r1 = patch_event(
+        "rev-1",
+        vec![
+            tag(&["t", "root-revision"]),
+            tag(&["e", &p1.id.to_hex(), "", "reply"]),
+        ],
+        200,
+    );
+    let r2 = patch_event(
+        "rev-2",
+        vec![
+            tag(&["e", &r1.id.to_hex(), "", "reply"]),
+            tag(&["commit", updated_tip]),
+        ],
+        210,
+    );
+    let pr = pr_event("description", vec![tag(&["c", original_tip])]);
+
+    let series = PullRequest::new(&pr).patches_for_tip(Some(updated_tip), [&p1, &r1, &r2]);
+    assert_eq!(
+        series
+            .iter()
+            .map(|patch| patch.content.as_str())
+            .collect::<Vec<_>>(),
+        vec!["rev-1", "rev-2"]
+    );
+}

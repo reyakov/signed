@@ -1892,3 +1892,241 @@ fn http_auth_covers_clone_fetch_ls_remote_remote_head_and_push_refspecs() {
     let _ = TcpStream::connect(address);
     server_handle.join().expect("server thread exits cleanly");
 }
+
+fn configure_git_identity(dir: &Path) {
+    git_run(dir, &["config", "user.name", "Test User"]);
+    git_run(dir, &["config", "user.email", "test@example.com"]);
+}
+
+#[test]
+fn apply_patch_applies_series_and_returns_created_commits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source");
+    let initial = Repo::init(&source, "My Repo", "desc").expect("init source");
+    configure_git_identity(&source);
+
+    let target = dir.path().join("target");
+    git_run(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            source.to_str().expect("source utf8"),
+            target.to_str().expect("target utf8"),
+        ],
+    );
+    configure_git_identity(&target);
+
+    let source_repo = Repo::open(&source).expect("open source");
+    let target_repo = Repo::open(&target).expect("open target");
+
+    // Single-commit mbox.
+    std::fs::write(source.join("one.txt"), "one\n").expect("write one");
+    commit_all(&source_repo, "first patch");
+    let first_source = source_repo.head().expect("first head");
+    let single_patch = source_repo
+        .format_patch_between(&initial, &first_source)
+        .expect("format single patch");
+
+    let applied_single = target_repo
+        .apply_patch(&single_patch)
+        .expect("apply single patch");
+    assert_eq!(applied_single.len(), 1);
+    assert_eq!(
+        applied_single,
+        target_repo
+            .commits_since(Some(&initial))
+            .expect("commits since initial")
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("one.txt")).expect("read one"),
+        "one\n"
+    );
+    assert!(target_repo.check_clean_worktree().is_ok());
+
+    // Multi-commit mbox.
+    let target_after_single = target_repo.head().expect("target head");
+    std::fs::write(source.join("two.txt"), "two\n").expect("write two");
+    commit_all(&source_repo, "second patch");
+    std::fs::write(source.join("three.txt"), "three\n").expect("write three");
+    commit_all(&source_repo, "third patch");
+    let third_source = source_repo.head().expect("third head");
+    let series_patch = source_repo
+        .format_patch_between(&first_source, &third_source)
+        .expect("format series patch");
+
+    let applied_series = target_repo
+        .apply_patch(&series_patch)
+        .expect("apply series patch");
+    assert_eq!(applied_series.len(), 2);
+    assert_eq!(
+        applied_series,
+        target_repo
+            .commits_since(Some(&target_after_single))
+            .expect("commits since single")
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("two.txt")).expect("read two"),
+        "two\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(target.join("three.txt")).expect("read three"),
+        "three\n"
+    );
+    assert!(target_repo.check_clean_worktree().is_ok());
+}
+
+#[test]
+fn apply_patch_aborts_cleanly_on_conflict() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source");
+    let initial = Repo::init(&source, "My Repo", "desc").expect("init source");
+    configure_git_identity(&source);
+
+    let target = dir.path().join("target");
+    git_run(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            source.to_str().expect("source utf8"),
+            target.to_str().expect("target utf8"),
+        ],
+    );
+    configure_git_identity(&target);
+
+    let source_repo = Repo::open(&source).expect("open source");
+    let target_repo = Repo::open(&target).expect("open target");
+
+    // Diverge README.md on both repos so `git am --3way` conflicts.
+    std::fs::write(source.join("README.md"), "source version\n").expect("write source");
+    commit_all(&source_repo, "change readme on source");
+    let conflict_patch = source_repo
+        .format_patch_between(&initial, "HEAD")
+        .expect("format conflict patch");
+
+    std::fs::write(target.join("README.md"), "target version\n").expect("write target");
+    commit_all(&target_repo, "change readme on target");
+    let target_head = target_repo.head().expect("target head");
+
+    let error = target_repo
+        .apply_patch(&conflict_patch)
+        .expect_err("conflicting patch should fail");
+    assert!(
+        error.to_string().contains("git am failed"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(target_repo.head().as_deref(), Some(target_head.as_str()));
+    assert_eq!(
+        std::fs::read_to_string(target.join("README.md")).expect("read readme"),
+        "target version\n"
+    );
+    assert!(!target.join(".git/rebase-apply").exists());
+    assert!(target_repo.check_clean_worktree().is_ok());
+
+    // Subsequent clean patch succeeds.
+    git_run(&source, &["checkout", "-b", "clean", &initial]);
+    std::fs::write(source.join("clean.txt"), "clean\n").expect("write clean");
+    commit_all(&source_repo, "clean patch");
+    let clean_patch = source_repo
+        .format_patch_between(&initial, "HEAD")
+        .expect("format clean patch");
+
+    let applied = target_repo
+        .apply_patch(&clean_patch)
+        .expect("clean patch after conflict abort");
+    assert_eq!(applied.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(target.join("clean.txt")).expect("read clean"),
+        "clean\n"
+    );
+}
+
+#[test]
+fn apply_patch_rejects_empty_dirty_bare_and_in_progress() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = dir.path().join("source");
+    let initial = Repo::init(&source, "My Repo", "desc").expect("init source");
+    configure_git_identity(&source);
+    let source_repo = Repo::open(&source).expect("open source");
+
+    let target = dir.path().join("target");
+    git_run(
+        dir.path(),
+        &[
+            "clone",
+            "-q",
+            source.to_str().expect("source utf8"),
+            target.to_str().expect("target utf8"),
+        ],
+    );
+    configure_git_identity(&target);
+    let target_repo = Repo::open(&target).expect("open target");
+
+    std::fs::write(source.join("change.txt"), "change\n").expect("write change");
+    commit_all(&source_repo, "add change");
+    let valid_patch = source_repo
+        .format_patch_between(&initial, "HEAD")
+        .expect("format patch");
+
+    // Empty patch is rejected.
+    let error = target_repo
+        .apply_patch("   \n")
+        .expect_err("empty patch should fail");
+    assert!(error.to_string().contains("empty"));
+
+    // Dirty tracked worktree is rejected and file stays untouched.
+    let original_readme = std::fs::read_to_string(target.join("README.md")).expect("read readme");
+    std::fs::write(target.join("README.md"), "dirty edits\n").expect("write dirty");
+    let error = target_repo
+        .apply_patch(&valid_patch)
+        .expect_err("dirty checkout should fail");
+    assert!(error.to_string().contains("uncommitted changes"));
+    assert_eq!(
+        std::fs::read_to_string(target.join("README.md")).expect("read dirty readme"),
+        "dirty edits\n"
+    );
+    std::fs::write(target.join("README.md"), original_readme).expect("restore readme");
+
+    // Bare repository is rejected.
+    let bare = dir.path().join("bare.git");
+    git_run(
+        dir.path(),
+        &["init", "--bare", bare.to_str().expect("bare utf8")],
+    );
+    let bare_repo = Repo::open(&bare).expect("open bare");
+    let error = bare_repo
+        .apply_patch(&valid_patch)
+        .expect_err("bare repo should fail");
+    assert!(error.to_string().contains("no worktree"));
+
+    // Pre-existing in-progress git operation is rejected without aborting it.
+    let rebase_apply = target.join(".git/rebase-apply");
+    let marker = rebase_apply.join("applying");
+    std::fs::create_dir_all(&rebase_apply).expect("create rebase-apply");
+    std::fs::write(&marker, "existing\n").expect("write marker");
+
+    let error = target_repo
+        .apply_patch(&valid_patch)
+        .expect_err("in-progress operation should fail");
+    assert!(error.to_string().contains("already in progress"));
+    assert!(marker.exists());
+}
+
+#[test]
+fn commits_since_none_returns_all_commits_oldest_first() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("repo");
+    let initial = Repo::init(&path, "My Repo", "desc").expect("init");
+    configure_git_identity(&path);
+    let repo = Repo::open(&path).expect("open");
+
+    std::fs::write(path.join("second.txt"), "second\n").expect("write");
+    commit_all(&repo, "second commit");
+    let second = repo.head().expect("second head");
+
+    assert_eq!(
+        repo.commits_since(None).expect("all commits"),
+        vec![initial, second]
+    );
+}

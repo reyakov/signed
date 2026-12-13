@@ -338,22 +338,20 @@ impl Repo {
             Err(e) => return Err(e).context("repository has no commits"),
         };
 
-        let Some(base) = base else {
-            return Ok(vec![head.to_string()]);
-        };
+        let mut walk =
+            self.inner
+                .rev_walk([head])
+                .sorting(gix::revision::walk::Sorting::ByCommitTime(
+                    gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
+                ));
+        if let Some(base) = base {
+            let base = self.inner.rev_parse_single(base.as_bytes())?;
+            walk = walk.with_hidden([base]);
+        }
 
-        let base = self.inner.rev_parse_single(base.as_bytes())?;
         let mut commits = Vec::new();
 
-        for info in self
-            .inner
-            .rev_walk([head])
-            .sorting(gix::revision::walk::Sorting::ByCommitTime(
-                gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-            ))
-            .with_hidden([base])
-            .all()?
-        {
+        for info in walk.all()? {
             commits.push(info?.id().to_string());
         }
 
@@ -1316,34 +1314,103 @@ impl Repo {
         Ok(())
     }
 
-    /// Applies an mbox patch series with `git am`.
-    pub fn apply_patch(&self, patch: &str) -> Result<()> {
+    /// Verifies the checkout has a worktree, no in-progress git operation, and no uncommitted tracked changes.
+    pub fn check_clean_worktree(&self) -> Result<()> {
+        self.inner.workdir().context("repository has no worktree")?;
+
+        // Refuse before `git am` so failure cleanup can never abort a pre-existing operation.
+        if self.inner.state().is_some() {
+            bail!(
+                "a git operation is already in progress in this checkout; finish or abort it first"
+            );
+        }
+
+        // Ignore untracked files so unrelated files do not block `git am`.
+        if self.inner.is_dirty()? {
+            bail!("checkout has uncommitted changes; commit or stash them before applying a patch");
+        }
+
+        Ok(())
+    }
+
+    /// Formats stderr and stdout from a failed git process into one message.
+    fn format_git_output(output: &std::process::Output) -> String {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = stderr.trim();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stdout = stdout.trim();
+
+        match (stderr.is_empty(), stdout.is_empty()) {
+            (false, true) => stderr.to_owned(),
+            (true, false) => stdout.to_owned(),
+            (false, false) => format!("{stderr}\n{stdout}"),
+            (true, true) => format!("exit status {}", output.status),
+        }
+    }
+
+    /// Applies an mbox patch series with `git am --3way`, returning created commit ids oldest first.
+    pub fn apply_patch(&self, patch: &str) -> Result<Vec<String>> {
         let workdir = self
             .inner
             .workdir()
             .context("repository has no worktree")?
             .to_path_buf();
 
+        if patch.trim().is_empty() {
+            bail!("patch is empty");
+        }
+
+        self.check_clean_worktree()?;
+
+        let before = self.head();
+
         let mut child = Self::git_command(&workdir)
-            .args(["am"])
+            .args(["am", "--3way"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("failed to spawn `git am`")?;
 
-        child
-            .stdin
-            .as_mut()
-            .context("git am has no stdin pipe")?
-            .write_all(patch.as_bytes())?;
+        let mut write_error = None;
+        if let Some(mut stdin) = child.stdin.take()
+            && let Err(error) = stdin.write_all(patch.as_bytes())
+            && error.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            write_error = Some(error);
+        }
 
         let output = child.wait_with_output()?;
 
         if !output.status.success() {
-            bail!("git am failed: {}", String::from_utf8_lossy(&output.stderr));
+            let detail = Self::format_git_output(&output);
+            let abort_error = if self.inner.git_dir().join("rebase-apply").exists() {
+                match Self::run_git(&workdir, &["am", "--abort"], "git am --abort") {
+                    Ok(abort) if abort.status.success() => None,
+                    Ok(abort) => Some(Self::format_git_output(&abort)),
+                    Err(error) => Some(error.to_string()),
+                }
+            } else {
+                None
+            };
+
+            if let Some(abort_detail) = abort_error {
+                bail!("git am failed: {detail} (also failed to abort: {abort_detail})");
+            }
+            bail!("git am failed: {detail}");
         }
 
-        Ok(())
+        if let Some(error) = write_error {
+            return Err(error.into());
+        }
+
+        let applied = self.commits_since(before.as_deref())?;
+        if applied.is_empty() {
+            bail!("git am succeeded without creating any commits");
+        }
+
+        Ok(applied)
     }
 
     /// Formats `base..tip` as an mbox, failing when the range is empty.

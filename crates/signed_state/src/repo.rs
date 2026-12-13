@@ -8,11 +8,10 @@ use std::time::Duration;
 
 use anyhow::Error;
 #[cfg(not(target_arch = "wasm32"))]
-use anyhow::bail;
-use gpui::App;
+use anyhow::{Context as _, bail};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::AppContext;
-use gpui::{Context, EventEmitter, Subscription, Task};
+use gpui::{App, Context, EventEmitter, Subscription, Task};
 use nostr::event::IntoEventBuilder;
 use nostr_sdk::prelude::*;
 use settings::{EventFetchingStrategy, SettingsStore};
@@ -35,13 +34,40 @@ use crate::repos::RepoListStore;
 use crate::state::GitRef;
 use crate::state::SyncState;
 
-/// Statuses of the tracked checkouts changed.
+/// Events emitted by [`RepoStore`] when local checkout state changes.
 #[derive(Debug, Clone)]
 pub enum RepoStoreEvent {
     SyncStatusesChanged,
+    #[cfg(not(target_arch = "wasm32"))]
+    PatchApplied {
+        checkout: PathBuf,
+    },
 }
 
 impl EventEmitter<RepoStoreEvent> for RepoStore {}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Source of an mbox patch series to apply to a local checkout.
+#[derive(Debug, Clone)]
+pub enum PatchSource {
+    /// Mbox patch text resolved from NIP-34 `Kind::GitPatch` events.
+    Mbox(String),
+    /// Commit range in a repository (such as the cached mirror), formatted via `git format-patch`.
+    Range {
+        repo_path: PathBuf,
+        base: String,
+        tip: String,
+    },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Outcome of applying a patch series to a local checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppliedPatch {
+    pub checkout: PathBuf,
+    pub branch: Option<String>,
+    pub commits: Vec<String>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 /// A checkout compared against the repository state published on Nostr.
@@ -83,6 +109,8 @@ pub struct RepoStore {
     pub last_push_warning: Option<String>,
     pub pushing: bool,
     pub cloning: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub applying_patch: bool,
     pub syncing_announcement: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub sync_statuses: Vec<CheckoutSyncStatus>,
@@ -1770,6 +1798,116 @@ impl RepoStore {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Applies `source` to `checkout` on `branch` (if given), restoring the prior branch on failure.
+    pub fn apply_patch_to_checkout(
+        checkout: &Path,
+        branch: Option<&str>,
+        source: &PatchSource,
+    ) -> Result<AppliedPatch, Error> {
+        let patch = match source {
+            PatchSource::Mbox(patch) => Cow::Borrowed(patch.as_str()),
+            PatchSource::Range {
+                repo_path,
+                base,
+                tip,
+            } => Cow::Owned(
+                Repo::open(repo_path)
+                    .context("failed to open repository for patch formatting")?
+                    .format_patch_between(base, tip)?,
+            ),
+        };
+
+        let repo = Repo::open(checkout)
+            .with_context(|| format!("failed to open checkout at {}", checkout.display()))?;
+        repo.check_clean_worktree()?;
+
+        let original_branch = repo.current_branch();
+        let switched_branch = match branch {
+            Some(target) if original_branch.as_deref() != Some(target) => {
+                repo.checkout_branch(target)?;
+                true
+            }
+            _ => false,
+        };
+
+        match repo.apply_patch(&patch) {
+            Ok(commits) => Ok(AppliedPatch {
+                checkout: checkout.to_path_buf(),
+                branch: repo.current_branch(),
+                commits,
+            }),
+            Err(error) => {
+                if switched_branch
+                    && let Some(previous) = original_branch.as_deref()
+                    && let Err(restore_error) = repo.checkout_branch(previous)
+                {
+                    return Err(anyhow::anyhow!(
+                        "{error} (also failed to restore branch {previous}: {restore_error})"
+                    ));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Applies `source` to a local checkout on a background thread and refreshes checkout status.
+    pub fn apply_patch(
+        &mut self,
+        checkout: PathBuf,
+        branch: Option<String>,
+        source: PatchSource,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AppliedPatch, Error>> {
+        if self.applying_patch {
+            return Task::ready(Err(anyhow::anyhow!(
+                "A patch is already being applied to this repository"
+            )));
+        }
+
+        self.applying_patch = true;
+        cx.notify();
+
+        let addr = self.addr.clone();
+
+        cx.spawn(async move |this, cx| {
+            // Cancellation releases the busy flag too, not only completion.
+            let guard = cx.on_drop(&this, |this, cx| {
+                this.applying_patch = false;
+                cx.notify();
+            });
+
+            let result = cx
+                .background_spawn(async move {
+                    Self::apply_patch_to_checkout(&checkout, branch.as_deref(), &source)
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.applying_patch = false;
+
+                if let Ok(applied) = &result {
+                    if let Some(addr) = addr {
+                        let checkouts = CheckoutsStore::global(cx);
+                        checkouts.update(cx, |store, cx| {
+                            store.record(applied.checkout.clone(), addr, cx);
+                        });
+                    }
+                    cx.emit(RepoStoreEvent::PatchApplied {
+                        checkout: applied.checkout.clone(),
+                    });
+                    this.refresh(cx);
+                }
+
+                cx.notify();
+            })?;
+
+            guard.abort();
+            result
+        })
+    }
+
     fn not_announced(&mut self, cx: &mut Context<Self>) {
         self.last_error = Some("This repository is not published to Nostr yet".into());
         cx.notify();
@@ -1919,6 +2057,7 @@ impl RepoStore {
             let builder = EventBuilder::new(Kind::GitPatch)
                 .content(part.clone())
                 .tags(tags.freeze());
+
             let event = match target_relays {
                 Some(relays) => {
                     Backend::publish_builder_to_relays(client, signer, builder, relays).await?
@@ -1932,6 +2071,7 @@ impl RepoStore {
             if root.is_none() {
                 root = Some(event.clone());
             }
+
             previous = Some(event.id);
         }
 

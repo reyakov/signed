@@ -13,10 +13,14 @@ use metadata::ProfileDirectory;
 use nostr::prelude::{EventId, Kind, Url};
 use signed_core::{GitEvent, PullRequest, RepoAddr};
 use signed_git::{FileCommit, GitCache, PatchParser};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::PatchSource;
 use signed_state::{Backend, RepoStore};
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant, GroupedBadge};
 use ui::button::Button;
+#[cfg(not(target_arch = "wasm32"))]
+use ui::button::ButtonVariant;
 use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
@@ -30,6 +34,8 @@ use ui::tooltip::Tooltip;
 use utils::relative_time;
 
 use crate::app::AppRoot;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::pull_requests::dialogs::apply::ApplyPatchDialog;
 use crate::pull_requests::dialogs::update::UpdatePrDialog;
 use crate::shared::commit_diff::{CommitDiffView, DiffPane};
 use crate::shared::labels::{ProfileDirectoryExt as _, ShortIdExt as _};
@@ -89,6 +95,8 @@ pub struct PullRequestDetailView {
     description: SharedString,
     current_commit: Option<SharedString>,
     commits: Arc<Vec<CommitRow>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    apply_source: Option<PatchSource>,
     loading: bool,
     error: Option<SharedString>,
     bound: Option<PrBinding>,
@@ -128,6 +136,8 @@ impl PullRequestDetailView {
             description: SharedString::default(),
             current_commit: None,
             commits: Arc::new(Vec::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            apply_source: None,
             loading: true,
             error: None,
             bound: None,
@@ -216,7 +226,9 @@ impl PullRequestDetailView {
 
                         PrBinding {
                             description: root.content.clone(),
-                            patch: PullRequest::new(root).patch(store.patches.iter()).into(),
+                            patch: PullRequest::new(root)
+                                .patch_for_tip(tip.as_deref(), store.patches.iter())
+                                .into(),
                             tip,
                             base,
                             clone_urls,
@@ -229,6 +241,10 @@ impl PullRequestDetailView {
 
         let Some(binding) = binding else {
             self.bound = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.apply_source = None;
+            }
             if !loaded {
                 self.loading = true;
                 self.error = None;
@@ -251,6 +267,10 @@ impl PullRequestDetailView {
     fn load_diff(&mut self, binding: PrBinding, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.apply_source = None;
+        }
         self.description = binding.description.clone().into();
         self.current_commit = binding.tip.clone().map(SharedString::from);
         cx.notify();
@@ -362,7 +382,7 @@ impl PullRequestDetailView {
                                 rows.push(CommitRow::new(commit, insertions, deletions));
                             }
 
-                            Ok::<_, anyhow::Error>((diff, rows, key))
+                            Ok::<_, anyhow::Error>((diff, rows, key, base, tip))
                         })
                         .await
                     }
@@ -370,8 +390,30 @@ impl PullRequestDetailView {
                 })
             };
 
+            #[cfg(not(target_arch = "wasm32"))]
+            let (diff, commits, worktree, apply_source) = match git {
+                Some(Ok((diff, commits, worktree, base, tip))) => {
+                    let source = (!diff.files.is_empty()).then(|| PatchSource::Range {
+                        repo_path: worktree.clone(),
+                        base,
+                        tip,
+                    });
+                    (Ok(diff), commits, Some(worktree), source)
+                }
+                Some(Err(error)) => (Err(error), Vec::new(), None, None),
+                None => {
+                    let source = nostr_diff
+                        .as_ref()
+                        .ok()
+                        .filter(|diff| !diff.files.is_empty() && !patch.trim().is_empty())
+                        .map(|_| PatchSource::Mbox(patch.to_string()));
+                    (nostr_diff, nostr_commits, None, source)
+                }
+            };
+
+            #[cfg(target_arch = "wasm32")]
             let (diff, commits, worktree) = match git {
-                Some(Ok((diff, commits, worktree))) => (Ok(diff), commits, Some(worktree)),
+                Some(Ok((diff, commits, worktree, _, _))) => (Ok(diff), commits, Some(worktree)),
                 Some(Err(error)) => (Err(error), Vec::new(), None),
                 None => (nostr_diff, nostr_commits, None),
             };
@@ -383,6 +425,10 @@ impl PullRequestDetailView {
                 this.loading = false;
                 this.worktree = worktree;
                 this.commits = Arc::new(commits);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    this.apply_source = apply_source;
+                }
 
                 match diff {
                     Ok(diff) => this.pane.update(cx, |pane, cx| pane.set_diff(diff, cx)),
@@ -397,6 +443,17 @@ impl PullRequestDetailView {
 
         // Assigning drops the previous load task, cancelling superseded work.
         self.load_task = Some(task);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_apply_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(source) = self.apply_source.clone() else {
+            return;
+        };
+
+        let dialog =
+            ApplyPatchDialog::new(self.store.clone(), source, self.commits.len(), window, cx);
+        cx.open_dialog(dialog);
     }
 
     fn open_commit_diff(
@@ -578,6 +635,10 @@ impl PullRequestDetailView {
 
         let backend = Backend::global(cx);
         let can_update = backend.read(cx).current_user() == Some(author);
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_apply = self.apply_source.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let applying = self.store.read(cx).applying_patch;
         let muted = cx.theme().colors.muted_foreground;
 
         v_flex()
@@ -647,24 +708,49 @@ impl PullRequestDetailView {
                     })
                     .child(div().flex_1())
                     .when(can_update, |this| {
-                        this.child(Button::new("update-pr").label("Update").small().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let root = this
-                                    .store
-                                    .read(cx)
-                                    .pull_requests
-                                    .iter()
-                                    .find(|pr| {
-                                        pr.id == this.pr_id && pr.kind == Kind::GitPullRequest
-                                    })
-                                    .cloned();
+                        let button =
+                            Button::new("update-pr")
+                                .label("Update")
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let root = this
+                                        .store
+                                        .read(cx)
+                                        .pull_requests
+                                        .iter()
+                                        .find(|pr| {
+                                            pr.id == this.pr_id && pr.kind == Kind::GitPullRequest
+                                        })
+                                        .cloned();
 
-                                if let Some(root) = root {
-                                    let dialog = UpdatePrDialog::new(this.store.clone(), root, cx);
-                                    cx.open_dialog(dialog);
-                                }
-                            }),
-                        ))
+                                    if let Some(root) = root {
+                                        let dialog =
+                                            UpdatePrDialog::new(this.store.clone(), root, cx);
+                                        cx.open_dialog(dialog);
+                                    }
+                                }));
+
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let button = button
+                            .when(can_apply, |button| button.variant(ButtonVariant::Secondary));
+
+                        this.child(button)
+                    })
+                    .map(|this| {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        this.when(can_apply, |this| {
+                            this.child(
+                                Button::new("apply-patch")
+                                    .label("Apply patch")
+                                    .icon(Icon::named(IconRole::GitCommit))
+                                    .small()
+                                    .loading(applying)
+                                    .disabled(applying)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_apply_dialog(window, cx);
+                                    })),
+                            )
+                        })
                     }),
             )
     }
