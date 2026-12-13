@@ -15,7 +15,9 @@ use gpui::{App, Context, EventEmitter, Subscription, Task};
 use nostr::event::IntoEventBuilder;
 use nostr_sdk::prelude::*;
 use settings::{EventFetchingStrategy, SettingsStore};
-use signed_core::{Announcement, Deletions, Filters, PullRequest, RepoAddr, RepoStatus, filters};
+use signed_core::{
+    Announcement, Deletions, Filters, GitEvent, PullRequest, RepoAddr, RepoStatus, filters,
+};
 use signed_git::Nip34Binding;
 #[cfg(not(target_arch = "wasm32"))]
 use signed_git::{Repo, RepoSyncStatus};
@@ -33,6 +35,11 @@ use crate::repos::RepoListStore;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::state::GitRef;
 use crate::state::SyncState;
+
+#[cfg(not(target_arch = "wasm32"))]
+const SYNC_POLL: Duration = Duration::from_secs(180);
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_SYNC_CHECKOUTS: usize = 8;
 
 /// Events emitted by [`RepoStore`] when local checkout state changes.
 #[derive(Debug, Clone)]
@@ -77,10 +84,12 @@ pub struct CheckoutSyncStatus {
     pub status: RepoSyncStatus,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-const SYNC_POLL: Duration = Duration::from_secs(180);
-#[cfg(not(target_arch = "wasm32"))]
-const MAX_SYNC_CHECKOUTS: usize = 8;
+/// A root's status and the commits its status event names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedStatus {
+    status: RepoStatus,
+    applied_commits: Vec<String>,
+}
 
 #[derive(Default)]
 pub struct RepoStore {
@@ -102,7 +111,7 @@ pub struct RepoStore {
     pub patches: Vec<Event>,
     pub pull_requests: Vec<Event>,
     comments_by_root: HashMap<EventId, Vec<Event>>,
-    status_by_root: HashMap<EventId, RepoStatus>,
+    status_by_root: HashMap<EventId, ResolvedStatus>,
     pub last_error: Option<String>,
     pub last_warning: Option<String>,
     // The repository is out of sync on the rejected servers until republished.
@@ -807,8 +816,16 @@ impl RepoStore {
     pub fn status_of(&self, root: &Event) -> RepoStatus {
         self.status_by_root
             .get(&root.id)
-            .copied()
+            .map(|resolved| resolved.status)
             .unwrap_or(RepoStatus::Open)
+    }
+
+    /// The commits the root's status names, merge commit first; empty unless its status event carries them.
+    pub fn applied_commits_of(&self, root: &Event) -> &[String] {
+        self.status_by_root
+            .get(&root.id)
+            .map(|resolved| resolved.applied_commits.as_slice())
+            .unwrap_or(&[])
     }
 
     pub fn can_push(&self, user: &PublicKey) -> bool {
@@ -1191,7 +1208,8 @@ impl RepoStore {
 
             if draft {
                 this.update(cx, |this, cx| {
-                    this.set_status(&pr_event, RepoStatus::Draft, cx);
+                    let task = this.set_status(&pr_event, RepoStatus::Draft, &[], cx);
+                    this.track_task(task);
                 })?;
             }
 
@@ -1396,41 +1414,61 @@ impl RepoStore {
         self.track_task(task);
     }
 
-    fn set_status(&mut self, root: &Event, status: RepoStatus, cx: &mut Context<Self>) {
+    /// Publishes `status` for `root`; an Applied status names the commits the patch was applied as, oldest first.
+    pub fn set_status(
+        &mut self,
+        root: &Event,
+        status: RepoStatus,
+        applied_commits: &[String],
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), Error>> {
         self.last_error = None;
 
         let Some(addr) = self.addr.clone() else {
-            self.not_announced(cx);
-            return;
+            return self.action_error("This repository is not published to Nostr yet", cx);
         };
 
+        let backend = Backend::global(cx);
+        let Some(user) = backend.read(cx).current_user() else {
+            return self.action_error("Sign in to change the status", cx);
+        };
+
+        if !self.may_set_status(&user, root) {
+            return self.action_error("Only the author or a maintainer can change the status", cx);
+        }
+
+        // NIP-34 commit ids are SHA-1.
+        let applied_commits: Vec<Sha1Hash> = applied_commits
+            .iter()
+            .filter_map(|commit| match commit.parse::<Sha1Hash>() {
+                Ok(commit) => Some(commit),
+                Err(_) => {
+                    log::warn!("status event cannot name commit id {commit}");
+                    None
+                }
+            })
+            .collect();
+
+        self.publish(status.event_builder(root, &addr, &applied_commits), cx)
+    }
+
+    /// Whether `user` is the root author or a repository maintainer, who may change a root's status.
+    fn may_set_status(&self, user: &PublicKey, root: &Event) -> bool {
         let maintainers = self
             .announcement
             .as_ref()
             .map(Announcement::effective_maintainers)
             .unwrap_or_default();
+        *user == root.pubkey || maintainers.contains(user)
+    }
 
-        let backend = Backend::global(cx);
-        let Some(user) = backend.read(cx).current_user() else {
-            self.last_error = Some("Sign in to change the status".into());
-            cx.notify();
-            return;
-        };
-
-        if user != root.pubkey && !maintainers.contains(&user) {
-            self.last_error = Some("Only the author or a maintainer can change the status".into());
-            cx.notify();
-            return;
-        }
-
-        let builder = EventBuilder::new(status.kind())
-            .tag(["e", &root.id.to_hex(), "", "root"])
-            .tag(Nip01Tag::public_key(addr.public_key()))
-            .tag(Nip01Tag::public_key(root.pubkey))
-            .tag(Nip01Tag::coordinate(addr.clone().into()));
-
-        let task = self.publish(builder, cx);
-        self.track_task(task);
+    /// Whether the signed-in user may publish a status for `root`.
+    pub fn can_set_status(&self, root: &Event, cx: &App) -> bool {
+        self.addr.is_some()
+            && Backend::global(cx)
+                .read(cx)
+                .current_user()
+                .is_some_and(|user| self.may_set_status(&user, root))
     }
 
     fn action_announcement(&self, cx: &App) -> Option<Announcement> {
@@ -1978,7 +2016,7 @@ impl RepoStore {
         pull_requests: &[Event],
         statuses: &[Event],
         maintainers: &[PublicKey],
-    ) -> HashMap<EventId, RepoStatus> {
+    ) -> HashMap<EventId, ResolvedStatus> {
         let mut by_root: HashMap<EventId, Vec<&Event>> = HashMap::new();
         for event in statuses {
             for tag in event.tags.iter() {
@@ -1996,12 +2034,18 @@ impl RepoStore {
             .chain(pull_requests)
             .map(|root| {
                 let events = by_root.get(&root.id).map(Vec::as_slice).unwrap_or(&[]);
-                let status = signed_core::RepoStatus::resolve(
-                    events.iter().copied(),
-                    &root.pubkey,
-                    maintainers,
-                );
-                (root.id, status)
+                let latest = RepoStatus::latest(events.iter().copied(), &root.pubkey, maintainers);
+                (
+                    root.id,
+                    ResolvedStatus {
+                        status: latest
+                            .and_then(|event| RepoStatus::from_kind(event.kind))
+                            .unwrap_or(RepoStatus::Open),
+                        applied_commits: latest
+                            .map(|event| event.applied_commits())
+                            .unwrap_or_default(),
+                    },
+                )
             })
             .collect()
     }

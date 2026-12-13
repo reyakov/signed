@@ -18,6 +18,9 @@ pub trait GitEvent {
 
     /// Returns whether the event is git activity.
     fn is_git_activity(&self) -> bool;
+
+    /// Reads the `merge-commit` tag, then every `applied-as-commits` tag.
+    fn applied_commits(&self) -> Vec<String>;
 }
 
 impl GitEvent for Event {
@@ -93,5 +96,30 @@ impl GitEvent for Event {
             | Kind::GitStatusDraft => crate::Filters::is_git_status(self),
             _ => false,
         }
+    }
+
+    fn applied_commits(&self) -> Vec<String> {
+        let mut commits: Vec<String> = self
+            .tags
+            .iter()
+            .filter_map(|tag| match Nip34Tag::parse(tag.iter()) {
+                Ok(Nip34Tag::MergeCommit(commit)) => Some(commit.to_string()),
+                _ => None,
+            })
+            .collect();
+
+        commits.extend(
+            self.tags
+                .iter()
+                .filter_map(|tag| match Nip34Tag::parse(tag.iter()) {
+                    Ok(Nip34Tag::AppliedAsCommits(applied)) => {
+                        Some(applied.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                })
+                .flatten(),
+        );
+
+        commits
     }
 }

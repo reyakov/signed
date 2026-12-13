@@ -6,6 +6,8 @@ use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, PathPromptOptions,
     Render, SharedString, Styled as _, Task, Window, div, px,
 };
+use nostr::prelude::Event;
+use signed_core::RepoStatus;
 use signed_git::Repo;
 use signed_state::{CheckoutsStore, PatchSource, RepoStore};
 use ui::alert::{Alert, AlertSeverity, AlertStyle};
@@ -16,6 +18,7 @@ use ui::field::Field;
 use ui::icons::{Icon, IconRole};
 use ui::layout::root::RootContext as _;
 use ui::select::{Select, SelectOption};
+use ui::switch::Switch;
 use ui::theme::ActiveTheme as _;
 use ui::toast::Toast;
 use ui::tooltip::Tooltip;
@@ -28,6 +31,9 @@ pub struct ApplyPatchDialog {
     handle: DialogHandle,
     store: Entity<RepoStore>,
     source: PatchSource,
+    pull_request: Event,
+    /// Whether to publish the Applied status; `None` when the user may not set this pull request's status.
+    mark_applied: Option<bool>,
     commit_count: usize,
     checkouts: Vec<PathBuf>,
     checkout_options: Vec<SelectOption<PathBuf>>,
@@ -49,6 +55,7 @@ pub struct ApplyPatchDialog {
 impl ApplyPatchDialog {
     pub fn new(
         store: Entity<RepoStore>,
+        pull_request: Event,
         source: PatchSource,
         commit_count: usize,
         window: &mut Window,
@@ -86,10 +93,17 @@ impl ApplyPatchDialog {
                 });
             }
 
+            let mark_applied = store
+                .read(cx)
+                .can_set_status(&pull_request, cx)
+                .then_some(true);
+
             Self {
                 handle: DialogHandle::new(true),
                 store,
                 source,
+                pull_request,
+                mark_applied,
                 commit_count,
                 checkouts,
                 checkout_options,
@@ -258,6 +272,8 @@ impl ApplyPatchDialog {
 
         let branch = self.selected_branch.as_ref().map(ToString::to_string);
         let source = self.source.clone();
+        let mark_applied = (self.mark_applied == Some(true)).then(|| self.pull_request.clone());
+        let store = self.store.clone();
 
         self.busy = true;
         self.error = None;
@@ -266,38 +282,63 @@ impl ApplyPatchDialog {
         let task = self.store.update(cx, |store, cx| {
             store.apply_patch(checkout, branch, source, cx)
         });
+
         let close = self.handle.clone();
         let window_handle = window.window_handle();
 
-        self.apply_task = Some(cx.spawn(async move |this, cx| match task.await {
-            Ok(applied) => {
-                let count = applied.commits.len();
-                let noun = if count == 1 { "commit" } else { "commits" };
-                let target = applied.branch.as_deref().unwrap_or("HEAD");
-                let tip = applied
-                    .commits
-                    .last()
-                    .map(|commit| commit.short_id())
-                    .unwrap_or_default();
-                let message = if tip.is_empty() {
-                    format!("Applied {count} {noun} to {target}")
-                } else {
-                    format!("Applied {count} {noun} to {target} ({tip})")
-                };
+        self.apply_task = Some(cx.spawn(async move |this, cx| {
+            let applied = match task.await {
+                Ok(applied) => applied,
+                Err(error) => {
+                    log_dropped(this.update(cx, |this, cx| {
+                        this.busy = false;
+                        this.error = Some(format!("{error:#}").into());
+                        cx.notify();
+                    }));
+                    return;
+                }
+            };
 
-                cx.update_window(window_handle, |_, _, cx| {
-                    close.close(cx);
-                    cx.toast(Toast::new(message).icon(IconRole::Check));
-                })
-                .log_err();
+            let count = applied.commits.len();
+            let noun = if count == 1 { "commit" } else { "commits" };
+            let target = applied.branch.as_deref().unwrap_or("HEAD");
+
+            let tip = applied
+                .commits
+                .last()
+                .map(|commit| commit.short_id())
+                .unwrap_or_default();
+
+            let mut message = if tip.is_empty() {
+                format!("Applied {count} {noun} to {target}")
+            } else {
+                format!("Applied {count} {noun} to {target} ({tip})")
+            };
+            let mut icon = IconRole::Check;
+
+            if let Some(root) = mark_applied {
+                let published = cx.update(|cx| {
+                    store.update(cx, |store, cx| {
+                        store.set_status(&root, RepoStatus::Applied, &applied.commits, cx)
+                    })
+                });
+
+                match published.await {
+                    Ok(()) => message.push_str(" · pull request marked as applied"),
+                    Err(error) => {
+                        message = format!(
+                            "{message}, but the applied status could not be published: {error:#}"
+                        );
+                        icon = IconRole::Warning;
+                    }
+                }
             }
-            Err(error) => {
-                log_dropped(this.update(cx, |this, cx| {
-                    this.busy = false;
-                    this.error = Some(format!("{error:#}").into());
-                    cx.notify();
-                }));
-            }
+
+            cx.update_window(window_handle, |_, _, cx| {
+                close.close(cx);
+                cx.toast(Toast::new(message).icon(icon));
+            })
+            .log_err();
         }));
     }
 
@@ -348,6 +389,7 @@ impl Render for ApplyPatchDialog {
         let inspecting = self.inspecting;
         let checkout_valid = self.checkout_valid;
         let busy = self.busy;
+        let mark_applied = self.mark_applied;
         let error = self.error.clone();
         let has_selected_checkout = selected_checkout.is_some();
 
@@ -465,6 +507,28 @@ impl Render for ApplyPatchDialog {
                                         };
                                         muted_box(label.into(), cx).into_any_element()
                                     }),
+                            )
+                        })
+                        .when_some(mark_applied, |el, checked| {
+                            el.child(
+                                Field::new("apply-status", "Status").child(
+                                    Switch::new("apply-mark-applied")
+                                        .label("Mark pull request as applied")
+                                        .checked(checked)
+                                        .disabled(busy)
+                                        .on_change({
+                                            let this = this.clone();
+                                            move |next, _window, cx| {
+                                                log_dropped(this.update(cx, |this, cx| {
+                                                    if this.busy {
+                                                        return;
+                                                    }
+                                                    this.mark_applied = Some(next);
+                                                    cx.notify();
+                                                }));
+                                            }
+                                        }),
+                                ),
                             )
                         })
                         .when_some(worktree_warning.clone(), |el, warning| {

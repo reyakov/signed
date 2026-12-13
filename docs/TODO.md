@@ -16,7 +16,7 @@
 ## Maintainer workflow
 
 - [ ] Add close issue / close PR / mark applied-merged actions, `RepoStore::set_status` exists but is only called for drafts.
-- [ ] Carry `applied-as-commits` / `merge-commit` tags on status events (nak publishes these).
+- [x] Carry `applied-as-commits` / `merge-commit` tags on status events (nak publishes these).
 - [x] Wire up `Repo::apply_patch` (`git am`) so patches can be applied in-app.
 
 ## Repository management
@@ -41,7 +41,7 @@
 
 ## Ecosystem
 
-- [ ] Private repository support (GRASP-08, encrypted private relay lists).
+- [x] Private repository support (GRASP-08, encrypted private relay lists).
 - [x] Git remote helper so plain `git clone/push` with `nostr://` urls works outside the app.
 
 ## Minor

@@ -451,8 +451,25 @@ impl PullRequestDetailView {
             return;
         };
 
-        let dialog =
-            ApplyPatchDialog::new(self.store.clone(), source, self.commits.len(), window, cx);
+        let Some(pull_request) = self
+            .store
+            .read(cx)
+            .pull_requests
+            .iter()
+            .find(|pr| pr.id == self.pr_id && pr.kind == Kind::GitPullRequest)
+            .cloned()
+        else {
+            return;
+        };
+
+        let dialog = ApplyPatchDialog::new(
+            self.store.clone(),
+            pull_request,
+            source,
+            self.commits.len(),
+            window,
+            cx,
+        );
         cx.open_dialog(dialog);
     }
 
@@ -610,7 +627,7 @@ impl PullRequestDetailView {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, status, branch, author, created_at, target_branch) = {
+        let (title, status, branch, author, created_at, target_branch, applied_commits) = {
             let store = self.store.read(cx);
             let Some(root) = store
                 .pull_requests
@@ -626,6 +643,7 @@ impl PullRequestDetailView {
                 root.pubkey,
                 root.created_at,
                 store.head.clone(),
+                store.applied_commits_of(root).to_vec(),
             )
         };
 
@@ -659,6 +677,21 @@ impl PullRequestDetailView {
                     .gap_2()
                     .text_sm()
                     .child(status_badge(status))
+                    .when_some(applied_commits.first(), |this, commit| {
+                        let short = commit.short_id();
+                        let label = match applied_commits.len() {
+                            1 => short,
+                            count => SharedString::from(format!("{short} +{}", count - 1)),
+                        };
+
+                        this.child(
+                            Badge::new("applied-commit", label)
+                                .icon(Icon::named(IconRole::GitCommit))
+                                .variant(BadgeVariant::Outline)
+                                .tooltip(Tooltip::text(applied_commits.join(", ")))
+                                .small(),
+                        )
+                    })
                     .child(div().text_color(muted).child("opened by"))
                     .child(
                         h_flex()
