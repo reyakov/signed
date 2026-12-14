@@ -19,6 +19,7 @@ use ui::theme::ActiveTheme as _;
 use ui::tooltip::Tooltip;
 
 use super::grasp_servers::{GraspServersState, grasp_servers_field, load_user_grasp_servers};
+use super::maintainers::MaintainersState;
 use crate::app::AppRoot;
 use crate::shared::log_dropped;
 
@@ -36,6 +37,7 @@ pub struct CreateRepoDialog {
     busy: bool,
     error: Option<SharedString>,
     grasp_state: Entity<GraspServersState>,
+    maintainers_state: Entity<MaintainersState>,
     /// Held so the grasp-server load is cancelled when the dialog drops.
     task: Option<Task<()>>,
     /// Holds the folder prompt so it is cancelled when the dialog drops.
@@ -70,6 +72,7 @@ impl CreateRepoDialog {
         let private_relays = Backend::global(cx).read(cx).private_git_relays().to_vec();
         let grasp_state =
             cx.new(|_| GraspServersState::new_default(&grasp_settings, private_relays));
+        let maintainers_state = MaintainersState::new(window, cx);
 
         cx.new(|cx| {
             cx.defer_in(window, move |this: &mut Self, window, cx| {
@@ -90,6 +93,7 @@ impl CreateRepoDialog {
                 busy: false,
                 error: None,
                 grasp_state,
+                maintainers_state,
                 task: None,
                 folder_task: None,
             }
@@ -143,15 +147,30 @@ impl CreateRepoDialog {
                 return;
             }
         };
+
         let hashtags = AnnouncementOptions::parse_hashtags(self.hashtags_input.read(cx).value());
         let upstream = {
             let value = self.upstream_input.read(cx).value().trim().to_owned();
             (!value.is_empty()).then_some(value)
         };
+
+        let maintainers = match self
+            .maintainers_state
+            .update(cx, |state, cx| state.resolve_for_submit(window, cx))
+        {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+
         let options = AnnouncementOptions {
             web,
             hashtags,
             upstream,
+            maintainers,
         };
 
         self.busy = true;
@@ -209,13 +228,15 @@ impl Render for CreateRepoDialog {
         let error = self.error.clone();
 
         let grasp_state = self.grasp_state.clone();
+        let maintainers_state = self.maintainers_state.clone();
         let this = cx.weak_entity();
 
         Dialog::new("create-repo-dialog")
             .handle(self.handle.clone())
             .close_on_escape(!busy)
             .close_on_backdrop(!busy)
-            .min_width(px(520.))
+            .width(px(520.))
+            .height(px(560.))
             .title("Create Repository")
             .content({
                 let this = this.clone();
@@ -283,6 +304,12 @@ impl Render for CreateRepoDialog {
                                         .placeholder("naddr1... or https://..."),
                                 ),
                         )
+                        .child(MaintainersState::field(
+                            &maintainers_state,
+                            "repo",
+                            busy,
+                            cx,
+                        ))
                         .child(
                             Field::new("repo-private", "Visibility").child(
                                 Switch::new("repo-private-switch")

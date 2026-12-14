@@ -469,6 +469,7 @@ fn announcement_options_round_trip_web_hashtags_and_naddr_upstream() {
             String::new(),
         ],
         upstream: Some(naddr),
+        maintainers: Vec::new(),
     };
 
     let builder = GitRepositoryAnnouncement {
@@ -479,7 +480,7 @@ fn announcement_options_round_trip_web_hashtags_and_naddr_upstream() {
         clone: Vec::new(),
         relays: Vec::new(),
         euc: None,
-        maintainers: Vec::new(),
+        maintainers: options.normalized_maintainers(),
     }
     .into_event_builder();
 
@@ -500,11 +501,104 @@ fn announcement_options_round_trip_web_hashtags_and_naddr_upstream() {
         vec!["u", &upstream_addr.to_string(), relay.as_str()]
     );
 
+    assert!(
+        !event.tags.iter().any(|tag| tag.kind() == "maintainers"),
+        "empty maintainers should omit the maintainers tag"
+    );
+
     let announcement = Announcement::from_event(&event).expect("parses");
     assert_eq!(announcement.web, vec![web_one, web_two]);
     assert_eq!(announcement.hashtags, vec!["rust", "Nostr"]);
     let upstream = announcement.upstream.expect("upstream parsed");
     assert_eq!(upstream.addr, Some(upstream_addr));
+}
+
+#[test]
+fn announcement_options_round_trip_maintainers() {
+    let maintainer_one = PublicKey::from_hex(MAINTAINER_HEX).expect("valid pubkey");
+    let maintainer_two = Keys::generate().public_key();
+    let owner = keys().public_key();
+
+    let options = AnnouncementOptions {
+        maintainers: vec![maintainer_one, maintainer_two, maintainer_one],
+        ..Default::default()
+    };
+
+    let builder = GitRepositoryAnnouncement {
+        id: "team-repo".to_owned(),
+        name: Some("Team Repo".to_owned()),
+        description: None,
+        web: options.normalized_web(),
+        clone: Vec::new(),
+        relays: Vec::new(),
+        euc: None,
+        maintainers: options.normalized_maintainers(),
+    }
+    .into_event_builder();
+
+    let event = options
+        .apply_tags(builder)
+        .finalize(&keys())
+        .expect("signed event");
+
+    let maintainer_tags: Vec<Vec<&str>> = event
+        .tags
+        .iter()
+        .filter(|tag| tag.kind() == "maintainers")
+        .map(|tag| tag.iter().collect())
+        .collect();
+    let one_hex = maintainer_one.to_hex();
+    let two_hex = maintainer_two.to_hex();
+    assert_eq!(
+        maintainer_tags,
+        vec![vec!["maintainers", one_hex.as_str(), two_hex.as_str()]]
+    );
+
+    let announcement = Announcement::from_event(&event).expect("parses");
+    assert_eq!(
+        announcement.maintainers,
+        vec![maintainer_one, maintainer_two]
+    );
+    assert!(announcement.can_push(&owner));
+    assert!(announcement.can_push(&maintainer_one));
+    assert!(announcement.can_push(&maintainer_two));
+    assert_eq!(
+        announcement.push_authors(),
+        vec![owner, maintainer_one, maintainer_two]
+    );
+    assert_eq!(
+        announcement.effective_maintainers(),
+        vec![maintainer_one, maintainer_two, owner]
+    );
+
+    let owner_options = AnnouncementOptions {
+        maintainers: vec![owner, maintainer_one],
+        ..Default::default()
+    };
+    let owner_event = GitRepositoryAnnouncement {
+        id: "team-repo".to_owned(),
+        name: None,
+        description: None,
+        web: Vec::new(),
+        clone: Vec::new(),
+        relays: Vec::new(),
+        euc: None,
+        maintainers: owner_options.normalized_maintainers(),
+    }
+    .into_event_builder()
+    .finalize(&keys())
+    .expect("signed event");
+
+    let owner_announcement = Announcement::from_event(&owner_event).expect("parses");
+    assert_eq!(owner_announcement.maintainers, vec![owner, maintainer_one]);
+    assert_eq!(
+        owner_announcement.push_authors(),
+        vec![owner, maintainer_one]
+    );
+    assert_eq!(
+        owner_announcement.effective_maintainers(),
+        vec![owner, maintainer_one]
+    );
 }
 
 #[test]
@@ -628,5 +722,48 @@ fn parse_hashtags_splits_strips_and_deduplicates() {
     assert_eq!(
         AnnouncementOptions::parse_hashtags("#rust, nostr  ##rust, #, , #Git"),
         vec!["rust", "nostr", "Git"]
+    );
+}
+
+#[test]
+fn parse_maintainers_parses_formats_deduplicates_and_rejects_invalid() {
+    let key_one = PublicKey::from_hex(MAINTAINER_HEX).expect("valid pubkey");
+    let key_two = Keys::generate().public_key();
+    let key_three = Keys::generate().public_key();
+
+    let npub_one = key_one.to_bech32().expect("valid npub");
+    let nprofile_two = Nip19Profile::new(
+        key_two,
+        [RelayUrl::parse("wss://relay.example.com").expect("valid relay")],
+    )
+    .to_bech32()
+    .expect("valid nprofile");
+    let nostr_npub_one = format!("nostr:{npub_one}");
+    let nostr_nprofile_two = format!("nostr:{nprofile_two}");
+    let hex_three = key_three.to_hex();
+
+    let input =
+        format!("{npub_one}, {nprofile_two}\n{nostr_npub_one} {hex_three}, {nostr_nprofile_two}  ");
+    let parsed = AnnouncementOptions::parse_maintainers(&input).expect("valid maintainers");
+    assert_eq!(parsed, vec![key_one, key_two, key_three]);
+
+    assert_eq!(
+        AnnouncementOptions::parse_maintainers("  , \n ").expect("empty ok"),
+        Vec::<PublicKey>::new()
+    );
+
+    let invalid = AnnouncementOptions::parse_maintainers(&format!("{npub_one}, not-a-key"))
+        .expect_err("malformed key rejected");
+    assert!(
+        invalid.contains("not-a-key"),
+        "expected error to name invalid key, got: {invalid}"
+    );
+
+    let nsec = keys().secret_key().to_bech32().expect("valid nsec");
+    let secret_rejected =
+        AnnouncementOptions::parse_maintainers(&nsec).expect_err("secret key rejected");
+    assert!(
+        secret_rejected.contains(&nsec),
+        "expected error to name nsec, got: {secret_rejected}"
     );
 }

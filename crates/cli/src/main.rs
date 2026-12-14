@@ -71,6 +71,9 @@ struct PublishArgs {
     /// Upstream repository address (`naddr1...`, `nostr:naddr1...`, `30617:<pubkey>:<id>`) or URL for fork announcements.
     #[arg(long, value_name = "UPSTREAM")]
     upstream: Option<String>,
+    /// Maintainer public key (`npub1...`, `nprofile1...`, `nostr:...`, or hex); repeatable.
+    #[arg(long = "maintainer", value_name = "PUBKEY")]
+    maintainers: Vec<String>,
     /// Publish as a GRASP-08 private repository.
     #[arg(long)]
     private: bool,
@@ -304,10 +307,20 @@ async fn publish(args: PublishArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         })
         .collect::<anyhow::Result<Vec<_>>>()?;
 
+    let maintainers = args
+        .maintainers
+        .iter()
+        .map(|key| {
+            PublicKey::parse(key.trim())
+                .with_context(|| format!("`{key}` is not a valid public key"))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
     let options = AnnouncementOptions {
         web,
         hashtags: args.tags,
         upstream: args.upstream,
+        maintainers,
     };
 
     let path = args.path.unwrap_or_else(|| PathBuf::from("."));

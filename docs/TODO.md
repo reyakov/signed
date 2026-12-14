@@ -21,7 +21,7 @@
 
 ## Repository management
 
-- [ ] Set `maintainers` when announcing a new repo, multi-maintainer repos cannot be created today and maintainer support is read-only.
+- [x] Set `maintainers` when announcing a new repo, multi-maintainer repos cannot be created today and maintainer support is read-only.
 - [x] Re-publish announcements to relays that missed the latest version (nak `git sync` reconciles this).
 - [x] Support creating fork announcements (upstream `u` tag), currently parse-only.
 - [x] Publish `web` urls and hashtags; currently parse-only.

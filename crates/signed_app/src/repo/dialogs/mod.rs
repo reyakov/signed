@@ -5,6 +5,8 @@ pub mod grasp_servers;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod init;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod maintainers;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod reset;
 
 #[cfg(not(target_arch = "wasm32"))]

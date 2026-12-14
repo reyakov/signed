@@ -21,6 +21,7 @@ use ui::switch::Switch;
 use ui::theme::ActiveTheme as _;
 
 use super::grasp_servers::{GraspServersState, grasp_servers_field, load_user_grasp_servers};
+use super::maintainers::MaintainersState;
 use crate::repo::RepoDetailView;
 use crate::shared::log_dropped;
 
@@ -36,6 +37,7 @@ pub struct InitRepoDialog {
     busy: bool,
     error: Option<SharedString>,
     grasp_state: Entity<GraspServersState>,
+    maintainers_state: Entity<MaintainersState>,
     branches: Vec<SharedString>,
     /// `Select` options for `branches`, rebuilt when they load.
     branch_options: Vec<SelectOption<SharedString>>,
@@ -78,6 +80,7 @@ impl InitRepoDialog {
         let hashtags_input = InputState::new(cx);
         let upstream_input = InputState::new(cx);
         let relay_input = InputState::new(cx);
+        let maintainers_state = MaintainersState::new(window, cx);
 
         cx.new(|cx| {
             cx.defer_in(window, move |this: &mut Self, window, cx| {
@@ -99,6 +102,7 @@ impl InitRepoDialog {
                 busy: false,
                 error: None,
                 grasp_state,
+                maintainers_state,
                 branches: Vec::new(),
                 branch_options: Vec::new(),
                 folder_label: SharedString::from(local_path_label),
@@ -117,6 +121,7 @@ impl InitRepoDialog {
 
         let name = self.name_input.read(cx).value().trim().to_owned();
         let description = self.desc_input.read(cx).value().trim().to_owned();
+
         let (private, servers) = {
             let state = self.grasp_state.read(cx);
             (state.private, state.active_servers().to_vec())
@@ -162,15 +167,30 @@ impl InitRepoDialog {
                 return;
             }
         };
+
         let hashtags = AnnouncementOptions::parse_hashtags(self.hashtags_input.read(cx).value());
         let upstream = {
             let value = self.upstream_input.read(cx).value().trim().to_owned();
             (!value.is_empty()).then_some(value)
         };
+
+        let maintainers = match self
+            .maintainers_state
+            .update(cx, |state, cx| state.resolve_for_submit(window, cx))
+        {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
+
         let options = AnnouncementOptions {
             web,
             hashtags,
             upstream,
+            maintainers,
         };
 
         self.busy = true;
@@ -265,6 +285,7 @@ impl Render for InitRepoDialog {
         let relay_input = self.relay_input.clone();
         let error = self.error.clone();
         let grasp_state = self.grasp_state.clone();
+        let maintainers_state = self.maintainers_state.clone();
         let folder = self.folder_label.clone();
         let branch_options = self.branch_options.clone();
         let selected_branch = self.selected_branch.clone();
@@ -276,7 +297,8 @@ impl Render for InitRepoDialog {
             .handle(self.handle.clone())
             .close_on_escape(!busy)
             .close_on_backdrop(!busy)
-            .min_width(px(520.))
+            .width(px(520.))
+            .height(px(560.))
             .title("Initialize repository")
             .content(move |_, cx| {
                 v_flex()
@@ -348,6 +370,12 @@ impl Render for InitRepoDialog {
                                     .placeholder("naddr1... or https://..."),
                             ),
                     )
+                    .child(MaintainersState::field(
+                        &maintainers_state,
+                        "init",
+                        busy,
+                        cx,
+                    ))
                     .child(
                         Field::new("init-private", "Visibility").child(
                             Switch::new("init-private-switch")

@@ -984,7 +984,7 @@ impl Backend {
             clone: clone_urls,
             relays: servers,
             euc,
-            maintainers: Vec::new(),
+            maintainers: options.normalized_maintainers(),
         }
         .into_event_builder();
 

@@ -12,6 +12,7 @@ pub struct AnnouncementOptions {
     pub web: Vec<Url>,
     pub hashtags: Vec<String>,
     pub upstream: Option<String>,
+    pub maintainers: Vec<PublicKey>,
 }
 
 impl AnnouncementOptions {
@@ -22,6 +23,16 @@ impl AnnouncementOptions {
             .iter()
             .filter(|url| seen.insert(*url))
             .cloned()
+            .collect()
+    }
+
+    /// Returns deduplicated maintainer public keys preserving insertion order.
+    pub fn normalized_maintainers(&self) -> Vec<PublicKey> {
+        let mut seen = HashSet::with_capacity(self.maintainers.len());
+        self.maintainers
+            .iter()
+            .copied()
+            .filter(|key| seen.insert(*key))
             .collect()
     }
 
@@ -76,6 +87,26 @@ impl AnnouncementOptions {
             .filter(|tag| !tag.is_empty() && seen.insert(*tag))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Parses comma- or whitespace-separated public keys, deduplicating in order.
+    pub fn parse_maintainers(input: &str) -> Result<Vec<PublicKey>, String> {
+        let mut keys = Vec::new();
+        let mut seen = HashSet::new();
+
+        for token in input
+            .split(|character: char| character == ',' || character.is_whitespace())
+            .filter(|token| !token.is_empty())
+        {
+            let key = PublicKey::parse(token)
+                .map_err(|_| format!("`{token}` is not a valid public key"))?;
+
+            if seen.insert(key) {
+                keys.push(key);
+            }
+        }
+
+        Ok(keys)
     }
 }
 
