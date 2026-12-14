@@ -21,7 +21,8 @@ pub use backend::{
     BackendEvent,
 };
 pub use bootstrap::{
-    subscribe_relays_eose, sync_bootstrap_only, user_grasp_list_servers, user_private_git_relays,
+    normalize_relay_list, subscribe_relays_eose, sync_bootstrap_only, user_grasp_list_event,
+    user_grasp_list_servers, user_private_git_relays, user_relay_list,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use checkouts::CheckoutsStore;
@@ -29,7 +30,7 @@ use gpui::{App, AppContext, AsyncApp, Task};
 pub use inbox::Inbox;
 #[cfg(not(target_arch = "wasm32"))]
 pub use local_repos::{LocalReposStore, ResolvedLocalRepo};
-pub use nostr_sdk::prelude::Timestamp;
+pub use nostr_sdk::prelude::{RelayCapabilities, RelayStatus, Timestamp};
 #[cfg(not(target_arch = "wasm32"))]
 pub use push::grasp_clone_url;
 pub use push::{GraspServer, NonFastForwardError, PushOutcome, stage_state_event};

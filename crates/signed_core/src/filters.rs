@@ -85,6 +85,10 @@ impl Filters {
             .author(public_key)
     }
 
+    pub fn relay_list(public_key: PublicKey) -> Filter {
+        Filter::new().kind(Kind::RelayList).author(public_key)
+    }
+
     pub fn private_git_relay_list(public_key: PublicKey) -> Filter {
         Filter::new()
             .kind(KIND_PRIVATE_GIT_RELAY_LIST)
@@ -94,6 +98,7 @@ impl Filters {
     /// Replaceable events, so the latest of each kind is all we need.
     pub fn user_metadata(public_key: PublicKey) -> Vec<Filter> {
         vec![
+            Self::relay_list(public_key).limit(1),
             Self::grasp_list(public_key).limit(1),
             Self::private_git_relay_list(public_key).limit(1),
             // NIP-51: code (people who produce NIP-34 events) follow list

@@ -265,7 +265,8 @@ fn parse_labels_normalizes_and_deduplicates() {
 #[test]
 fn pull_request_labels_round_trip_and_patch_skips_markers() {
     let keys = keys();
-    let repo_addr = Coordinate::new(Kind::GitRepoAnnouncement, keys.public_key()).identifier("demo");
+    let repo_addr =
+        Coordinate::new(Kind::GitRepoAnnouncement, keys.public_key()).identifier("demo");
     let commit = Sha1Hash::from_hex(COMMIT_HEX).expect("valid commit hash");
 
     let with_labels = GitPullRequest {

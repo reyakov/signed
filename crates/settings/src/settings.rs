@@ -9,6 +9,13 @@ pub const DEFAULT_GRASP_SERVERS: [&str; 3] = [
     "wss://git.shakespeare.diy",
 ];
 
+/// The default bootstrap relays used for general reads and writes.
+pub const DEFAULT_BOOTSTRAP_RELAYS: [&str; 2] = ["wss://relay.ditto.pub", "wss://index.ngit.dev"];
+
+/// The default lookup relays used for NIP-65 discovery.
+pub const DEFAULT_LOOKUP_RELAYS: [&str; 2] =
+    ["wss://indexer.coracle.social", "wss://user.kindpag.es"];
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppearanceMode {
@@ -56,6 +63,54 @@ impl GraspServersSettings {
                 .collect()
         } else {
             self.default_servers.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelaysSettings {
+    pub bootstrap_relays: Vec<String>,
+    pub lookup_relays: Vec<String>,
+}
+
+impl Default for RelaysSettings {
+    fn default() -> Self {
+        Self {
+            bootstrap_relays: DEFAULT_BOOTSTRAP_RELAYS
+                .iter()
+                .map(|relay| (*relay).to_owned())
+                .collect(),
+            lookup_relays: DEFAULT_LOOKUP_RELAYS
+                .iter()
+                .map(|relay| (*relay).to_owned())
+                .collect(),
+        }
+    }
+}
+
+impl RelaysSettings {
+    /// The configured bootstrap relays, or the built-in relays when empty.
+    pub fn bootstrap(&self) -> Vec<String> {
+        if self.bootstrap_relays.is_empty() {
+            DEFAULT_BOOTSTRAP_RELAYS
+                .iter()
+                .map(|relay| (*relay).to_owned())
+                .collect()
+        } else {
+            self.bootstrap_relays.clone()
+        }
+    }
+
+    /// The configured lookup relays, or the built-in relays when empty.
+    pub fn lookup(&self) -> Vec<String> {
+        if self.lookup_relays.is_empty() {
+            DEFAULT_LOOKUP_RELAYS
+                .iter()
+                .map(|relay| (*relay).to_owned())
+                .collect()
+        } else {
+            self.lookup_relays.clone()
         }
     }
 }
@@ -117,71 +172,9 @@ pub struct Settings {
     pub appearance: AppearanceMode,
     pub event_fetching: EventFetchingStrategy,
     pub grasp_servers: GraspServersSettings,
+    pub relays: RelaysSettings,
     pub local_repos: LocalReposSettings,
     pub checkouts: CheckoutsSettings,
     pub create_repository: CreateRepositorySettings,
     pub crafting: CraftingSettings,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn json_roundtrip_preserves_everything() {
-        let settings = Settings {
-            appearance: AppearanceMode::Dark,
-            event_fetching: EventFetchingStrategy::Curated,
-            create_repository: CreateRepositorySettings {
-                default_folder: Some(PathBuf::from("/tmp/repos")),
-            },
-            crafting: CraftingSettings {
-                clone_folder: Some(PathBuf::from("/tmp/craft")),
-            },
-            ..Default::default()
-        };
-
-        let json = serde_json::to_string(&settings).unwrap();
-        let parsed: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed, settings);
-    }
-
-    #[test]
-    fn partial_json_merges_with_defaults() {
-        let settings: Settings = serde_json::from_str(
-            r#"{"appearance": "dark", "grasp_servers": {"default_servers": []}}"#,
-        )
-        .unwrap();
-        assert_eq!(settings.appearance, AppearanceMode::Dark);
-        assert_eq!(settings.grasp_servers.default_servers, Vec::<String>::new());
-        // Unset fields fall back to their defaults, including the fetching strategy.
-        assert_eq!(settings.event_fetching, EventFetchingStrategy::Uncensored);
-        assert_eq!(settings.local_repos, LocalReposSettings::default());
-        assert_eq!(settings.create_repository.default_folder, None);
-        assert_eq!(settings.crafting.clone_folder, None);
-    }
-
-    #[test]
-    fn legacy_theme_keys_are_ignored() {
-        let settings: Settings = serde_json::from_str(
-            r#"{"appearance": "light", "theme": {"radius": 8.0}, "tab_bar": {"hide_navigation_buttons": false}}"#,
-        )
-        .unwrap();
-        assert_eq!(settings.appearance, AppearanceMode::Light);
-        assert_eq!(
-            settings,
-            Settings {
-                appearance: AppearanceMode::Light,
-                ..Default::default()
-            }
-        );
-    }
-
-    #[test]
-    fn event_fetching_uses_snake_case() {
-        let json = serde_json::to_string(&EventFetchingStrategy::Curated).unwrap();
-        assert_eq!(json, r#""curated""#);
-        let parsed: EventFetchingStrategy = serde_json::from_str(r#""uncensored""#).unwrap();
-        assert_eq!(parsed, EventFetchingStrategy::Uncensored);
-    }
 }

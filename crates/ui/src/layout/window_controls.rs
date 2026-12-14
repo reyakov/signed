@@ -4,8 +4,6 @@
 //! tab or button press never moves it; macOS draws its traffic lights in the
 //! shell's reserved pad and needs no controls of ours.
 
-/// macOS traffic-lights zone: the pad a leading titlebar strip reserves.
-pub use crate::theme::TRAFFIC_LIGHT_PAD;
 #[cfg(target_os = "linux")]
 use gpui::Decorations;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -29,6 +27,8 @@ use crate::icons::{Icon, IconRole};
 use crate::theme::ActiveTheme as _;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::theme::OVERLAY_ICON_SIZE;
+/// macOS traffic-lights zone: the pad a leading titlebar strip reserves.
+pub use crate::theme::TRAFFIC_LIGHT_PAD;
 #[cfg(target_os = "windows")]
 use crate::theme::{
     WINDOWS_CAPTION_WIDTH as CAPTION_WIDTH, WINDOWS_CLOSE_FOREGROUND, WINDOWS_CLOSE_HOVER,

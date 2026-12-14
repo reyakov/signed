@@ -6,6 +6,7 @@ mod inbox;
 mod issues;
 mod profile;
 mod pull_requests;
+mod relays;
 mod repo;
 mod settings;
 mod shared;

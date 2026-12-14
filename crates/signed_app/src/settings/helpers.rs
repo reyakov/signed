@@ -5,17 +5,16 @@ use std::path::{Path, PathBuf};
 
 #[cfg(not(target_arch = "wasm32"))]
 use anyhow::Context as _;
-use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    App, ElementId, Entity, IntoElement, ParentElement as _, SharedString, Styled as _, WeakEntity,
-    Window, div, px,
-};
+use gpui::{App, IntoElement, ParentElement as _, SharedString, Styled as _, div, px};
 #[cfg(not(target_arch = "wasm32"))]
-use gpui::{AppContext as _, PathPromptOptions};
+use gpui::{AppContext as _, ElementId, Entity, PathPromptOptions, WeakEntity, Window};
 use settings::{AppearanceMode, EventFetchingStrategy, SettingsStore};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::button::{Button, ButtonVariant};
 use ui::common::{StyledExt as _, h_flex, v_flex};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::icons::{Icon, IconRole};
+#[cfg(not(target_arch = "wasm32"))]
 use ui::input::{Input, InputState};
 #[cfg(not(target_arch = "wasm32"))]
 use ui::layout::root::RootContext as _;
@@ -23,12 +22,12 @@ use ui::select::{Select, SelectOption};
 use ui::theme::ActiveTheme as _;
 #[cfg(not(target_arch = "wasm32"))]
 use ui::toast::Toast;
+#[cfg(not(target_arch = "wasm32"))]
 use ui::tooltip::Tooltip;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::settings::PathRow;
-use crate::settings::{ServerRow, SettingsDialog};
-use crate::shared::labels::ServerInputExt as _;
+use crate::settings::{PathRow, SettingsDialog};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::shared::log_dropped;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,6 +61,7 @@ pub fn setting_row(
         .child(div().w(px(200.)).flex_shrink_0().child(control))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A full-width settings block with title and subtitle in one header.
 pub fn setting_block(
     cx: &App,
@@ -131,6 +131,7 @@ pub fn event_fetching_select(cx: &App) -> impl IntoElement {
         })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// One editable value: a muted row with a trailing remove button.
 fn editor_value_row(
     id: ElementId,
@@ -162,122 +163,6 @@ fn editor_value_row(
                     on_remove(cx);
                 }),
         )
-}
-
-pub fn grasp_servers_editor(
-    input: &Entity<InputState>,
-    servers: &[ServerRow],
-    cx: &App,
-) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .children(servers.iter().map(|server| {
-            let url = server.url.clone();
-
-            editor_value_row(
-                server.id.clone(),
-                server.host.clone(),
-                false,
-                move |cx| {
-                    let store = SettingsStore::global(cx);
-                    store.update(cx, |store, cx| {
-                        store.edit(
-                            |settings| {
-                                settings
-                                    .grasp_servers
-                                    .default_servers
-                                    .retain(|known| known != &url);
-                            },
-                            cx,
-                        );
-                    });
-                },
-                cx,
-            )
-        }))
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new("settings-grasp-input", input.clone())),
-                )
-                .child(
-                    Button::new("settings-add-server")
-                        .icon(Icon::named(IconRole::Plus))
-                        .variant(ButtonVariant::Ghost)
-                        .tooltip(Tooltip::text("Add grasp server"))
-                        .on_click({
-                            let input = input.clone();
-                            move |_, window, cx| {
-                                add_server(&input, window, cx);
-                            }
-                        }),
-                ),
-        )
-}
-
-pub fn private_relays_editor(
-    this: &WeakEntity<SettingsDialog>,
-    input: &Entity<InputState>,
-    relays: &[ServerRow],
-    busy: bool,
-    error: Option<SharedString>,
-    cx: &App,
-) -> impl IntoElement {
-    v_flex()
-        .gap_2()
-        .children(relays.iter().map(|relay| {
-            let url = relay.url.clone();
-            let this = this.clone();
-
-            editor_value_row(
-                relay.id.clone(),
-                relay.host.clone(),
-                busy,
-                move |cx| {
-                    log_dropped(this.update(cx, |dialog, cx| {
-                        dialog.remove_private_relay(url.clone(), cx);
-                    }));
-                },
-                cx,
-            )
-        }))
-        .child(
-            h_flex()
-                .gap_1()
-                .child(
-                    div().flex_1().child(
-                        Input::new("settings-private-relay-input", input.clone())
-                            .placeholder("wss://private-grasp.example"),
-                    ),
-                )
-                .child(
-                    Button::new("settings-add-private-relay")
-                        .icon(Icon::named(IconRole::Plus))
-                        .variant(ButtonVariant::Ghost)
-                        .loading(busy)
-                        .disabled(busy)
-                        .tooltip(Tooltip::text("Add private Git relay"))
-                        .on_click({
-                            let this = this.clone();
-                            move |_, window, cx| {
-                                log_dropped(this.update(cx, |dialog, cx| {
-                                    dialog.add_private_relay(window, cx);
-                                }));
-                            }
-                        }),
-                ),
-        )
-        .when_some(error, |container, error| {
-            container.child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().ramps.destructive.base)
-                    .child(error),
-            )
-        })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -375,34 +260,6 @@ pub fn crafting_folder_selector(
                     move |_, window, cx| choose_crafting_folder(&folder, &this, window, cx)
                 }),
         )
-}
-
-fn add_server(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
-    let settings = SettingsStore::global(cx);
-    let value = input.read(cx).value().trim().to_owned();
-
-    if value.is_empty() {
-        return;
-    }
-
-    let Some((normalized, _)) = value.normalize_server() else {
-        return;
-    };
-
-    settings.update(cx, |store, cx| {
-        store.edit(
-            |settings| {
-                if !settings.grasp_servers.default_servers.contains(&normalized) {
-                    settings
-                        .grasp_servers
-                        .default_servers
-                        .push(normalized.clone());
-                }
-            },
-            cx,
-        );
-    });
-    input.update(cx, |input, cx| input.set_value("", window, cx));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

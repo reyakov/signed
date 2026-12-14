@@ -488,9 +488,14 @@ async fn account_private_git_relays(
     user: PublicKey,
     cx: &mut AsyncApp,
 ) -> anyhow::Result<Vec<RelayUrl>> {
-    let (client, signer) = cx.update(|cx| {
+    let (client, signer, bootstrap, lookup) = cx.update(|cx| {
         let backend = backend.read(cx);
-        (backend.client(), backend.signer())
+        (
+            backend.client(),
+            backend.signer(),
+            backend.bootstrap_relays().to_vec(),
+            backend.lookup_relays().to_vec(),
+        )
     });
 
     let relays = cx
@@ -501,6 +506,8 @@ async fn account_private_git_relays(
                 None => {
                     if let Err(error) = sync_bootstrap_only(
                         &client,
+                        &bootstrap,
+                        &lookup,
                         Filters::private_git_relay_list(user).limit(1),
                         Default::default(),
                     )

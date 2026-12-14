@@ -4,21 +4,19 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Axis, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ListAlignment, ListSizingBehavior, ListState, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, div, list, px, rems,
+    AnyElement, App, AppContext as _, Axis, Context, Entity, EventEmitter, Hsla,
+    InteractiveElement as _, IntoElement, ListAlignment, ListSizingBehavior, ListState,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, div, list, px, rems,
 };
-use gpui::{AppContext as _, Hsla, Subscription, Task};
 #[cfg(not(target_arch = "wasm32"))]
 use signed_git::Repo;
-use signed_git::{CommitDiff, DiffLineKind, FileDiff};
-use signed_git::{FileCommit, GitCache};
+use signed_git::{CommitDiff, DiffLineKind, FileCommit, FileDiff, GitCache};
 use ui::avatar::Avatar;
 use ui::badge::GroupedBadge;
 use ui::button::{Button, ButtonVariant};
 use ui::clipboard::ClipboardButton;
-use ui::common::StyledExt as _;
-use ui::common::{Sizable as _, h_flex, v_flex};
+use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
 use ui::layout::panel::Panel;

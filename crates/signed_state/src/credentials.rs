@@ -1,6 +1,5 @@
 use anyhow::Result;
 use gpui::{App, Task};
-
 #[cfg(target_arch = "wasm32")]
 use utils::web_store;
 

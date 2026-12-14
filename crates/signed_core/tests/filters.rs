@@ -2,7 +2,7 @@ mod common;
 
 use common::{keys, kind_tag, signed};
 use nostr::prelude::*;
-use signed_core::GitEvent;
+use signed_core::{Filters, GitEvent};
 
 #[test]
 fn comment_activity_depends_on_the_uppercase_k_tag() {
@@ -36,4 +36,31 @@ fn status_activity_depends_on_the_lowercase_k_tag() {
     assert!(status.is_git_activity());
     assert!(!unrelated.is_git_activity());
     assert!(!signed(&keys(1), Kind::GitStatusClosed, Vec::new()).is_git_activity());
+}
+
+#[test]
+fn relay_list_filter_targets_author_and_kind() {
+    let public_key = keys(1).public_key();
+    let filter = Filters::relay_list(public_key);
+
+    assert_eq!(filter.kinds, Some([Kind::RelayList].into()));
+    assert_eq!(filter.authors, Some([public_key].into()));
+}
+
+#[test]
+fn user_metadata_includes_relay_list_filter() {
+    let public_key = keys(1).public_key();
+    let filters = Filters::user_metadata(public_key);
+
+    assert!(filters.iter().any(|filter| {
+        filter
+            .kinds
+            .as_ref()
+            .is_some_and(|kinds| kinds.contains(&Kind::RelayList))
+            && filter
+                .authors
+                .as_ref()
+                .is_some_and(|authors| authors.contains(&public_key))
+            && filter.limit == Some(1)
+    }));
 }

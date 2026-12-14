@@ -219,6 +219,10 @@ impl TitlebarView {
                                 .icon(Icon::named(IconRole::Refresh)),
                         ]);
                         commands.push(
+                            Command::new("open-relays", "View relays")
+                                .icon(Icon::named(IconRole::Stack)),
+                        );
+                        commands.push(
                             Command::new("open-settings", "Settings")
                                 .icon(Icon::named(IconRole::Settings)),
                         );
@@ -228,36 +232,38 @@ impl TitlebarView {
                     },
                     matcher,
                 )
-                .on_execute(move |command, window, cx| {
-                    #[cfg(target_arch = "wasm32")]
-                    let _ = window;
-
-                    match command.id.as_ref() {
-                        #[cfg(not(target_arch = "wasm32"))]
-                        "create-repo" => {
-                            log_dropped(weak.update(cx, |this, cx| {
-                                this.open_create(window, cx);
-                            }));
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        "rescan-repos" => {
-                            let local_repos = LocalReposStore::global(cx);
-                            local_repos.update(cx, |store, cx| store.rescan(cx));
-                        }
-                        "open-settings" => {
-                            log_dropped(weak.update(cx, |_this, cx| {
-                                let dialog = SettingsDialog::new(cx);
-                                cx.open_dialog(dialog);
-                            }));
-                        }
-                        "exit" => {
-                            log_dropped(weak.update(cx, |_this, cx| {
-                                let dialog = ExitDialog::new(cx);
-                                cx.open_dialog(dialog);
-                            }));
-                        }
-                        _ => {}
+                .on_execute(move |command, window, cx| match command.id.as_ref() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    "create-repo" => {
+                        log_dropped(weak.update(cx, |this, cx| {
+                            this.open_create(window, cx);
+                        }));
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    "rescan-repos" => {
+                        let local_repos = LocalReposStore::global(cx);
+                        local_repos.update(cx, |store, cx| store.rescan(cx));
+                    }
+                    "open-relays" => {
+                        log_dropped(weak.update(cx, |this, cx| {
+                            log_dropped(this.app.update(cx, |root, cx| {
+                                root.open_relays(window, cx);
+                            }));
+                        }));
+                    }
+                    "open-settings" => {
+                        log_dropped(weak.update(cx, |_this, cx| {
+                            let dialog = SettingsDialog::new(cx);
+                            cx.open_dialog(dialog);
+                        }));
+                    }
+                    "exit" => {
+                        log_dropped(weak.update(cx, |_this, cx| {
+                            let dialog = ExitDialog::new(cx);
+                            cx.open_dialog(dialog);
+                        }));
+                    }
+                    _ => {}
                 }),
                 window,
                 cx,
@@ -539,6 +545,14 @@ impl TitlebarView {
                         move |window, cx| {
                             log_dropped(app.update(cx, |root, cx| {
                                 root.open_profile(public_key, window, cx);
+                            }));
+                        }
+                    }),
+                    MenuItem::new("View relays").handler({
+                        let app = app.clone();
+                        move |window, cx| {
+                            log_dropped(app.update(cx, |root, cx| {
+                                root.open_relays(window, cx);
                             }));
                         }
                     }),

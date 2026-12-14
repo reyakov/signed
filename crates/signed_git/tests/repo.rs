@@ -1608,10 +1608,8 @@ fn http_auth_covers_clone_fetch_ls_remote_remote_head_and_push_refspecs() {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::process::Stdio;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     let server_dir = tempfile::tempdir().expect("server dir");
     let bare_repo = bare_server(server_dir.path(), "npub1test", "private-repo");

@@ -150,13 +150,23 @@ impl ProfileStore {
 
                 let authors: Vec<PublicKey> = batch.drain().collect();
 
+                let (bootstrap, lookup) = cx.update(|cx| {
+                    let backend = backend.read(cx);
+                    (
+                        backend.bootstrap_relays().to_vec(),
+                        backend.lookup_relays().to_vec(),
+                    )
+                });
+
                 for chunk in authors.chunks(REQUEST_CHUNK) {
                     let opts = SyncOptions::default();
                     let filter = Filter::new()
                         .kind(Kind::Metadata)
                         .authors(chunk.iter().copied());
 
-                    if let Err(e) = sync_bootstrap_only(&client, filter, opts).await {
+                    if let Err(e) =
+                        sync_bootstrap_only(&client, &bootstrap, &lookup, filter, opts).await
+                    {
                         log::warn!("profile fetch failed: {e}");
                     }
                 }

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use anyhow::{Error, anyhow, bail};
-use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Subscription, Task};
 #[cfg(not(target_arch = "wasm32"))]
 use gpui::{AsyncApp, WeakEntity};
 use nostr::event::IntoEventBuilder;
@@ -20,6 +20,7 @@ use nostr::nips::nip19::Nip19Coordinate;
 use nostr_browser_signer::BrowserSigner;
 use nostr_connect::prelude::*;
 use nostr_sdk::prelude::*;
+use settings::{DEFAULT_BOOTSTRAP_RELAYS, DEFAULT_LOOKUP_RELAYS, RelaysSettings, SettingsStore};
 use signed_core::{
     Announcement, Deletions, Filters, KIND_PRIVATE_GIT_RELAY_LIST, PrivateGitRelayList, RepoAddr,
     canonical_repository_url, git_http_authorization,
@@ -35,8 +36,10 @@ use signed_nostr::{SignedAuthUrlHandler, UniversalSigner, Update};
 use web_time::Instant;
 
 use crate::bootstrap::{
-    BOOTSTRAP_RELAYS, INDEXER_RELAYS, ensure_bootstrap_relays, subscribe_bootstrap_only,
-    subscribe_relays_eose, sync_bootstrap_only, user_grasp_list_servers, user_private_git_relays,
+    default_bootstrap_relays, default_lookup_relays, ensure_bootstrap_relays,
+    next_replaceable_timestamp, normalize_relay_list, parse_relay_urls, subscribe_bootstrap_only,
+    subscribe_relays_eose, sync_bootstrap_only, user_grasp_list_event, user_private_git_relays,
+    user_relay_list,
 };
 use crate::inbox::Inbox;
 #[cfg(not(target_arch = "wasm32"))]
@@ -102,6 +105,7 @@ impl SubscriptionTracker {
         failed: usize,
     ) -> futures::channel::oneshot::Receiver<usize> {
         let (sender, receiver) = futures::channel::oneshot::channel();
+
         if pending.is_empty() {
             if sender.send(failed).is_err() {
                 log::debug!("subscription waiter dropped before immediate completion");
@@ -110,6 +114,7 @@ impl SubscriptionTracker {
         }
 
         let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+
         guard.insert(
             id,
             TrackedSubscription {
@@ -118,6 +123,7 @@ impl SubscriptionTracker {
                 done: Some(sender),
             },
         );
+
         receiver
     }
 
@@ -131,6 +137,7 @@ impl SubscriptionTracker {
             .relay_queries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+
         guard.insert(
             id,
             TrackedRelayQuery {
@@ -139,6 +146,7 @@ impl SubscriptionTracker {
                 done: Some(sender),
             },
         );
+
         receiver
     }
 
@@ -147,12 +155,15 @@ impl SubscriptionTracker {
             .relay_queries
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+
         let Some(query) = guard.get_mut(id) else {
             return;
         };
+
         if &query.relay != relay {
             return;
         }
+
         if query
             .latest
             .as_ref()
@@ -248,6 +259,7 @@ pub enum BackendEvent {
     SignerRequired,
     PassphraseRequired,
     SignerChanged,
+    RelaysChanged,
     PrivateRelaysChanged,
     ProfileUpdates(Vec<PublicKey>),
     RepoUpdates(Vec<Update>),
@@ -528,6 +540,7 @@ struct DiscoveredAnnouncement {
 
 enum UpdateEvent {
     Profile(PublicKey),
+    RelayList(PublicKey),
     Grasp(PublicKey),
     PrivateRelays(PublicKey),
     Repo(Update),
@@ -551,6 +564,7 @@ impl UpdateEvent {
                         subscriptions.record_event(&subscription_id, &relay_url, &event);
                         let update = match event.kind {
                             Kind::Metadata => UpdateEvent::Profile(event.pubkey),
+                            Kind::RelayList => UpdateEvent::RelayList(event.pubkey),
                             Kind::GitUserGraspList => UpdateEvent::Grasp(event.pubkey),
                             kind if kind == KIND_PRIVATE_GIT_RELAY_LIST => {
                                 UpdateEvent::PrivateRelays(event.pubkey)
@@ -600,6 +614,7 @@ impl UpdateEvent {
 #[derive(Default)]
 struct PendingUpdates {
     profiles: HashSet<PublicKey>,
+    relay_lists: HashSet<PublicKey>,
     grasps: HashSet<PublicKey>,
     private_relays: HashSet<PublicKey>,
     repos: Vec<Update>,
@@ -611,6 +626,10 @@ impl PendingUpdates {
         match next {
             Some(UpdateEvent::Profile(author)) => {
                 self.profiles.insert(author);
+                true
+            }
+            Some(UpdateEvent::RelayList(author)) => {
+                self.relay_lists.insert(author);
                 true
             }
             Some(UpdateEvent::Grasp(author)) => {
@@ -643,6 +662,12 @@ pub struct Backend {
     inbox: Entity<Inbox>,
     passphrase_required: bool,
     session_restored: bool,
+    bootstrap_relays: Vec<RelayUrl>,
+    lookup_relays: Vec<RelayUrl>,
+    relay_list: Vec<(RelayUrl, Option<RelayMetadata>)>,
+    has_published_relay_list: bool,
+    grasp_servers: Vec<RelayUrl>,
+    has_published_grasp_list: bool,
     private_relays: Vec<RelayUrl>,
     private_relays_error: Option<String>,
     tracked_private_relays: Arc<RwLock<HashSet<RelayUrl>>>,
@@ -652,6 +677,7 @@ pub struct Backend {
     pushing_repos: HashSet<RepoAddr>,
     /// Bumped by every explicit identity action, results from an older session are dropped.
     session: u64,
+    _settings_subscription: Option<Subscription>,
     _pump: Task<Result<(), Error>>,
 }
 
@@ -668,6 +694,13 @@ impl Backend {
         let weak = cx.weak_entity();
         cx.defer(move |cx| {
             weak.update(cx, |this, cx| {
+                let initial: Vec<RelayUrl> = this
+                    .bootstrap_relays
+                    .iter()
+                    .chain(this.lookup_relays.iter())
+                    .cloned()
+                    .collect();
+                this.reconcile_pool_relays(initial, cx);
                 this.restore_session(cx);
             })
             .ok();
@@ -720,6 +753,7 @@ impl Backend {
                 }
 
                 let profiles: Vec<PublicKey> = pending.profiles.drain().collect();
+                let relay_lists: Vec<PublicKey> = pending.relay_lists.drain().collect();
                 let grasps: Vec<PublicKey> = pending.grasps.drain().collect();
                 let private_relays: Vec<PublicKey> = pending.private_relays.drain().collect();
                 let repos = std::mem::take(&mut pending.repos);
@@ -733,9 +767,15 @@ impl Backend {
                         cx.emit(BackendEvent::RepoUpdates(repos));
                     }
 
+                    for author in relay_lists {
+                        if this.current_user == Some(author) {
+                            this.reload_relay_list(author, cx);
+                        }
+                    }
+
                     for author in grasps {
                         if this.current_user == Some(author) {
-                            this.connect_grasp_relays(author, cx);
+                            this.reload_grasp_servers(author, cx);
                         }
                     }
 
@@ -751,6 +791,20 @@ impl Backend {
             Ok(())
         });
 
+        let (bootstrap_relays, lookup_relays, settings_subscription) =
+            if let Some(store) = SettingsStore::try_global(cx) {
+                let relays = &store.read(cx).settings().relays;
+                let bootstrap = parse_relay_urls(&relays.bootstrap(), &DEFAULT_BOOTSTRAP_RELAYS);
+                let lookup = parse_relay_urls(&relays.lookup(), &DEFAULT_LOOKUP_RELAYS);
+                let subscription = cx.observe(&store, |this, store, cx| {
+                    let relays = store.read(cx).settings().relays.clone();
+                    this.apply_relay_settings(&relays, cx);
+                });
+                (bootstrap, lookup, Some(subscription))
+            } else {
+                (default_bootstrap_relays(), default_lookup_relays(), None)
+            };
+
         Self {
             client,
             signer,
@@ -758,6 +812,12 @@ impl Backend {
             inbox: cx.new(|_| Inbox::default()),
             passphrase_required: false,
             session_restored: current_user.is_some(),
+            bootstrap_relays,
+            lookup_relays,
+            relay_list: Vec::new(),
+            has_published_relay_list: false,
+            grasp_servers: Vec::new(),
+            has_published_grasp_list: false,
             private_relays: Vec::new(),
             private_relays_error: None,
             tracked_private_relays: Arc::default(),
@@ -766,6 +826,7 @@ impl Backend {
             #[cfg(not(target_arch = "wasm32"))]
             pushing_repos: HashSet::new(),
             session: 0,
+            _settings_subscription: settings_subscription,
             _pump: pump,
         }
     }
@@ -1080,18 +1141,19 @@ impl Backend {
                 if this.session != session {
                     return;
                 }
+
                 let previous_user = this.current_user;
+
                 if previous_user.is_some() && previous_user != Some(public_key) {
                     this.cleanup_private_state(previous_user, cx);
+                    this.clear_user_relay_lists(cx);
                 }
+
                 this.signer.swap_inner(keys);
                 this.current_user = Some(public_key);
                 this.bootstrap_user(public_key, cx);
 
-                cx.emit(BackendEvent::SignerChanged);
-                cx.notify();
-
-                let relays: Vec<(RelayUrl, Option<RelayMetadata>)> = [
+                let relays = normalize_relay_list([
                     (
                         RelayUrl::parse("wss://relay.primal.net")
                             .expect("hardcoded relay URL parses"),
@@ -1111,8 +1173,7 @@ impl Backend {
                         RelayUrl::parse("wss://nos.lol").expect("hardcoded relay URL parses"),
                         Some(RelayMetadata::Write),
                     ),
-                ]
-                .to_vec();
+                ]);
 
                 let metadata = Metadata::new()
                     .name(&name)
@@ -1124,7 +1185,26 @@ impl Backend {
                     .map(|url| RelayUrl::parse(url).expect("valid relay URL"))
                     .collect();
 
+                this.relay_list = relays.clone();
+                this.has_published_relay_list = true;
+                this.grasp_servers = grasp_servers.clone();
+                this.has_published_grasp_list = true;
+
+                let affected: Vec<RelayUrl> = relays
+                    .iter()
+                    .map(|(url, _)| url.clone())
+                    .chain(grasp_servers.iter().cloned())
+                    .collect();
+                this.reconcile_pool_relays(affected, cx);
+
+                cx.emit(BackendEvent::SignerChanged);
+                cx.emit(BackendEvent::RelaysChanged);
+                cx.notify();
+
                 let excluded_private = this.excluded_private_relays();
+                let bootstrap = this.bootstrap_relays.clone();
+                let lookup = this.lookup_relays.clone();
+
                 let publishes = [
                     RelayList::new(relays).into_event_builder(),
                     metadata,
@@ -1135,12 +1215,16 @@ impl Backend {
                     let client = this.client.clone();
                     let signer = this.signer.clone();
                     let excluded_private = excluded_private.clone();
+                    let bootstrap = bootstrap.clone();
+                    let lookup = lookup.clone();
                     cx.spawn_io(async move {
-                        Backend::publish_builder_public(
+                        Backend::publish_builder_public_with_fallback(
                             &client,
                             &signer,
                             builder,
                             &excluded_private,
+                            &bootstrap,
+                            &lookup,
                         )
                         .await
                     })
@@ -1626,6 +1710,8 @@ impl Backend {
         let signer = self.signer.clone();
         let auth_cache = Arc::clone(&self.http_auth_cache);
         let excluded_private = self.excluded_private_relays();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
 
         cx.spawn(async move |this, cx| {
             let mut announcement = announcement;
@@ -1649,6 +1735,8 @@ impl Backend {
                     let hint_relays = announcement.relays.clone();
                     let is_private = announcement.private;
                     let excluded_private = excluded_private.clone();
+                    let bootstrap = bootstrap.clone();
+                    let lookup = lookup.clone();
                     async move {
                         Self::reconcile_announcement_on_client(
                             &client,
@@ -1657,6 +1745,8 @@ impl Backend {
                             &hint_relays,
                             is_private,
                             &excluded_private,
+                            &bootstrap,
+                            &lookup,
                         )
                         .await
                     }
@@ -2052,6 +2142,8 @@ impl Backend {
         let signer = self.signer.clone();
         let user = self.current_user;
         let subscriptions = self.subscriptions.clone();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
         let executor = cx.background_executor().clone();
 
         cx.spawn_io(async move {
@@ -2114,6 +2206,8 @@ impl Backend {
             {
                 if let Err(error) = sync_bootstrap_only(
                     &client,
+                    &bootstrap,
+                    &lookup,
                     Filters::private_git_relay_list(user).limit(1),
                     SyncOptions::default(),
                 )
@@ -2156,8 +2250,14 @@ impl Backend {
                 }
             }
 
-            sync_bootstrap_only(&client, addr.announcement_filter(), SyncOptions::default())
-                .await?;
+            sync_bootstrap_only(
+                &client,
+                &bootstrap,
+                &lookup,
+                addr.announcement_filter(),
+                SyncOptions::default(),
+            )
+            .await?;
             Self::stored_announcement(&client, &addr).await
         })
     }
@@ -2171,6 +2271,7 @@ impl Backend {
     ) -> Task<Result<RepoActivity, Error>> {
         let client = self.client.clone();
         let subscriptions = self.subscriptions.clone();
+        let bootstrap = self.bootstrap_relays.clone();
         let executor = cx.background_executor().clone();
 
         cx.spawn_io(async move {
@@ -2180,12 +2281,9 @@ impl Backend {
 
             let mut target_relays = Self::dedup_relays(&announcement.relays, None);
             if !announcement.private {
-                for relay in BOOTSTRAP_RELAYS
-                    .iter()
-                    .filter_map(|url| RelayUrl::parse(url).ok())
-                {
-                    if !target_relays.contains(&relay) {
-                        target_relays.push(relay);
+                for relay in &bootstrap {
+                    if !target_relays.contains(relay) {
+                        target_relays.push(relay.clone());
                     }
                 }
             }
@@ -2386,6 +2484,8 @@ impl Backend {
         subscriptions: &SubscriptionTracker,
         owner: PublicKey,
         excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
     ) -> Vec<RelayUrl> {
         let filter = Filter::new().kind(Kind::RelayList).author(owner);
         let mut latest: Option<Event> = match client.database().query(filter.clone()).await {
@@ -2401,11 +2501,11 @@ impl Backend {
 
         if latest.is_none() {
             let mut seen = HashSet::new();
-            let sources: Vec<RelayUrl> = INDEXER_RELAYS
+            let sources: Vec<RelayUrl> = lookup
                 .iter()
-                .chain(BOOTSTRAP_RELAYS.iter())
-                .filter_map(|url| RelayUrl::parse(url).ok())
-                .filter(|relay| !excluded_private.contains(relay) && seen.insert(relay.clone()))
+                .chain(bootstrap.iter())
+                .filter(|relay| !excluded_private.contains(*relay) && seen.insert((*relay).clone()))
+                .cloned()
                 .collect();
 
             let query_filter = filter.limit(1);
@@ -2832,6 +2932,8 @@ impl Backend {
         addr: &RepoAddr,
         known_private: bool,
         excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
     ) -> Result<(bool, Vec<RelayUrl>), Error> {
         let deletions =
             Deletions::from_events(client.database().query(Filters::deletions()).await?);
@@ -2844,20 +2946,26 @@ impl Backend {
             return Ok((true, Vec::new()));
         }
 
-        if let Err(error) = ensure_bootstrap_relays(client).await {
+        if let Err(error) = ensure_bootstrap_relays(client, bootstrap, lookup).await {
             log::warn!("failed to ensure bootstrap relays for announcement discovery: {error}");
         }
 
         let mut seen = HashSet::new();
-        let mut discovery_relays: Vec<RelayUrl> = BOOTSTRAP_RELAYS
+        let mut discovery_relays: Vec<RelayUrl> = bootstrap
             .iter()
-            .filter_map(|url| RelayUrl::parse(url).ok())
-            .filter(|relay| !excluded_private.contains(relay) && seen.insert(relay.clone()))
+            .filter(|relay| !excluded_private.contains(*relay) && seen.insert((*relay).clone()))
+            .cloned()
             .collect();
 
-        for relay in
-            Self::owner_outbox_relays(client, subscriptions, addr.public_key(), excluded_private)
-                .await
+        for relay in Self::owner_outbox_relays(
+            client,
+            subscriptions,
+            addr.public_key(),
+            excluded_private,
+            bootstrap,
+            lookup,
+        )
+        .await
         {
             if seen.insert(relay.clone()) {
                 discovery_relays.push(relay);
@@ -2950,6 +3058,7 @@ impl Backend {
         })
     }
 
+    #[expect(clippy::too_many_arguments, reason = "announcement inspection inputs")]
     async fn inspect_announcement_freshness_on_client(
         client: &Client,
         subscriptions: &SubscriptionTracker,
@@ -2957,6 +3066,8 @@ impl Backend {
         hint_relays: &[RelayUrl],
         known_private: bool,
         excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
     ) -> Result<AnnouncementFreshness, Error> {
         let (effective_private, discovery_relays) = Self::resolve_announcement_discovery_relays(
             client,
@@ -2964,6 +3075,8 @@ impl Backend {
             addr,
             known_private,
             excluded_private,
+            bootstrap,
+            lookup,
         )
         .await?;
 
@@ -2994,6 +3107,8 @@ impl Backend {
         let client = self.client.clone();
         let subscriptions = self.subscriptions.clone();
         let excluded_private = self.excluded_private_relays();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
 
         cx.spawn(async move |this, cx| {
             let freshness = cx
@@ -3005,6 +3120,8 @@ impl Backend {
                         &hint_relays,
                         known_private,
                         &excluded_private,
+                        &bootstrap,
+                        &lookup,
                     )
                     .await
                 })
@@ -3142,6 +3259,10 @@ impl Backend {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "announcement reconciliation inputs"
+    )]
     async fn reconcile_announcement_on_client(
         client: &Client,
         subscriptions: &SubscriptionTracker,
@@ -3149,6 +3270,8 @@ impl Backend {
         hint_relays: &[RelayUrl],
         known_private: bool,
         excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
     ) -> Result<AnnouncementSyncOutcome, Error> {
         let (effective_private, discovery_relays) = Self::resolve_announcement_discovery_relays(
             client,
@@ -3156,6 +3279,8 @@ impl Backend {
             addr,
             known_private,
             excluded_private,
+            bootstrap,
+            lookup,
         )
         .await?;
 
@@ -3186,6 +3311,8 @@ impl Backend {
         let client = self.client.clone();
         let subscriptions = self.subscriptions.clone();
         let excluded_private = self.excluded_private_relays();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -3197,6 +3324,8 @@ impl Backend {
                         &hint_relays,
                         known_private,
                         &excluded_private,
+                        &bootstrap,
+                        &lookup,
                     )
                     .await
                 })
@@ -3282,28 +3411,36 @@ impl Backend {
     }
 
     fn bootstrap_user(&mut self, public_key: PublicKey, cx: &mut Context<Self>) {
-        // Read stored kind 10318 private relays from the local database first;
-        // newly subscribed events update them through the global notification pump.
+        self.reload_relay_list(public_key, cx);
+        self.reload_grasp_servers(public_key, cx);
         self.reload_private_relays(public_key, cx);
 
         let client = self.client.clone();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
+        let excluded_private = self.excluded_private_relays();
 
         cx.spawn(async move |this, cx| {
             let result: Result<(), anyhow::Error> = cx
                 .spawn_io(async move {
-                    ensure_bootstrap_relays(&client).await?;
+                    ensure_bootstrap_relays(&client, &bootstrap, &lookup).await?;
 
                     for filter in Filters::user_metadata(public_key) {
                         client.sync(filter).await?;
                     }
 
-                    if let Err(error) = subscribe_bootstrap_only(
-                        &client,
-                        vec![Filters::private_git_relay_list(public_key).limit(1)],
-                    )
-                    .await
+                    let mut sources = bootstrap;
+                    sources.extend(lookup);
+                    let sources = Self::dedup_relays(&sources, Some(&excluded_private));
+                    let user_list_filters = vec![
+                        Filters::relay_list(public_key).limit(1),
+                        Filters::grasp_list(public_key).limit(1),
+                        Filters::private_git_relay_list(public_key).limit(1),
+                    ];
+                    if let Err(error) =
+                        subscribe_relays_eose(&client, &sources, user_list_filters).await
                     {
-                        log::warn!("failed to subscribe kind 10318 on bootstrap relays: {error}");
+                        log::warn!("failed to subscribe user relay lists: {error}");
                     }
 
                     Ok(())
@@ -3395,6 +3532,8 @@ impl Backend {
         let signer = self.signer.clone();
         let session = self.session;
         let excluded_private = self.excluded_private_relays();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
 
         cx.spawn(async move |this, cx| {
             let published_relays = list.relays.clone();
@@ -3408,8 +3547,15 @@ impl Backend {
                     .max();
 
                 let event = list.to_event(&signer, previous).await?;
-                ensure_bootstrap_relays(&client).await?;
-                Backend::publish_public(&client, &event, &excluded_private).await?;
+                ensure_bootstrap_relays(&client, &bootstrap, &lookup).await?;
+                Backend::publish_public_with_fallback(
+                    &client,
+                    &event,
+                    &excluded_private,
+                    &bootstrap,
+                    &lookup,
+                )
+                .await?;
 
                 if let Err(error) = client.send_event(&event).to_nip65().await {
                     log::debug!("best-effort NIP-65 publish for kind 10318 failed: {error}");
@@ -3532,7 +3678,7 @@ impl Backend {
             }
         }
 
-        let protected = Self::protected_relays();
+        let protected = self.protected_relays();
         let to_disconnect: Vec<RelayUrl> = relays
             .into_iter()
             .filter(|relay| !protected.contains(relay))
@@ -3569,9 +3715,12 @@ impl Backend {
         .into_iter()
         .collect();
 
+        let protected = self.protected_relays();
         let client = self.client.clone();
         cx.spawn_io(async move {
-            if let Err(error) = Self::purge_private_data(client, tracked, previous_user).await {
+            if let Err(error) =
+                Self::purge_private_data(client, tracked, previous_user, &protected).await
+            {
                 log::warn!("failed to purge private repository state: {error}");
             }
         })
@@ -3583,8 +3732,8 @@ impl Backend {
         client: Client,
         tracked_private_relays: Vec<RelayUrl>,
         previous_user: Option<PublicKey>,
+        protected: &HashSet<RelayUrl>,
     ) -> Result<(), Error> {
-        let protected = Self::protected_relays();
         for relay in tracked_private_relays {
             if protected.contains(&relay) {
                 continue;
@@ -3643,40 +3792,560 @@ impl Backend {
         Ok(())
     }
 
-    fn protected_relays() -> HashSet<RelayUrl> {
-        BOOTSTRAP_RELAYS
+    fn protected_relays(&self) -> HashSet<RelayUrl> {
+        self.bootstrap_relays
             .iter()
-            .chain(INDEXER_RELAYS.iter())
-            .filter_map(|url| RelayUrl::parse(url).ok())
+            .chain(self.lookup_relays.iter())
+            .cloned()
             .collect()
     }
 
-    /// Runs when the pump sees the user's grasp list event arrive.
-    fn connect_grasp_relays(&mut self, public_key: PublicKey, cx: &mut Context<Self>) {
-        let client = self.client.clone();
-
-        cx.spawn(async move |this, cx| {
-            match user_grasp_list_servers(&client, public_key).await {
-                Ok(servers) => {
-                    for url in servers {
-                        if let Err(e) = client.add_relay(&url).and_connect().await {
-                            log::warn!("failed to connect grasp relay {url}: {e}");
-                        }
-                    }
-                    this.update(cx, |this, cx| {
-                        this.sync_inbox(cx);
-                    })?;
-                }
-                Err(e) => {
-                    this.update(cx, |_this, cx| {
-                        cx.emit(BackendEvent::error(e.to_string()));
-                    })?;
+    /// Computes the union of pool capabilities a relay should hold across all active lists.
+    pub fn desired_relay_capabilities(
+        relay: &RelayUrl,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
+        relay_list: &[(RelayUrl, Option<RelayMetadata>)],
+        grasp: &[RelayUrl],
+        private: &[RelayUrl],
+    ) -> RelayCapabilities {
+        let mut capabilities = RelayCapabilities::NONE;
+        if bootstrap.contains(relay) {
+            capabilities |= RelayCapabilities::READ | RelayCapabilities::WRITE;
+        }
+        if lookup.contains(relay) {
+            capabilities |= RelayCapabilities::DISCOVERY;
+        }
+        for (entry_url, metadata) in relay_list {
+            if entry_url == relay {
+                match metadata {
+                    None => capabilities |= RelayCapabilities::READ | RelayCapabilities::WRITE,
+                    Some(RelayMetadata::Read) => capabilities |= RelayCapabilities::READ,
+                    Some(RelayMetadata::Write) => capabilities |= RelayCapabilities::WRITE,
                 }
             }
+        }
+        if grasp.contains(relay) {
+            capabilities |= RelayCapabilities::READ | RelayCapabilities::WRITE;
+        }
+        if private.contains(relay) {
+            capabilities |= RelayCapabilities::READ | RelayCapabilities::WRITE;
+        }
+        capabilities
+    }
+
+    /// Reconciles live pool capabilities for each planned relay without clobbering `GOSSIP`.
+    pub async fn reconcile_pool_capabilities(
+        client: &Client,
+        plan: &[(RelayUrl, RelayCapabilities)],
+    ) {
+        for (relay, desired) in plan {
+            if *desired == RelayCapabilities::NONE {
+                if let Err(error) = client.remove_relay(relay).await {
+                    log::debug!("failed to remove unreferenced relay {relay}: {error}");
+                }
+                continue;
+            }
+
+            match client.relay(relay).await {
+                Ok(Some(existing)) => {
+                    let gossip = if existing.capabilities().has_gossip() {
+                        RelayCapabilities::GOSSIP
+                    } else {
+                        RelayCapabilities::NONE
+                    };
+                    existing.capabilities().store(*desired | gossip);
+                    if let Err(error) = client.connect_relay(relay).await {
+                        log::warn!("failed to connect relay {relay}: {error}");
+                    }
+                }
+                Ok(None) => {
+                    if let Err(error) = client
+                        .add_relay(relay)
+                        .capabilities(*desired)
+                        .and_connect()
+                        .await
+                    {
+                        log::warn!("failed to add relay {relay}: {error}");
+                    }
+                }
+                Err(error) => {
+                    log::warn!("failed to inspect relay {relay}: {error}");
+                }
+            }
+        }
+    }
+
+    fn reconcile_pool_relays(
+        &self,
+        affected: impl IntoIterator<Item = RelayUrl>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut seen = HashSet::new();
+        let mut plan = Vec::new();
+        for relay in affected {
+            if seen.insert(relay.clone()) {
+                let desired = Self::desired_relay_capabilities(
+                    &relay,
+                    &self.bootstrap_relays,
+                    &self.lookup_relays,
+                    &self.relay_list,
+                    &self.grasp_servers,
+                    &self.private_relays,
+                );
+                plan.push((relay, desired));
+            }
+        }
+        if plan.is_empty() {
+            return;
+        }
+
+        let client = self.client.clone();
+        cx.spawn_io(async move {
+            Self::reconcile_pool_capabilities(&client, &plan).await;
+        })
+        .detach();
+    }
+
+    fn apply_relay_settings(&mut self, settings: &RelaysSettings, cx: &mut Context<Self>) {
+        let next_bootstrap = parse_relay_urls(&settings.bootstrap(), &DEFAULT_BOOTSTRAP_RELAYS);
+        let next_lookup = parse_relay_urls(&settings.lookup(), &DEFAULT_LOOKUP_RELAYS);
+
+        if next_bootstrap == self.bootstrap_relays && next_lookup == self.lookup_relays {
+            return;
+        }
+
+        let mut affected = Vec::new();
+        affected.extend(self.bootstrap_relays.iter().cloned());
+        affected.extend(self.lookup_relays.iter().cloned());
+        affected.extend(next_bootstrap.iter().cloned());
+        affected.extend(next_lookup.iter().cloned());
+
+        self.bootstrap_relays = next_bootstrap;
+        self.lookup_relays = next_lookup;
+        self.reconcile_pool_relays(affected, cx);
+        cx.emit(BackendEvent::RelaysChanged);
+        cx.notify();
+    }
+
+    fn clear_user_relay_lists(&mut self, cx: &mut Context<Self>) {
+        let mut affected: Vec<RelayUrl> = self
+            .relay_list
+            .drain(..)
+            .map(|(url, _)| url)
+            .chain(self.grasp_servers.drain(..))
+            .collect();
+        let changed =
+            !affected.is_empty() || self.has_published_relay_list || self.has_published_grasp_list;
+        self.has_published_relay_list = false;
+        self.has_published_grasp_list = false;
+
+        if !affected.is_empty() {
+            self.reconcile_pool_relays(affected.drain(..), cx);
+        }
+        if changed {
+            cx.emit(BackendEvent::RelaysChanged);
+        }
+    }
+
+    fn reload_relay_list(&mut self, public_key: PublicKey, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let session = self.session;
+
+        let load = cx.spawn_io(async move { user_relay_list(&client, public_key).await });
+
+        cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            this.update(cx, |this, cx| {
+                if this.session != session || this.current_user != Some(public_key) {
+                    return;
+                }
+
+                match loaded {
+                    Ok(Some((_, list))) => {
+                        let affected: Vec<RelayUrl> = this
+                            .relay_list
+                            .iter()
+                            .map(|(url, _)| url.clone())
+                            .chain(list.iter().map(|(url, _)| url.clone()))
+                            .collect();
+                        this.relay_list = list;
+                        this.has_published_relay_list = true;
+                        this.reconcile_pool_relays(affected, cx);
+                        cx.emit(BackendEvent::RelaysChanged);
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        if this.has_published_relay_list || !this.relay_list.is_empty() {
+                            let affected: Vec<RelayUrl> =
+                                this.relay_list.drain(..).map(|(url, _)| url).collect();
+                            this.has_published_relay_list = false;
+                            this.reconcile_pool_relays(affected, cx);
+                            cx.emit(BackendEvent::RelaysChanged);
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("failed to load kind 10002 relay list: {error}");
+                    }
+                }
+            })?;
 
             Ok::<(), Error>(())
         })
         .detach();
+    }
+
+    fn reload_grasp_servers(&mut self, public_key: PublicKey, cx: &mut Context<Self>) {
+        let client = self.client.clone();
+        let session = self.session;
+
+        let load = cx.spawn_io(async move { user_grasp_list_event(&client, public_key).await });
+
+        cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            this.update(cx, |this, cx| {
+                if this.session != session || this.current_user != Some(public_key) {
+                    return;
+                }
+
+                match loaded {
+                    Ok(Some((_, servers))) => {
+                        let affected: Vec<RelayUrl> = this
+                            .grasp_servers
+                            .iter()
+                            .chain(servers.iter())
+                            .cloned()
+                            .collect();
+                        this.grasp_servers = servers;
+                        this.has_published_grasp_list = true;
+                        this.reconcile_pool_relays(affected, cx);
+                        this.sync_inbox(cx);
+                        cx.emit(BackendEvent::RelaysChanged);
+                        cx.notify();
+                    }
+                    Ok(None) => {
+                        if this.has_published_grasp_list || !this.grasp_servers.is_empty() {
+                            let affected = std::mem::take(&mut this.grasp_servers);
+                            this.has_published_grasp_list = false;
+                            this.reconcile_pool_relays(affected, cx);
+                            cx.emit(BackendEvent::RelaysChanged);
+                            cx.notify();
+                        }
+                    }
+                    Err(error) => {
+                        cx.emit(BackendEvent::error(error.to_string()));
+                    }
+                }
+            })?;
+
+            Ok::<(), Error>(())
+        })
+        .detach();
+    }
+
+    pub fn relay_statuses(&self, cx: &App) -> Task<HashMap<RelayUrl, RelayStatus>> {
+        let client = self.client.clone();
+        cx.spawn_io(async move {
+            client
+                .relays()
+                .all()
+                .await
+                .into_iter()
+                .map(|(url, relay)| (url, relay.status()))
+                .collect()
+        })
+    }
+
+    /// Connects configured bootstrap/lookup relays and fetches the signed-in user's relay lists.
+    pub fn sync_user_relays(&mut self, cx: &mut Context<Self>) -> Task<Result<(), Error>> {
+        let client = self.client.clone();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
+        let current_user = self.current_user;
+        let session = self.session;
+        let excluded_private = self.excluded_private_relays();
+
+        cx.spawn(async move |this, cx| {
+            cx.spawn_io(async move {
+                ensure_bootstrap_relays(&client, &bootstrap, &lookup).await?;
+
+                if let Some(public_key) = current_user {
+                    let mut sources = bootstrap;
+                    sources.extend(lookup);
+                    let sources = Self::dedup_relays(&sources, Some(&excluded_private));
+                    let filters = vec![
+                        Filters::relay_list(public_key).limit(1),
+                        Filters::grasp_list(public_key).limit(1),
+                        Filters::private_git_relay_list(public_key).limit(1),
+                    ];
+                    subscribe_relays_eose(&client, &sources, filters).await?;
+                }
+
+                Ok::<(), Error>(())
+            })
+            .await?;
+
+            if let Some(public_key) = current_user {
+                this.update(cx, |this, cx| {
+                    if this.session != session || this.current_user != Some(public_key) {
+                        return;
+                    }
+                    this.reload_relay_list(public_key, cx);
+                    this.reload_grasp_servers(public_key, cx);
+                    this.reload_private_relays(public_key, cx);
+                })?;
+            }
+
+            Ok(())
+        })
+    }
+
+    /// Signs and publishes a NIP-65 kind 10002 relay list while preserving private-relay isolation.
+    pub async fn publish_relay_list<S>(
+        client: &Client,
+        signer: &S,
+        user: PublicKey,
+        relays: &[(RelayUrl, Option<RelayMetadata>)],
+        excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
+    ) -> Result<Event, Error>
+    where
+        S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
+    {
+        let previous = client
+            .database()
+            .query(Filters::relay_list(user))
+            .await?
+            .into_iter()
+            .map(|event| event.created_at)
+            .max();
+
+        let created_at = next_replaceable_timestamp(previous);
+        let event = RelayList::new(relays.to_vec())
+            .into_event_builder()
+            .custom_created_at(created_at)
+            .finalize_async(signer)
+            .await?;
+
+        ensure_bootstrap_relays(client, bootstrap, lookup).await?;
+
+        let mut targets: Vec<RelayUrl> = Vec::new();
+        let mut seen: HashSet<RelayUrl> = HashSet::new();
+
+        for (relay, metadata) in relays {
+            if excluded_private.contains(relay) {
+                continue;
+            }
+            let capabilities = match metadata {
+                None => Some(RelayCapabilities::READ | RelayCapabilities::WRITE),
+                Some(RelayMetadata::Write) => Some(RelayCapabilities::WRITE),
+                Some(RelayMetadata::Read) => None,
+            };
+            if let Some(capabilities) = capabilities {
+                if let Err(error) = client
+                    .add_relay(relay)
+                    .capabilities(capabilities)
+                    .and_connect()
+                    .await
+                {
+                    log::warn!("failed to connect relay list target {relay}: {error}");
+                }
+                if seen.insert(relay.clone()) {
+                    targets.push(relay.clone());
+                }
+            }
+        }
+
+        for relay in client
+            .relays()
+            .with_capabilities(RelayCapabilities::WRITE)
+            .await
+            .into_keys()
+            .chain(bootstrap.iter().cloned())
+        {
+            if excluded_private.contains(&relay) {
+                continue;
+            }
+            if seen.insert(relay.clone()) {
+                targets.push(relay);
+            }
+        }
+
+        if targets.is_empty() {
+            bail!("no public write relays available to publish relay list");
+        }
+
+        let output = client.send_event(&event).to(targets).await?;
+        if output.success.is_empty() {
+            bail!(
+                "event not accepted by any relay: {}",
+                output
+                    .failed
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+
+        Ok(event)
+    }
+
+    /// Saves and publishes the signed-in user's NIP-65 kind 10002 relay list.
+    #[expect(clippy::type_complexity, reason = "NIP-65 relay list entry tuple")]
+    pub fn save_relay_list(
+        &mut self,
+        relays: Vec<(RelayUrl, Option<RelayMetadata>)>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<(RelayUrl, Option<RelayMetadata>)>, Error>> {
+        let Some(public_key) = self.current_user else {
+            return Task::ready(Err(anyhow!("Sign in to update your relay list")));
+        };
+
+        let normalized = normalize_relay_list(relays);
+        let client = self.client.clone();
+        let signer = self.signer.clone();
+        let session = self.session;
+        let excluded_private = self.excluded_private_relays();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
+
+        cx.spawn(async move |this, cx| {
+            let published = normalized.clone();
+            cx.spawn_io(async move {
+                Self::publish_relay_list(
+                    &client,
+                    &signer,
+                    public_key,
+                    &normalized,
+                    &excluded_private,
+                    &bootstrap,
+                    &lookup,
+                )
+                .await
+            })
+            .await?;
+
+            this.update(cx, |this, cx| {
+                if this.session != session || this.current_user != Some(public_key) {
+                    return;
+                }
+
+                let affected: Vec<RelayUrl> = this
+                    .relay_list
+                    .iter()
+                    .map(|(url, _)| url.clone())
+                    .chain(published.iter().map(|(url, _)| url.clone()))
+                    .collect();
+                this.relay_list = published.clone();
+                this.has_published_relay_list = true;
+                this.reconcile_pool_relays(affected, cx);
+                cx.emit(BackendEvent::RelaysChanged);
+                cx.notify();
+            })?;
+
+            Ok(published)
+        })
+    }
+
+    /// Signs and publishes a NIP-34 kind 10317 grasp server list while preserving private-relay isolation.
+    pub async fn publish_grasp_servers<S>(
+        client: &Client,
+        signer: &S,
+        user: PublicKey,
+        servers: &[RelayUrl],
+        excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
+    ) -> Result<Event, Error>
+    where
+        S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
+    {
+        let previous = client
+            .database()
+            .query(Filters::grasp_list(user))
+            .await?
+            .into_iter()
+            .map(|event| event.created_at)
+            .max();
+
+        let created_at = next_replaceable_timestamp(previous);
+        let event = GitUserGraspList {
+            grasp_servers: servers.to_vec(),
+        }
+        .into_event_builder()
+        .custom_created_at(created_at)
+        .finalize_async(signer)
+        .await?;
+
+        ensure_bootstrap_relays(client, bootstrap, lookup).await?;
+        Self::publish_public_with_fallback(client, &event, excluded_private, bootstrap, lookup)
+            .await?;
+
+        if let Err(error) = client.send_event(&event).to_nip65().await {
+            log::debug!("best-effort NIP-65 publish for kind 10317 failed: {error}");
+        }
+
+        Ok(event)
+    }
+
+    /// Saves and publishes the signed-in user's kind 10317 grasp server list.
+    pub fn save_grasp_servers(
+        &mut self,
+        servers: Vec<RelayUrl>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Vec<RelayUrl>, Error>> {
+        let Some(public_key) = self.current_user else {
+            return Task::ready(Err(anyhow!("Sign in to update grasp servers")));
+        };
+
+        let deduplicated = Self::dedup_relays(&servers, None);
+        let client = self.client.clone();
+        let signer = self.signer.clone();
+        let session = self.session;
+        let excluded_private = self.excluded_private_relays();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
+
+        cx.spawn(async move |this, cx| {
+            let published = deduplicated.clone();
+            cx.spawn_io(async move {
+                Self::publish_grasp_servers(
+                    &client,
+                    &signer,
+                    public_key,
+                    &deduplicated,
+                    &excluded_private,
+                    &bootstrap,
+                    &lookup,
+                )
+                .await
+            })
+            .await?;
+
+            this.update(cx, |this, cx| {
+                if this.session != session || this.current_user != Some(public_key) {
+                    return;
+                }
+
+                let affected: Vec<RelayUrl> = this
+                    .grasp_servers
+                    .iter()
+                    .chain(published.iter())
+                    .cloned()
+                    .collect();
+                this.grasp_servers = published.clone();
+                this.has_published_grasp_list = true;
+                this.reconcile_pool_relays(affected, cx);
+                this.sync_inbox(cx);
+                cx.emit(BackendEvent::RelaysChanged);
+                cx.notify();
+            })?;
+
+            Ok(published)
+        })
     }
 
     pub fn client(&self) -> Client {
@@ -3701,6 +4370,30 @@ impl Backend {
 
     pub fn session_restored(&self) -> bool {
         self.session_restored
+    }
+
+    pub fn bootstrap_relays(&self) -> &[RelayUrl] {
+        &self.bootstrap_relays
+    }
+
+    pub fn lookup_relays(&self) -> &[RelayUrl] {
+        &self.lookup_relays
+    }
+
+    pub fn relay_list(&self) -> &[(RelayUrl, Option<RelayMetadata>)] {
+        &self.relay_list
+    }
+
+    pub fn has_published_relay_list(&self) -> bool {
+        self.has_published_relay_list
+    }
+
+    pub fn grasp_servers(&self) -> &[RelayUrl] {
+        &self.grasp_servers
+    }
+
+    pub fn has_published_grasp_list(&self) -> bool {
+        self.has_published_grasp_list
     }
 
     pub fn private_git_relays(&self) -> &[RelayUrl] {
@@ -3818,6 +4511,7 @@ impl Backend {
         self.signer.swap_inner(Keys::generate());
         self.passphrase_required = false;
         self.cleanup_private_state(previous_user, cx);
+        self.clear_user_relay_lists(cx);
 
         self.inbox.update(cx, |inbox, cx| {
             inbox.reset(cx);
@@ -3908,6 +4602,7 @@ impl Backend {
                         let previous_user = this.current_user;
                         if previous_user.is_some() && previous_user != Some(public_key) {
                             this.cleanup_private_state(previous_user, cx);
+                            this.clear_user_relay_lists(cx);
                         }
                         this.signer.swap_inner(new_signer);
                         this.current_user = Some(public_key);
@@ -3985,8 +4680,12 @@ impl Backend {
 
     pub fn subscribe_bootstrap(&mut self, filters: Vec<Filter>, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
 
-        let fetch = cx.spawn_io(async move { subscribe_bootstrap_only(&client, filters).await });
+        let fetch = cx.spawn_io(async move {
+            subscribe_bootstrap_only(&client, &bootstrap, &lookup, filters).await
+        });
 
         cx.spawn(async move |this, cx| {
             if let Err(e) = fetch.await {
@@ -4001,13 +4700,21 @@ impl Backend {
 
     pub fn sync_bootstraps(&mut self, filters: Vec<Filter>, cx: &mut Context<Self>) {
         let client = self.client.clone();
+        let bootstrap = self.bootstrap_relays.clone();
+        let lookup = self.lookup_relays.clone();
 
         let sync = cx.spawn_io(async move {
             let mut first_error = None;
 
             for filter in filters {
-                if let Err(error) =
-                    sync_bootstrap_only(&client, filter, SyncOptions::default()).await
+                if let Err(error) = sync_bootstrap_only(
+                    &client,
+                    &bootstrap,
+                    &lookup,
+                    filter,
+                    SyncOptions::default(),
+                )
+                .await
                 {
                     first_error.get_or_insert(error);
                 }
@@ -4111,6 +4818,19 @@ impl Backend {
         event: &Event,
         excluded_private: &HashSet<RelayUrl>,
     ) -> Result<(), Error> {
+        let bootstrap = default_bootstrap_relays();
+        let lookup = default_lookup_relays();
+        Self::publish_public_with_fallback(client, event, excluded_private, &bootstrap, &lookup)
+            .await
+    }
+
+    pub(crate) async fn publish_public_with_fallback(
+        client: &Client,
+        event: &Event,
+        excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
+    ) -> Result<(), Error> {
         let mut targets: Vec<RelayUrl> = client
             .relays()
             .with_capabilities(RelayCapabilities::WRITE)
@@ -4120,12 +4840,16 @@ impl Backend {
             .collect();
 
         if targets.is_empty() {
-            ensure_bootstrap_relays(client).await?;
-            targets = BOOTSTRAP_RELAYS
+            ensure_bootstrap_relays(client, bootstrap, lookup).await?;
+            targets = bootstrap
                 .iter()
-                .filter_map(|url| RelayUrl::parse(url).ok())
-                .filter(|relay| !excluded_private.contains(relay))
+                .filter(|relay| !excluded_private.contains(*relay))
+                .cloned()
                 .collect();
+        }
+
+        if targets.is_empty() {
+            bail!("no public write relays available");
         }
 
         let output = client.send_event(event).to(targets).await?;
@@ -4156,6 +4880,23 @@ impl Backend {
     {
         let event = builder.finalize_async(signer).await?;
         Self::publish_public(client, &event, excluded_private).await?;
+        Ok(event)
+    }
+
+    pub(crate) async fn publish_builder_public_with_fallback<S>(
+        client: &Client,
+        signer: &S,
+        builder: EventBuilder,
+        excluded_private: &HashSet<RelayUrl>,
+        bootstrap: &[RelayUrl],
+        lookup: &[RelayUrl],
+    ) -> Result<Event, Error>
+    where
+        S: AsyncGetPublicKey + AsyncSignEvent + ?Sized,
+    {
+        let event = builder.finalize_async(signer).await?;
+        Self::publish_public_with_fallback(client, &event, excluded_private, bootstrap, lookup)
+            .await?;
         Ok(event)
     }
 

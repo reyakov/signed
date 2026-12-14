@@ -491,6 +491,7 @@ async fn purge_private_data_disconnects_private_relay_evicts_cache_and_clears_db
         client.clone(),
         vec![private_url.clone()],
         Some(owner_keys.public_key()),
+        &HashSet::new(),
     )
     .await
     .expect("purge private data");

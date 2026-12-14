@@ -28,6 +28,7 @@ use crate::inbox::InboxView;
 use crate::issues::detail::IssueDetailView;
 use crate::profile::ProfileView;
 use crate::pull_requests::PullRequestDetailView;
+use crate::relays::RelaysView;
 use crate::repo::RepoDetailView;
 use crate::shared::log_dropped;
 use crate::titlebar::{CreateRepository, REPOSITORY_KEY_CONTEXT, SwitchRepository, TitlebarView};
@@ -205,6 +206,11 @@ impl AppRoot {
         cx: &mut Context<Self>,
     ) {
         ProfileView::open(&self.panels, cx.weak_entity(), public_key, window, cx);
+    }
+
+    /// Opens the relays panel in the main stack.
+    pub(crate) fn open_relays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        RelaysView::open(&self.panels, window, cx);
     }
 
     /// Opens the dialog that imports an identity from a secret.

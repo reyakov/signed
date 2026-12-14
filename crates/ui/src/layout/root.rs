@@ -18,8 +18,7 @@ use crate::components::alert::{Alerts, AlertsView};
 use crate::components::grain::Grain;
 use crate::components::toast::{Toasts, ToastsView};
 use crate::layout::{StyledExt as _, v_flex};
-use crate::theme::ActiveTheme as _;
-use crate::theme::{BORDER_WIDTH, INACTIVE_SHADOW_OPACITY, WINDOW_RESIZE_INSET};
+use crate::theme::{ActiveTheme as _, BORDER_WIDTH, INACTIVE_SHADOW_OPACITY, WINDOW_RESIZE_INSET};
 use crate::toast::Toast;
 
 /// Root presentation helpers on gpui contexts.
