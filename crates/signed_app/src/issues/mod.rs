@@ -28,7 +28,7 @@ use crate::app::AppRoot;
 use crate::issues::new_issue::NewIssueView;
 use crate::shared::labels::ShortIdExt as _;
 use crate::shared::log_dropped;
-use crate::shared::widgets::{StatusCounts, status_badge};
+use crate::shared::widgets::{StatusCounts, StatusTarget};
 
 pub mod detail;
 pub(crate) mod helpers;
@@ -215,7 +215,7 @@ impl IssuesView {
                     .w_full()
                     .items_start()
                     .gap_2()
-                    .child(h_flex().w_20().child(status_badge(status)))
+                    .child(h_flex().w_24().child(StatusTarget::Issue.badge(status)))
                     .child(
                         v_flex()
                             .flex_1()
@@ -294,7 +294,7 @@ impl IssuesView {
                             .label(format!("Open ({})", counts.open))
                             .icon(Icon::named(IconRole::GitIssueOngoing).color(muted)),
                         SegmentedOption::new(IssueFilter::Closed)
-                            .label(format!("Closed ({})", counts.closed))
+                            .label(format!("Closed ({})", counts.closed + counts.applied))
                             .icon(Icon::named(IconRole::GitIssueClosed).color(muted)),
                     ])
                     .on_change(cx.processor(|this, filter: IssueFilter, _, cx| {

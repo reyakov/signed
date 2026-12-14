@@ -11,25 +11,26 @@ use gpui::{
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::{EventId, Kind, Url};
-use signed_core::{GitEvent, PullRequest, RepoAddr};
+use signed_core::{GitEvent, PullRequest, RepoAddr, RepoStatus};
 use signed_git::{FileCommit, GitCache, PatchParser};
 #[cfg(not(target_arch = "wasm32"))]
 use signed_state::PatchSource;
 use signed_state::{Backend, RepoStore};
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant, GroupedBadge};
-use ui::button::Button;
-#[cfg(not(target_arch = "wasm32"))]
-use ui::button::ButtonVariant;
+use ui::button::{Button, ButtonVariant};
 use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use ui::dropdown_menu::DropdownMenu;
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState};
 use ui::layout::panel::{Panel, PanelSlot, PanelStack, SplitSide};
 use ui::layout::root::RootContext as _;
+use ui::menu::MenuItem;
 use ui::scroll_area::ScrollArea;
 use ui::spinner::Spinner;
 use ui::theme::ActiveTheme as _;
+use ui::toast::Toast;
 use ui::tooltip::Tooltip;
 use utils::relative_time;
 
@@ -40,7 +41,7 @@ use crate::pull_requests::dialogs::update::UpdatePrDialog;
 use crate::shared::commit_diff::{CommitDiffView, DiffPane};
 use crate::shared::labels::{ProfileDirectoryExt as _, ShortIdExt as _};
 use crate::shared::log_dropped;
-use crate::shared::widgets::status_badge;
+use crate::shared::widgets::StatusTarget;
 
 const NOT_FOUND: &str = "Pull request not found";
 const SIDEBAR_ID: &str = "Discussion";
@@ -105,6 +106,9 @@ pub struct PullRequestDetailView {
     pane: Entity<DiffPane>,
     scroll_handle: ScrollHandle,
     load_task: Option<gpui::Task<Result<(), anyhow::Error>>>,
+    status_menu_open: bool,
+    updating_status: bool,
+    status_task: Option<Task<()>>,
 }
 
 impl PullRequestDetailView {
@@ -146,6 +150,9 @@ impl PullRequestDetailView {
             pane,
             scroll_handle: ScrollHandle::new(),
             load_task: None,
+            status_menu_open: false,
+            updating_status: false,
+            status_task: None,
         }
     }
 
@@ -626,8 +633,109 @@ impl PullRequestDetailView {
         element.into_any_element()
     }
 
+    /// Publishes a status transition for this pull request and shows a toast with the outcome.
+    fn set_status(&mut self, next: RepoStatus, cx: &mut Context<Self>) {
+        if self.updating_status {
+            return;
+        }
+
+        let Some((root, previous)) = ({
+            let store = self.store.read(cx);
+            store
+                .pull_requests
+                .iter()
+                .find(|pr| pr.id == self.pr_id && pr.kind == Kind::GitPullRequest)
+                .map(|pr| (pr.clone(), store.status_of(pr)))
+        }) else {
+            return;
+        };
+
+        if previous == next {
+            return;
+        }
+
+        self.status_menu_open = false;
+        self.updating_status = true;
+        cx.notify();
+
+        let task = self
+            .store
+            .update(cx, |store, cx| store.set_status(&root, next, &[], cx));
+
+        self.status_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            log_dropped(this.update(cx, |this, cx| {
+                this.updating_status = false;
+                let toast = match result {
+                    Ok(()) => Toast::new(StatusTarget::PullRequest.updated_toast(previous, next))
+                        .icon(IconRole::Check),
+                    Err(error) => Toast::new(format!("Could not update status: {error:#}"))
+                        .icon(IconRole::Warning),
+                };
+                cx.toast(toast);
+                cx.notify();
+            }));
+        }));
+    }
+
+    fn render_status_actions(
+        &self,
+        status: RepoStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (primary, menu_items) = StatusTarget::PullRequest.actions(status);
+        let weak = cx.weak_entity();
+
+        DropdownMenu::new(SharedString::from(format!(
+            "pr-status-actions:{}",
+            self.pr_id
+        )))
+        .flex_none()
+        .label(primary.label)
+        .icon(Icon::named(primary.icon))
+        .variant(ButtonVariant::Secondary)
+        .small()
+        .loading(self.updating_status)
+        .disabled(self.updating_status)
+        .open(self.status_menu_open)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_status(primary.status, cx);
+        }))
+        .on_open_change(cx.processor(|this, open: bool, _, cx| {
+            this.status_menu_open = open;
+            cx.notify();
+        }))
+        .items(move |_, _| {
+            menu_items
+                .iter()
+                .map(|action| {
+                    let target_status = action.status;
+                    MenuItem::new(action.label)
+                        .icon(Icon::named(action.icon))
+                        .handler({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                log_dropped(weak.update(cx, |this, cx| {
+                                    this.set_status(target_status, cx);
+                                }));
+                            }
+                        })
+                })
+                .collect()
+        })
+    }
+
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (title, status, branch, author, created_at, target_branch, applied_commits) = {
+        let (
+            title,
+            status,
+            can_set_status,
+            branch,
+            author,
+            created_at,
+            target_branch,
+            applied_commits,
+        ) = {
             let store = self.store.read(cx);
             let Some(root) = store
                 .pull_requests
@@ -639,6 +747,7 @@ impl PullRequestDetailView {
             (
                 root.activity_subject(),
                 store.status_of(root),
+                store.can_set_status(root, cx),
                 root.branch_name(),
                 root.pubkey,
                 root.created_at,
@@ -676,7 +785,7 @@ impl PullRequestDetailView {
                 h_flex()
                     .gap_2()
                     .text_sm()
-                    .child(status_badge(status))
+                    .child(StatusTarget::PullRequest.badge(status))
                     .when_some(applied_commits.first(), |this, commit| {
                         let short = commit.short_id();
                         let label = match applied_commits.len() {
@@ -769,9 +878,12 @@ impl PullRequestDetailView {
 
                         this.child(button)
                     })
+                    .when(can_set_status, |this| {
+                        this.child(self.render_status_actions(status, cx))
+                    })
                     .map(|this| {
                         #[cfg(not(target_arch = "wasm32"))]
-                        this.when(can_apply, |this| {
+                        let this = this.when(can_apply, |this| {
                             this.child(
                                 Button::new("apply-patch")
                                     .label("Apply patch")
@@ -783,7 +895,8 @@ impl PullRequestDetailView {
                                         this.open_apply_dialog(window, cx);
                                     })),
                             )
-                        })
+                        });
+                        this
                     }),
             )
     }

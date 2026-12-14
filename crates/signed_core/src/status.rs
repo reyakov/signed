@@ -43,7 +43,11 @@ impl RepoStatus {
             .into_iter()
             .filter(|e| Self::from_kind(e.kind).is_some())
             .filter(|e| &e.pubkey == root_author || maintainers.contains(&e.pubkey))
-            .max_by_key(|e| e.created_at)
+            .max_by(|left, right| {
+                left.created_at
+                    .cmp(&right.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            })
     }
 
     /// Returns the status event for `root`; an Applied status names `applied_commits`, oldest first.
@@ -59,7 +63,7 @@ impl RepoStatus {
             .tag(Nip01Tag::public_key(root.pubkey))
             .tag(Nip01Tag::coordinate(repository.clone().into()));
 
-        if !applied_commits.is_empty() {
+        if self == Self::Applied && !applied_commits.is_empty() {
             builder = builder.tag(Nip34Tag::AppliedAsCommits(applied_commits.to_vec()));
         }
 

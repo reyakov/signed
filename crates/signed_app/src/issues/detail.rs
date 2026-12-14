@@ -4,29 +4,33 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, IntoElement, ListAlignment,
     ListSizingBehavior, ListState, ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    Styled as _, Subscription, Window, div, list, px, rems,
+    Styled as _, Subscription, Task, Window, div, list, px, rems,
 };
 use metadata::ProfileDirectory;
 use nostr::prelude::EventId;
-use signed_core::GitEvent;
+use signed_core::{GitEvent, RepoStatus};
 use signed_state::RepoStore;
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant};
-use ui::button::Button;
+use ui::button::{Button, ButtonVariant};
 use ui::common::{Sizable as _, StyledExt as _, h_flex, v_flex};
+use ui::dropdown_menu::DropdownMenu;
 use ui::empty_state::EmptyState;
 use ui::icons::{Icon, IconRole};
 use ui::input::{Input, InputState};
 use ui::layout::panel::{Panel, PanelSlot, PanelStack, SplitSide};
+use ui::layout::root::RootContext as _;
+use ui::menu::MenuItem;
 use ui::scroll_area::ScrollArea;
 use ui::spinner::Spinner;
 use ui::theme::ActiveTheme as _;
+use ui::toast::Toast;
 use ui::tooltip::Tooltip;
 use utils::relative_time;
 
 use crate::shared::labels::ProfileDirectoryExt as _;
 use crate::shared::log_dropped;
-use crate::shared::widgets::status_badge;
+use crate::shared::widgets::StatusTarget;
 
 /// The split pane showing the issue's participants and labels.
 const SIDEBAR_ID: &str = "Issue details";
@@ -40,6 +44,9 @@ pub struct IssueDetailView {
     directory: Entity<ProfileDirectory>,
     scroll_handle: ScrollHandle,
     comments_scroll: ListState,
+    status_menu_open: bool,
+    updating_status: bool,
+    status_task: Option<Task<()>>,
     _subscription: Subscription,
 }
 
@@ -67,6 +74,9 @@ impl IssueDetailView {
             directory,
             scroll_handle: ScrollHandle::new(),
             comments_scroll: ListState::new(0, ListAlignment::Top, px(48.)),
+            status_menu_open: false,
+            updating_status: false,
+            status_task: None,
             _subscription: subscription,
         }
     }
@@ -203,6 +213,98 @@ impl IssueDetailView {
             input.set_value("", window, cx);
         });
     }
+
+    /// Publishes a status transition for this issue and shows a toast with the outcome.
+    fn set_status(&mut self, next: RepoStatus, cx: &mut Context<Self>) {
+        if self.updating_status {
+            return;
+        }
+
+        let Some((root, previous)) = ({
+            let store = self.store.read(cx);
+            store
+                .issues
+                .iter()
+                .find(|issue| issue.id == self.issue_id)
+                .map(|issue| (issue.clone(), store.status_of(issue)))
+        }) else {
+            return;
+        };
+
+        if previous == next {
+            return;
+        }
+
+        self.status_menu_open = false;
+        self.updating_status = true;
+        cx.notify();
+
+        let task = self
+            .store
+            .update(cx, |store, cx| store.set_status(&root, next, &[], cx));
+
+        self.status_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            log_dropped(this.update(cx, |this, cx| {
+                this.updating_status = false;
+                let toast = match result {
+                    Ok(()) => Toast::new(StatusTarget::Issue.updated_toast(previous, next))
+                        .icon(IconRole::Check),
+                    Err(error) => Toast::new(format!("Could not update status: {error:#}"))
+                        .icon(IconRole::Warning),
+                };
+                cx.toast(toast);
+                cx.notify();
+            }));
+        }));
+    }
+
+    fn render_status_actions(
+        &self,
+        status: RepoStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (primary, menu_items) = StatusTarget::Issue.actions(status);
+        let weak = cx.weak_entity();
+
+        DropdownMenu::new(SharedString::from(format!(
+            "issue-status-actions:{}",
+            self.issue_id
+        )))
+        .flex_none()
+        .label(primary.label)
+        .icon(Icon::named(primary.icon))
+        .variant(ButtonVariant::Secondary)
+        .small()
+        .loading(self.updating_status)
+        .disabled(self.updating_status)
+        .open(self.status_menu_open)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.set_status(primary.status, cx);
+        }))
+        .on_open_change(cx.processor(|this, open: bool, _, cx| {
+            this.status_menu_open = open;
+            cx.notify();
+        }))
+        .items(move |_, _| {
+            menu_items
+                .iter()
+                .map(|action| {
+                    let target_status = action.status;
+                    MenuItem::new(action.label)
+                        .icon(Icon::named(action.icon))
+                        .handler({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                log_dropped(weak.update(cx, |this, cx| {
+                                    this.set_status(target_status, cx);
+                                }));
+                            }
+                        })
+                })
+                .collect()
+        })
+    }
 }
 
 impl Panel for IssueDetailView {
@@ -256,7 +358,7 @@ impl Render for IssueDetailView {
             };
         };
 
-        let (title, author, status, age, issue_id, content, pubkey) = {
+        let (title, author, status, can_set_status, age, issue_id, content, pubkey) = {
             let profile = self.directory.read(cx).profile(&issue.pubkey, cx);
             let content = if issue.content.is_empty() {
                 SharedString::from("No description provided.")
@@ -267,6 +369,7 @@ impl Render for IssueDetailView {
                 issue.activity_subject(),
                 profile.name(),
                 store.status_of(issue),
+                store.can_set_status(issue, cx),
                 relative_time(issue.created_at),
                 issue.id,
                 content,
@@ -285,8 +388,11 @@ impl Render for IssueDetailView {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(status_badge(status))
-                            .child(div().flex_1().min_w_0().font_semibold().child(title)),
+                            .child(StatusTarget::Issue.badge(status))
+                            .child(div().flex_1().min_w_0().font_semibold().child(title))
+                            .when(can_set_status, |this| {
+                                this.child(self.render_status_actions(status, cx))
+                            }),
                     )
                     .child(
                         v_flex()

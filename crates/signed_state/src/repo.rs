@@ -40,6 +40,7 @@ use crate::state::SyncState;
 const SYNC_POLL: Duration = Duration::from_secs(180);
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_SYNC_CHECKOUTS: usize = 8;
+const MAX_STATUS_CLOCK_BUMP_SECS: u64 = 60;
 
 /// Events emitted by [`RepoStore`] when local checkout state changes.
 #[derive(Debug, Clone)]
@@ -89,6 +90,7 @@ pub struct CheckoutSyncStatus {
 struct ResolvedStatus {
     status: RepoStatus,
     applied_commits: Vec<String>,
+    created_at: Option<Timestamp>,
 }
 
 #[derive(Default)]
@@ -463,8 +465,12 @@ impl RepoStore {
 
         #[cfg(not(target_arch = "wasm32"))]
         let signed_in = backend.read(cx).current_user().is_some();
+
         #[cfg(not(target_arch = "wasm32"))]
-        let checkout_paths = CheckoutsStore::global(cx).read(cx).associations_of(&addr);
+        let checkout_paths = match CheckoutsStore::try_global(cx) {
+            Some(checkouts) => checkouts.read(cx).associations_of(&addr),
+            None => Vec::new(),
+        };
 
         let work = cx.spawn_io(async move {
             let (same_id_events, activity, deletion_events) = async {
@@ -1449,7 +1455,21 @@ impl RepoStore {
             })
             .collect();
 
-        self.publish(status.event_builder(root, &addr, &applied_commits), cx)
+        let mut builder = status.event_builder(root, &addr, &applied_commits);
+        if let Some(previous_at) = self
+            .status_by_root
+            .get(&root.id)
+            .and_then(|resolved| resolved.created_at)
+        {
+            let now = Timestamp::now();
+            if now <= previous_at
+                && previous_at.as_secs() - now.as_secs() < MAX_STATUS_CLOCK_BUMP_SECS
+            {
+                builder = builder.custom_created_at(Timestamp::from(previous_at.as_secs() + 1));
+            }
+        }
+
+        self.publish(builder, cx)
     }
 
     /// Whether `user` is the root author or a repository maintainer, who may change a root's status.
@@ -1990,23 +2010,29 @@ impl RepoStore {
 
         cx.spawn(async move |this, cx| {
             let result = if is_private {
-                Backend::publish_builder_to_relays(&client, &signer, builder, &repo_relays)
-                    .await
-                    .map(|_| ())
+                Backend::publish_builder_to_relays(&client, &signer, builder, &repo_relays).await
             } else {
-                Backend::publish_builder_public(&client, &signer, builder, &excluded_private)
-                    .await
-                    .map(|_| ())
+                Backend::publish_builder_public(&client, &signer, builder, &excluded_private).await
             };
 
-            if let Err(e) = &result {
-                this.update(cx, |this, cx| {
-                    this.last_error = Some(e.to_string());
-                    cx.notify();
-                })?;
+            match result {
+                Ok(event) => {
+                    if let Err(error) = client.database().save_event(&event).await {
+                        log::warn!("failed to cache published event {}: {error}", event.id);
+                    }
+                    this.update(cx, |this, cx| {
+                        this.refresh(cx);
+                    })?;
+                    Ok(())
+                }
+                Err(error) => {
+                    this.update(cx, |this, cx| {
+                        this.last_error = Some(error.to_string());
+                        cx.notify();
+                    })?;
+                    Err(error)
+                }
             }
-
-            result
         })
     }
 
@@ -2044,6 +2070,7 @@ impl RepoStore {
                         applied_commits: latest
                             .map(|event| event.applied_commits())
                             .unwrap_or_default(),
+                        created_at: latest.map(|event| event.created_at),
                     },
                 )
             })

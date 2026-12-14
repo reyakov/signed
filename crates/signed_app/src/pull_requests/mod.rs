@@ -44,7 +44,7 @@ pub use send_patch::SendPatchView;
 use crate::app::AppRoot;
 use crate::shared::labels::ShortIdExt as _;
 use crate::shared::log_dropped;
-use crate::shared::widgets::{StatusCounts, status_badge};
+use crate::shared::widgets::{StatusCounts, StatusTarget};
 
 /// One pull request row, with its display strings built on rebuild.
 struct PrRow {
@@ -266,7 +266,11 @@ impl PullRequestsView {
                     .w_full()
                     .items_start()
                     .gap_2()
-                    .child(h_flex().w_20().child(status_badge(status)))
+                    .child(
+                        h_flex()
+                            .w_20()
+                            .child(StatusTarget::PullRequest.badge(status)),
+                    )
                     .child(
                         v_flex()
                             .flex_1()

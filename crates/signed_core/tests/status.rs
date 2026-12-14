@@ -158,3 +158,107 @@ fn applied_commits_lists_the_merge_commit_first() {
 
     assert_eq!(event.applied_commits(), [MERGE, FIRST, SECOND]);
 }
+
+#[test]
+fn latest_status_breaks_equal_timestamp_ties_by_event_id() {
+    let owner = keys_from_hex("0000000000000000000000000000000000000000000000000000000000000001");
+    let maintainer =
+        keys_from_hex("0000000000000000000000000000000000000000000000000000000000000002");
+    let root = root_event_id();
+
+    let closed = status_event(&maintainer, Kind::GitStatusClosed, root, 200);
+    let open = status_event(&owner, Kind::GitStatusOpen, root, 200);
+    let expected = closed.id.max(open.id);
+
+    assert_eq!(
+        RepoStatus::latest(
+            [&closed, &open],
+            &owner.public_key(),
+            &[maintainer.public_key()]
+        )
+        .map(|event| event.id),
+        Some(expected)
+    );
+    assert_eq!(
+        RepoStatus::latest(
+            [&open, &closed],
+            &owner.public_key(),
+            &[maintainer.public_key()]
+        )
+        .map(|event| event.id),
+        Some(expected)
+    );
+}
+
+#[test]
+fn non_applied_status_ignores_applied_commits() {
+    let author = keys_from_hex("0000000000000000000000000000000000000000000000000000000000000001");
+    let repository = RepoAddr::new(author.public_key(), "demo");
+    let root = pull_request(&author);
+    let commits = [
+        Sha1Hash::from_hex(FIRST).expect("sha1"),
+        Sha1Hash::from_hex(SECOND).expect("sha1"),
+    ];
+
+    let event = RepoStatus::Closed
+        .event_builder(&root, &repository, &commits)
+        .finalize(&author)
+        .expect("signed event");
+
+    assert_eq!(event.kind, Kind::GitStatusClosed);
+    assert!(
+        event
+            .tags
+            .iter()
+            .all(|tag| tag.kind() != "applied-as-commits")
+    );
+}
+
+#[test]
+fn issue_status_event_builder_targets_issue_root() {
+    let author = keys_from_hex("0000000000000000000000000000000000000000000000000000000000000001");
+    let repository = RepoAddr::new(
+        keys_from_hex("0000000000000000000000000000000000000000000000000000000000000002")
+            .public_key(),
+        "demo",
+    );
+    let maintainer =
+        keys_from_hex("0000000000000000000000000000000000000000000000000000000000000003");
+    let root = EventBuilder::new(Kind::GitIssue)
+        .content("bug report")
+        .finalize(&author)
+        .expect("signed event");
+
+    for (status, expected_kind) in [
+        (RepoStatus::Closed, Kind::GitStatusClosed),
+        (RepoStatus::Applied, Kind::GitStatusApplied),
+        (RepoStatus::Open, Kind::GitStatusOpen),
+    ] {
+        let event = status
+            .event_builder(&root, &repository, &[])
+            .finalize(&maintainer)
+            .expect("signed event");
+
+        assert_eq!(event.kind, expected_kind);
+        assert_eq!(
+            event
+                .tags
+                .iter()
+                .map(|tag| tag.into_owned().to_vec())
+                .collect::<Vec<_>>(),
+            vec![
+                vec!["e", &root.id.to_hex(), "", "root"],
+                vec!["p", &repository.public_key().to_hex()],
+                vec!["p", &author.public_key().to_hex()],
+                vec![
+                    "a",
+                    &format!(
+                        "30617:{}:{}",
+                        repository.public_key().to_hex(),
+                        repository.identifier()
+                    ),
+                ],
+            ]
+        );
+    }
+}

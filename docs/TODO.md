@@ -15,7 +15,7 @@
 
 ## Maintainer workflow
 
-- [ ] Add close issue / close PR / mark applied-merged actions, `RepoStore::set_status` exists but is only called for drafts.
+- [x] Add close issue / close PR / mark applied-merged actions, `RepoStore::set_status` exists but is only called for drafts.
 - [x] Carry `applied-as-commits` / `merge-commit` tags on status events (nak publishes these).
 - [x] Wire up `Repo::apply_patch` (`git am`) so patches can be applied in-app.
 

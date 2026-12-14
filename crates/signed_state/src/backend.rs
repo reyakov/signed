@@ -420,7 +420,7 @@ impl Backend {
         Self::with_pump(client, signer, None, cx)
     }
 
-    fn with_pump(
+    pub(crate) fn with_pump(
         client: Client,
         signer: UniversalSigner,
         current_user: Option<PublicKey>,
