@@ -20,7 +20,7 @@ use signed_core::{
 };
 use signed_git::Nip34Binding;
 #[cfg(not(target_arch = "wasm32"))]
-use signed_git::{Repo, RepoSyncStatus};
+use signed_git::{GitCache, GitHttpAuth, PatchParser, Repo, RepoSyncStatus};
 
 use crate::IoSpawn as _;
 use crate::backend::{AnnouncementSyncOutcome, Backend, BackendEvent};
@@ -50,6 +50,10 @@ pub enum RepoStoreEvent {
     PatchApplied {
         checkout: PathBuf,
     },
+    #[cfg(not(target_arch = "wasm32"))]
+    PrWorktreeChanged {
+        pr_id: EventId,
+    },
 }
 
 impl EventEmitter<RepoStoreEvent> for RepoStore {}
@@ -75,6 +79,108 @@ pub struct AppliedPatch {
     pub checkout: PathBuf,
     pub branch: Option<String>,
     pub commits: Vec<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Inputs resolved from Nostr events needed to check out a pull request into a linked worktree.
+#[derive(Debug, Clone)]
+pub struct PrCheckoutSpec {
+    pub pr_id: EventId,
+    pub latest_event_id: Option<EventId>,
+    pub branch: String,
+    pub source_branch: Option<String>,
+    pub tip: Option<String>,
+    pub merge_base: Option<String>,
+    pub clone_urls: Vec<Url>,
+    pub patch: Option<String>,
+    pub default_branch: Option<String>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PrCheckoutSpec {
+    /// Builds a checkout specification from a pull request root, related events, and announcement.
+    pub fn from_events(
+        root: &Event,
+        pull_requests: &[Event],
+        patches: &[Event],
+        announcement: Option<&Announcement>,
+        default_branch: Option<&str>,
+    ) -> Self {
+        let latest_update = PullRequest::latest_update(pull_requests.iter(), root);
+
+        let tip = latest_update
+            .and_then(GitEvent::current_commit)
+            .or_else(|| root.current_commit());
+
+        let merge_base = latest_update
+            .and_then(GitEvent::merge_base)
+            .or_else(|| root.merge_base());
+
+        let source_branch = root.branch_name();
+        let branch = Repo::pr_branch_name(
+            &root.id.to_hex(),
+            source_branch.as_deref(),
+            &root.activity_subject(),
+        );
+
+        let mut clone_urls: Vec<Url> = Vec::new();
+        for urls in [
+            latest_update.and_then(GitEvent::clone_urls),
+            root.clone_urls(),
+            announcement.map(|announcement| announcement.clone.clone()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for url in urls {
+                if !clone_urls.contains(&url) {
+                    clone_urls.push(url);
+                }
+            }
+        }
+
+        let linked = PullRequest::new(root).patches_for_tip(tip.as_deref(), patches.iter());
+        let patch = if !linked.is_empty() {
+            Some(
+                linked
+                    .iter()
+                    .map(|event| event.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        } else if !root.content.trim().is_empty()
+            && PatchParser::patch_diffs(&root.content).is_ok_and(|diff| !diff.files.is_empty())
+        {
+            Some(root.content.clone())
+        } else {
+            None
+        };
+
+        Self {
+            pr_id: root.id,
+            latest_event_id: latest_update.map(|event| event.id),
+            branch,
+            source_branch,
+            tip,
+            merge_base,
+            clone_urls,
+            patch,
+            default_branch: default_branch.map(str::to_owned),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// State of a checked-out pull request worktree on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrWorktree {
+    pub path: PathBuf,
+    pub base_repo: PathBuf,
+    pub branch: String,
+    pub head: Option<String>,
+    pub mirror_backed: bool,
+    pub is_main: bool,
+    pub dirty: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -122,6 +228,8 @@ pub struct RepoStore {
     pub cloning: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub applying_patch: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub checking_out_pr: bool,
     pub syncing_announcement: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub sync_statuses: Vec<CheckoutSyncStatus>,
@@ -1956,6 +2064,476 @@ impl RepoStore {
                         checkout: applied.checkout.clone(),
                     });
                     this.refresh(cx);
+                }
+
+                cx.notify();
+            })?;
+
+            guard.abort();
+            result
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Resolves the checkout spec for pull request root `pr_id` from loaded store state.
+    pub fn pr_checkout_spec(&self, pr_id: EventId) -> Option<PrCheckoutSpec> {
+        let root = self
+            .pull_requests
+            .iter()
+            .find(|event| event.kind == Kind::GitPullRequest && event.id == pr_id)?;
+
+        Some(PrCheckoutSpec::from_events(
+            root,
+            &self.pull_requests,
+            &self.patches,
+            self.announcement.as_ref(),
+            self.head.as_deref(),
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Inspects local checkouts and any existing cached mirror for a worktree on `branch`.
+    pub fn inspect_pr_worktree_blocking(
+        addr: &RepoAddr,
+        branch: &str,
+        local_candidates: &[PathBuf],
+    ) -> Option<PrWorktree> {
+        let cache = GitCache::try_global();
+        let cache_root_canon = cache.map(|cache| {
+            cache
+                .root()
+                .canonicalize()
+                .unwrap_or_else(|_| cache.root().to_path_buf())
+        });
+        let mut seen_bases: HashSet<PathBuf> = HashSet::new();
+
+        for candidate in local_candidates {
+            if !candidate.is_dir() {
+                continue;
+            }
+
+            let Ok(repo) = Repo::open(candidate) else {
+                continue;
+            };
+
+            let base_path = repo
+                .main_worktree_path()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| candidate.clone());
+
+            let base_canon = base_path
+                .canonicalize()
+                .unwrap_or_else(|_| base_path.clone());
+
+            if !seen_bases.insert(base_canon.clone()) {
+                continue;
+            }
+
+            let mirror_backed = cache_root_canon
+                .as_ref()
+                .is_some_and(|root| base_canon.starts_with(root));
+
+            if let Ok(Some(worktree)) = repo.worktree_for_branch(branch)
+                && !worktree.prunable
+                && worktree.path.is_dir()
+                && let Ok(wt_repo) = Repo::open(&worktree.path)
+            {
+                return Some(PrWorktree {
+                    path: worktree.path,
+                    base_repo: base_path,
+                    branch: branch.to_owned(),
+                    head: wt_repo.head().or(worktree.head),
+                    mirror_backed,
+                    is_main: worktree.is_main,
+                    dirty: wt_repo.is_dirty(),
+                });
+            }
+        }
+
+        if let Some(cache) = cache
+            && let Ok(Some(mirror)) = cache.open(addr)
+        {
+            let base_path = cache.repo_path(addr);
+            let base_canon = base_path
+                .canonicalize()
+                .unwrap_or_else(|_| base_path.clone());
+
+            if seen_bases.insert(base_canon)
+                && let Ok(Some(worktree)) = mirror.worktree_for_branch(branch)
+                && !worktree.prunable
+                && worktree.path.is_dir()
+                && let Ok(wt_repo) = Repo::open(&worktree.path)
+            {
+                return Some(PrWorktree {
+                    path: worktree.path,
+                    base_repo: base_path,
+                    branch: branch.to_owned(),
+                    head: wt_repo.head().or(worktree.head),
+                    mirror_backed: true,
+                    is_main: worktree.is_main,
+                    dirty: wt_repo.is_dirty(),
+                });
+            }
+        }
+
+        None
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Checks out or updates a pull request into a linked worktree, preferring `base_repo_override` over the cached mirror.
+    pub fn checkout_pr_worktree_blocking(
+        addr: &RepoAddr,
+        spec: &PrCheckoutSpec,
+        base_repo_override: Option<&Path>,
+        worktree_path_override: Option<&Path>,
+        update: bool,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<PrWorktree, Error> {
+        let (base_repo, base_repo_path, mirror_backed) = match base_repo_override {
+            Some(path) => {
+                let opened = Repo::open(path)
+                    .with_context(|| format!("failed to open repository at {}", path.display()))?;
+
+                let main_path = opened
+                    .main_worktree_path()?
+                    .unwrap_or_else(|| path.to_path_buf());
+
+                let repo = if main_path != path {
+                    Repo::open(&main_path)?
+                } else {
+                    opened
+                };
+
+                (repo, main_path, false)
+            }
+            None => {
+                let cache = GitCache::global();
+                let repo = cache.ensure_clone(addr, &spec.clone_urls, auth)?;
+                (repo, cache.repo_path(addr), true)
+            }
+        };
+
+        if let Err(error) = base_repo.prune_worktrees() {
+            log::warn!("failed to prune stale worktrees: {error:#}");
+        }
+
+        let existing = base_repo
+            .worktree_for_branch(&spec.branch)?
+            .filter(|worktree| !worktree.prunable && worktree.path.is_dir());
+
+        if let Some(worktree) = existing.as_ref()
+            && !update
+        {
+            let wt_repo = Repo::open(&worktree.path)?;
+            return Ok(PrWorktree {
+                path: worktree.path.clone(),
+                base_repo: base_repo_path,
+                branch: spec.branch.clone(),
+                head: wt_repo.head().or_else(|| worktree.head.clone()),
+                mirror_backed,
+                is_main: worktree.is_main,
+                dirty: wt_repo.is_dirty(),
+            });
+        }
+
+        let target_path = worktree_path_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| GitCache::global().pr_worktree_path(addr, &spec.branch));
+
+        let event_id_hexes: Vec<String> = [spec.latest_event_id, Some(spec.pr_id)]
+            .into_iter()
+            .flatten()
+            .map(|id| id.to_hex())
+            .collect();
+        let event_ids: Vec<&str> = event_id_hexes.iter().map(String::as_str).collect();
+
+        let mut checked_out_path: Option<PathBuf> = None;
+
+        if let Some(tip) = spec.tip.as_deref() {
+            match base_repo.fetch_pr_commit(
+                tip,
+                &event_ids,
+                &spec.clone_urls,
+                spec.source_branch.as_deref(),
+                auth,
+            ) {
+                Ok(resolved_tip) => {
+                    if let Some(worktree) = existing.as_ref() {
+                        Repo::update_worktree_branch(&worktree.path, &spec.branch, &resolved_tip)?;
+                        checked_out_path = Some(worktree.path.clone());
+                    } else {
+                        base_repo.add_worktree(&spec.branch, &target_path, &resolved_tip)?;
+                        checked_out_path = Some(target_path.clone());
+                    }
+                }
+                Err(fetch_error) => {
+                    if spec.patch.is_some() {
+                        log::warn!(
+                            "failed to fetch commit {tip} for {}, falling back to patch series: {fetch_error:#}",
+                            spec.branch
+                        );
+                    } else {
+                        return Err(fetch_error);
+                    }
+                }
+            }
+        }
+
+        if checked_out_path.is_none() {
+            let Some(patch) = spec.patch.as_deref() else {
+                bail!("pull request has neither a commit nor patches to check out");
+            };
+
+            let base_commit = spec
+                .merge_base
+                .as_deref()
+                .and_then(|commit| base_repo.resolve(commit).ok())
+                .or_else(|| {
+                    spec.default_branch.as_deref().and_then(|branch| {
+                        let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+                        base_repo
+                            .resolve(&format!("refs/heads/{branch}"))
+                            .ok()
+                            .or_else(|| {
+                                base_repo
+                                    .resolve(&format!("refs/remotes/origin/{branch}"))
+                                    .ok()
+                            })
+                    })
+                })
+                .or_else(|| base_repo.head())
+                .context("cannot determine a base commit to apply pull request patches")?;
+
+            if let Some(worktree) = existing.as_ref() {
+                let wt_repo = Repo::open(&worktree.path)?;
+                wt_repo.check_clean_worktree()?;
+                let prior_head = wt_repo.head();
+
+                Repo::update_worktree_branch(&worktree.path, &spec.branch, &base_commit)?;
+                let apply_result =
+                    Repo::open(&worktree.path).and_then(|wt_repo| wt_repo.apply_patch(patch));
+
+                match apply_result {
+                    Ok(_) => checked_out_path = Some(worktree.path.clone()),
+                    Err(error) => {
+                        if let Some(prior_head) = prior_head.as_deref()
+                            && let Err(restore_error) = Repo::update_worktree_branch(
+                                &worktree.path,
+                                &spec.branch,
+                                prior_head,
+                            )
+                        {
+                            return Err(anyhow::anyhow!(
+                                "{error} (also failed to restore {}: {restore_error})",
+                                spec.branch
+                            ));
+                        }
+                        return Err(error);
+                    }
+                }
+            } else {
+                let prior_branch_oid = base_repo
+                    .resolve(&format!("refs/heads/{}", spec.branch))
+                    .ok();
+                base_repo.add_worktree(&spec.branch, &target_path, &base_commit)?;
+                let apply_result =
+                    Repo::open(&target_path).and_then(|wt_repo| wt_repo.apply_patch(patch));
+
+                match apply_result {
+                    Ok(_) => checked_out_path = Some(target_path.clone()),
+                    Err(error) => {
+                        if let Some(prior_oid) = prior_branch_oid.as_deref() {
+                            if let Err(cleanup_error) =
+                                base_repo.remove_worktree(&target_path, None, true)
+                            {
+                                log::warn!(
+                                    "failed to clean up worktree {} after patch failure: {cleanup_error:#}",
+                                    target_path.display()
+                                );
+                            } else if let Err(restore_error) =
+                                base_repo.force_branch_ref(&spec.branch, prior_oid)
+                            {
+                                log::warn!(
+                                    "failed to restore branch {} after patch failure: {restore_error:#}",
+                                    spec.branch
+                                );
+                            }
+                        } else if let Err(cleanup_error) =
+                            base_repo.remove_worktree(&target_path, Some(&spec.branch), true)
+                        {
+                            log::warn!(
+                                "failed to clean up worktree {} after patch failure: {cleanup_error:#}",
+                                target_path.display()
+                            );
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+        }
+
+        let final_path =
+            checked_out_path.context("pull request checkout did not produce a worktree")?;
+        let wt_repo = Repo::open(&final_path)?;
+
+        Ok(PrWorktree {
+            path: final_path,
+            base_repo: base_repo_path,
+            branch: spec.branch.clone(),
+            head: wt_repo.head(),
+            mirror_backed,
+            is_main: existing.as_ref().is_some_and(|worktree| worktree.is_main),
+            dirty: wt_repo.is_dirty(),
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Inspects disk asynchronously for an existing worktree for pull request `pr_id`.
+    pub fn inspect_pr_worktree(&self, pr_id: EventId, cx: &App) -> Task<Option<PrWorktree>> {
+        let Some(addr) = self.addr.clone() else {
+            return Task::ready(None);
+        };
+        let Some(spec) = self.pr_checkout_spec(pr_id) else {
+            return Task::ready(None);
+        };
+
+        let mut local_candidates = Vec::new();
+        if let Some(path) = &self.path {
+            local_candidates.push(path.clone());
+        }
+        if let Some(checkouts) = CheckoutsStore::try_global(cx) {
+            local_candidates.extend(checkouts.read(cx).associations_of(&addr));
+        }
+
+        cx.background_executor().spawn(async move {
+            Self::inspect_pr_worktree_blocking(&addr, &spec.branch, &local_candidates)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Checks out or updates pull request `pr_id` into a linked worktree on a background thread.
+    pub fn checkout_pr_worktree(
+        &mut self,
+        pr_id: EventId,
+        update: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PrWorktree, Error>> {
+        if self.checking_out_pr {
+            return Task::ready(Err(anyhow::anyhow!(
+                "A pull request worktree operation is already in progress"
+            )));
+        }
+
+        let Some(addr) = self.addr.clone() else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "This repository is not published to Nostr yet"
+            )));
+        };
+
+        let Some(spec) = self.pr_checkout_spec(pr_id) else {
+            return Task::ready(Err(anyhow::anyhow!("Pull request not found")));
+        };
+
+        let mut local_candidates = Vec::new();
+        if let Some(path) = &self.path {
+            local_candidates.push(path.clone());
+        }
+
+        if let Some(checkouts) = CheckoutsStore::try_global(cx) {
+            local_candidates.extend(checkouts.read(cx).associations_of(&addr));
+        }
+        let base_repo = local_candidates.into_iter().find(|path| path.is_dir());
+
+        let auth_task = self.is_private().then(|| {
+            let backend = Backend::global(cx);
+            let url_strings: Vec<String> =
+                spec.clone_urls.iter().map(ToString::to_string).collect();
+            backend.read(cx).git_http_auth(url_strings, cx)
+        });
+
+        self.checking_out_pr = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let guard = cx.on_drop(&this, |this, cx| {
+                this.checking_out_pr = false;
+                cx.notify();
+            });
+
+            let result = async {
+                let auth = match auth_task {
+                    Some(task) => Some(task.await?),
+                    None => None,
+                };
+                cx.background_spawn(async move {
+                    Self::checkout_pr_worktree_blocking(
+                        &addr,
+                        &spec,
+                        base_repo.as_deref(),
+                        None,
+                        update,
+                        auth.as_ref(),
+                    )
+                })
+                .await
+            }
+            .await;
+
+            this.update(cx, |this, cx| {
+                this.checking_out_pr = false;
+
+                if result.is_ok() {
+                    cx.emit(RepoStoreEvent::PrWorktreeChanged { pr_id });
+                }
+
+                cx.notify();
+            })?;
+
+            guard.abort();
+            result
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Removes a linked pull request worktree on a background thread and deletes its `pr/` branch.
+    pub fn remove_pr_worktree(
+        &mut self,
+        pr_id: EventId,
+        worktree: PrWorktree,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), Error>> {
+        if self.checking_out_pr {
+            return Task::ready(Err(anyhow::anyhow!(
+                "A pull request worktree operation is already in progress"
+            )));
+        }
+
+        self.checking_out_pr = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let guard = cx.on_drop(&this, |this, cx| {
+                this.checking_out_pr = false;
+                cx.notify();
+            });
+
+            let result = cx
+                .background_spawn(async move {
+                    Repo::open(&worktree.base_repo)?.remove_worktree(
+                        &worktree.path,
+                        Some(&worktree.branch),
+                        force,
+                    )
+                })
+                .await;
+
+            this.update(cx, |this, cx| {
+                this.checking_out_pr = false;
+
+                if result.is_ok() {
+                    cx.emit(RepoStoreEvent::PrWorktreeChanged { pr_id });
                 }
 
                 cx.notify();

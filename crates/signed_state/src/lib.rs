@@ -13,6 +13,8 @@ mod repo;
 mod repos;
 mod state;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::RepoActivity;
 pub use backend::{
     AnnouncementRelayResult, AnnouncementRelayStatus, AnnouncementSyncOutcome, Backend,
     BackendEvent,
@@ -32,7 +34,7 @@ pub use push::grasp_clone_url;
 pub use push::{GraspServer, NonFastForwardError, PushOutcome, stage_state_event};
 pub use refresh::{RefreshGate, RefreshRequest};
 #[cfg(not(target_arch = "wasm32"))]
-pub use repo::{AppliedPatch, CheckoutSyncStatus, PatchSource};
+pub use repo::{AppliedPatch, CheckoutSyncStatus, PatchSource, PrCheckoutSpec, PrWorktree};
 pub use repo::{RepoStore, RepoStoreEvent};
 pub use repos::RepoListStore;
 use settings::SettingsStore;
@@ -106,7 +108,7 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
     };
 
     #[cfg(not(target_arch = "wasm32"))]
-    GitCache::install_global(paths::repos_dir().to_path_buf());
+    GitCache::install_global_with_worktrees(paths::repos_dir(), paths::worktrees_dir());
     #[cfg(target_arch = "wasm32")]
     GitCache::install_global(cx.http_client());
 
@@ -125,7 +127,11 @@ pub fn init(cx: &mut App) -> anyhow::Result<()> {
 /// Creates the data directories and opens the LMDB database, falling back to a temporary directory when it cannot be opened.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_native_backend(cx: &App) -> anyhow::Result<NostrBackend> {
-    for dir in [paths::nostr_dir(), paths::repos_dir()] {
+    for dir in [
+        paths::nostr_dir(),
+        paths::repos_dir(),
+        paths::worktrees_dir(),
+    ] {
         if let Err(error) = std::fs::create_dir_all(dir) {
             log::warn!("failed to create {}: {error}", dir.display());
         }

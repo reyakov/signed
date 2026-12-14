@@ -49,6 +49,12 @@ static NOSTR_DIR: LazyLock<PathBuf> = LazyLock::new(|| CURRENT_DATA_DIR.as_path(
 static REPOS_DIR: LazyLock<PathBuf> =
     LazyLock::new(|| std::env::temp_dir().join(APP_NAME_LOWERCASE).join("repos"));
 
+static WORKTREES_DIR: LazyLock<PathBuf> = LazyLock::new(|| {
+    std::env::temp_dir()
+        .join(APP_NAME_LOWERCASE)
+        .join("worktrees")
+});
+
 static SETTINGS_FILE: LazyLock<PathBuf> = LazyLock::new(|| config_dir().join("settings.json"));
 
 /// Returns `dir`, or the temp directory when the platform could not resolve it.
@@ -101,6 +107,11 @@ pub fn nostr_dir() -> &'static Path {
 /// The grasp mirror cache, disposable and re-cloned on demand, so it lives in the temp directory.
 pub fn repos_dir() -> &'static Path {
     REPOS_DIR.as_path()
+}
+
+/// Linked git worktrees for pull request checkouts, disposable and kept in a space-free temp path.
+pub fn worktrees_dir() -> &'static Path {
+    WORKTREES_DIR.as_path()
 }
 
 pub fn settings_file() -> &'static Path {

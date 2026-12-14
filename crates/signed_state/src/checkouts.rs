@@ -225,13 +225,18 @@ impl CheckoutsStore {
         let scanned = LocalReposStore::global(cx).read(cx).repos.clone();
 
         let work = cx.background_spawn(async move {
-            let cache_root = GitCache::global().root().canonicalize().ok();
+            let cache = GitCache::global();
+            let cache_root = cache.root().canonicalize().ok();
+            let worktrees_root = cache.worktrees_root().canonicalize().ok();
             let scanned: Vec<LocalRepo> = scanned
                 .iter()
                 .filter(|repo| {
                     !cache_root
                         .as_ref()
                         .is_some_and(|root| repo.path.starts_with(root))
+                        && !worktrees_root
+                            .as_ref()
+                            .is_some_and(|root| repo.path.starts_with(root))
                 })
                 .cloned()
                 .collect();

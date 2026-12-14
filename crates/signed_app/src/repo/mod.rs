@@ -60,7 +60,7 @@ pub mod helpers;
 pub mod history;
 pub mod refs;
 #[cfg(not(target_arch = "wasm32"))]
-mod terminal;
+pub(crate) mod terminal;
 
 use about::RepoAboutView;
 use files::{OpenCommitHandler, RepoFilesView};
@@ -428,6 +428,7 @@ impl RepoDetailView {
                         this.history.update(cx, |history, cx| history.reload(cx));
                     }
                 }
+                RepoStoreEvent::PrWorktreeChanged { .. } => {}
             },
         ));
     }

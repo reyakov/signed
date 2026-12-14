@@ -63,6 +63,17 @@ pub struct NostrRepoUrl {
     pub relays: Vec<RelayUrl>,
 }
 
+/// A worktree registered with a git repository, parsed from `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkedWorktree {
+    pub path: PathBuf,
+    pub head: Option<String>,
+    pub branch: Option<String>,
+    pub bare: bool,
+    pub prunable: bool,
+    pub is_main: bool,
+}
+
 pub struct Repo {
     pub(crate) inner: gix::Repository,
 }
@@ -76,6 +87,13 @@ impl Repo {
     /// Opens the repository at `workdir` with the object cache that diffs and walks need.
     pub fn open(workdir: &Path) -> Result<Self> {
         let mut repo = gix::open(workdir)?;
+        repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
+        Ok(Self::new(repo))
+    }
+
+    /// Discovers the repository containing `path`, including subdirectories and linked worktrees.
+    pub fn discover(path: &Path) -> Result<Self> {
+        let mut repo = gix::discover(path)?;
         repo.object_cache_size_if_unset(OBJECT_CACHE_BYTES);
         Ok(Self::new(repo))
     }
@@ -241,6 +259,11 @@ impl Repo {
     /// Returns the worktree directory, or `.` for a bare repository.
     pub(crate) fn workdir_or_dot(&self) -> &Path {
         self.inner.workdir().unwrap_or_else(|| Path::new("."))
+    }
+
+    /// Returns the worktree directory, or the git directory for a bare repository.
+    fn git_dir_or_workdir(&self) -> &Path {
+        self.inner.workdir().unwrap_or_else(|| self.inner.git_dir())
     }
 
     /// Returns the HEAD commit id, or `None` for an unborn HEAD.
@@ -1347,6 +1370,414 @@ impl Repo {
             (false, false) => format!("{stderr}\n{stdout}"),
             (true, true) => format!("exit status {}", output.status),
         }
+    }
+
+    /// Builds a deterministic `pr/` branch name from a pull request event id, optional branch hint, and subject.
+    pub fn pr_branch_name(pr_id_hex: &str, branch_name: Option<&str>, subject: &str) -> String {
+        let short: String = pr_id_hex
+            .chars()
+            .take(8)
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect();
+
+        let mut cleaned = branch_name
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| subject.trim());
+
+        loop {
+            if let Some(rest) = cleaned.strip_prefix("refs/heads/") {
+                cleaned = rest;
+            } else if let Some(rest) = cleaned.strip_prefix("pr/") {
+                cleaned = rest;
+            } else {
+                break;
+            }
+        }
+
+        let mut slug = String::new();
+        let mut previous_dash = false;
+        for ch in cleaned.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                previous_dash = false;
+            } else if !slug.is_empty() && !previous_dash {
+                slug.push('-');
+                previous_dash = true;
+            }
+        }
+
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+
+        if slug.len() > 48 {
+            slug.truncate(48);
+            while slug.ends_with('-') {
+                slug.pop();
+            }
+        }
+
+        if slug.is_empty() {
+            format!("pr/{short}")
+        } else {
+            format!("pr/{slug}-{short}")
+        }
+    }
+
+    /// Lists all worktrees registered with this repository, main worktree first.
+    pub fn list_worktrees(&self) -> Result<Vec<LinkedWorktree>> {
+        let output = Self::run_git(
+            self.git_dir_or_workdir(),
+            &["worktree", "list", "--porcelain"],
+            "git worktree list",
+        )?;
+
+        if !output.status.success() {
+            bail!(
+                "git worktree list failed: {}",
+                Self::format_git_output(&output)
+            );
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut worktrees = Vec::new();
+        let mut current: Option<LinkedWorktree> = None;
+
+        for raw_line in stdout.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                if let Some(worktree) = current.take() {
+                    worktrees.push(worktree);
+                }
+                continue;
+            }
+
+            if let Some(path) = line.strip_prefix("worktree ") {
+                if let Some(worktree) = current.take() {
+                    worktrees.push(worktree);
+                }
+                current = Some(LinkedWorktree {
+                    path: PathBuf::from(path),
+                    head: None,
+                    branch: None,
+                    bare: false,
+                    prunable: false,
+                    is_main: worktrees.is_empty(),
+                });
+            } else if let Some(worktree) = current.as_mut() {
+                if let Some(head) = line.strip_prefix("HEAD ") {
+                    worktree.head = Some(head.to_owned());
+                } else if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+                    worktree.branch = Some(branch.to_owned());
+                } else if line == "bare" {
+                    worktree.bare = true;
+                } else if line == "prunable" || line.starts_with("prunable ") {
+                    worktree.prunable = true;
+                }
+            }
+        }
+
+        if let Some(worktree) = current.take() {
+            worktrees.push(worktree);
+        }
+
+        Ok(worktrees)
+    }
+
+    /// Returns the registered worktree checked out on `branch`, if any.
+    pub fn worktree_for_branch(&self, branch: &str) -> Result<Option<LinkedWorktree>> {
+        Ok(self
+            .list_worktrees()?
+            .into_iter()
+            .find(|worktree| worktree.branch.as_deref() == Some(branch)))
+    }
+
+    /// Returns the main worktree path of this repository.
+    pub fn main_worktree_path(&self) -> Result<Option<PathBuf>> {
+        Ok(self
+            .list_worktrees()?
+            .into_iter()
+            .find(|worktree| worktree.is_main)
+            .map(|worktree| worktree.path))
+    }
+
+    /// Prunes stale linked worktree administrative records.
+    pub fn prune_worktrees(&self) -> Result<()> {
+        let output = Self::run_git(
+            self.git_dir_or_workdir(),
+            &["worktree", "prune"],
+            "git worktree prune",
+        )?;
+
+        if !output.status.success() {
+            bail!(
+                "git worktree prune failed: {}",
+                Self::format_git_output(&output)
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Ensures pull request `commit` exists locally by fetching across `clone_urls` as needed.
+    pub fn fetch_pr_commit<U: AsRef<str>>(
+        &self,
+        commit: &str,
+        event_ids: &[&str],
+        clone_urls: &[U],
+        branch_hint: Option<&str>,
+        auth: Option<&GitHttpAuth>,
+    ) -> Result<String> {
+        if self.commit(commit)?.is_some() {
+            return self.resolve(commit);
+        }
+
+        let short: String = commit.chars().take(12).collect();
+        if clone_urls.is_empty() {
+            bail!("failed to fetch pull request commit {short}: no clone URLs available");
+        }
+
+        let dir = self.git_dir_or_workdir();
+        let branch_hint = branch_hint
+            .map(str::trim)
+            .map(|hint| hint.strip_prefix("refs/heads/").unwrap_or(hint))
+            .filter(|hint| !hint.is_empty());
+
+        let mut last_error: Option<String> = None;
+
+        for url in clone_urls {
+            let transport_url = Self::transport_url(url.as_ref());
+
+            // Fetch each NIP-34 event ref separately so one missing ref does not abort another.
+            let mut seen_events = HashSet::new();
+            for event_id in event_ids {
+                if event_id.is_empty() || !seen_events.insert(*event_id) {
+                    continue;
+                }
+
+                let refspec = format!("+refs/nostr/{event_id}:refs/nostr/{event_id}");
+                let output = Self::run_git_with_auth(
+                    dir,
+                    &transport_url,
+                    auth,
+                    &["fetch", "--no-tags", &transport_url, &refspec],
+                    "git fetch",
+                )?;
+
+                if !output.status.success() {
+                    last_error = Some(Self::format_git_output(&output));
+                }
+
+                if self.commit(commit)?.is_some() {
+                    return self.resolve(commit);
+                }
+            }
+
+            // Direct commit SHA fetch when the server permits uploadpack.allowAnySHA1InWant.
+            let output = Self::run_git_with_auth(
+                dir,
+                &transport_url,
+                auth,
+                &["fetch", "--no-tags", &transport_url, commit],
+                "git fetch",
+            )?;
+
+            if !output.status.success() {
+                last_error = Some(Self::format_git_output(&output));
+            }
+
+            if self.commit(commit)?.is_some() {
+                return self.resolve(commit);
+            }
+
+            if let Some(hint) = branch_hint {
+                let refspec = format!("refs/heads/{hint}");
+                let output = Self::run_git_with_auth(
+                    dir,
+                    &transport_url,
+                    auth,
+                    &["fetch", "--no-tags", &transport_url, &refspec],
+                    "git fetch",
+                )?;
+
+                if !output.status.success() {
+                    last_error = Some(Self::format_git_output(&output));
+                }
+
+                if self.commit(commit)?.is_some() {
+                    return self.resolve(commit);
+                }
+            }
+
+            // Fetch remote heads into FETCH_HEAD only, avoiding local ref pollution.
+            let output = Self::run_git_with_auth(
+                dir,
+                &transport_url,
+                auth,
+                &["fetch", "--no-tags", &transport_url, "refs/heads/*"],
+                "git fetch",
+            )?;
+
+            if !output.status.success() {
+                last_error = Some(Self::format_git_output(&output));
+            }
+
+            if self.commit(commit)?.is_some() {
+                return self.resolve(commit);
+            }
+        }
+
+        match last_error {
+            Some(detail) => bail!("failed to fetch pull request commit {short}: {detail}"),
+            None => bail!("pull request commit {short} was not found on any clone URL"),
+        }
+    }
+
+    /// Creates a linked worktree at `path` on `branch` starting at `start_point`.
+    pub fn add_worktree(&self, branch: &str, path: &Path, start_point: &str) -> Result<()> {
+        if let Err(error) = self.prune_worktrees() {
+            log::warn!("failed to prune stale worktrees: {error:#}");
+        }
+
+        if path.exists() {
+            bail!("worktree destination already exists: {}", path.display());
+        }
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let output = Self::git_command(self.git_dir_or_workdir())
+            .args(["worktree", "add", "-B", branch])
+            .arg(path)
+            .arg(start_point)
+            .stderr(Stdio::piped())
+            .output()
+            .context("failed to spawn `git worktree add`")?;
+
+        if !output.status.success() {
+            bail!(
+                "git worktree add failed: {}",
+                Self::format_git_output(&output)
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Updates a clean linked worktree at `worktree_path` to `target_commit` on `branch`.
+    pub fn update_worktree_branch(
+        worktree_path: &Path,
+        branch: &str,
+        target_commit: &str,
+    ) -> Result<()> {
+        let repo = Self::open(worktree_path)?;
+        repo.check_clean_worktree()?;
+
+        let output = Self::run_git(
+            worktree_path,
+            &["checkout", "-B", branch, target_commit],
+            "git checkout",
+        )?;
+
+        if !output.status.success() {
+            bail!("git checkout failed: {}", Self::format_git_output(&output));
+        }
+
+        Ok(())
+    }
+
+    /// Points local `branch` at `target` without changing any worktree.
+    pub fn force_branch_ref(&self, branch: &str, target: &str) -> Result<()> {
+        let output = Self::run_git(
+            self.git_dir_or_workdir(),
+            &["branch", "-f", branch, target],
+            "git branch -f",
+        )?;
+
+        if !output.status.success() {
+            bail!("git branch -f failed: {}", Self::format_git_output(&output));
+        }
+
+        Ok(())
+    }
+
+    /// Removes a linked worktree and optionally deletes its `pr/` branch.
+    pub fn remove_worktree(
+        &self,
+        worktree_path: &Path,
+        delete_branch: Option<&str>,
+        force: bool,
+    ) -> Result<()> {
+        let target = worktree_path
+            .canonicalize()
+            .unwrap_or_else(|_| worktree_path.to_path_buf());
+
+        let matched = self
+            .list_worktrees()?
+            .into_iter()
+            .find(|worktree| {
+                worktree
+                    .path
+                    .canonicalize()
+                    .unwrap_or_else(|_| worktree.path.clone())
+                    == target
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} is not a linked worktree of this repository",
+                    worktree_path.display()
+                )
+            })?;
+
+        if matched.is_main {
+            bail!("cannot remove the main repository worktree");
+        }
+
+        if matched.path.exists() {
+            let mut command = Self::git_command(self.git_dir_or_workdir());
+            command.args(["worktree", "remove"]);
+
+            if force {
+                command.arg("--force");
+            }
+
+            let output = command
+                .arg(&matched.path)
+                .stderr(Stdio::piped())
+                .output()
+                .context("failed to spawn `git worktree remove`")?;
+
+            if !output.status.success() {
+                bail!(
+                    "git worktree remove failed: {}",
+                    Self::format_git_output(&output)
+                );
+            }
+        } else {
+            self.prune_worktrees()?;
+        }
+
+        if let Some(branch) = delete_branch
+            && branch.starts_with("pr/")
+            && self
+                .inner
+                .try_find_reference(&format!("refs/heads/{branch}"))?
+                .is_some()
+        {
+            let output = Self::run_git(
+                self.git_dir_or_workdir(),
+                &["branch", "-D", branch],
+                "git branch -D",
+            )?;
+
+            if !output.status.success() {
+                bail!("git branch -D failed: {}", Self::format_git_output(&output));
+            }
+        }
+
+        Ok(())
     }
 
     /// Applies an mbox patch series with `git am --3way`, returning created commit ids oldest first.

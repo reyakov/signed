@@ -25,7 +25,7 @@ use signed_core::{
     canonical_repository_url, git_http_authorization,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use signed_core::{AnnouncementOptions, PrivateRelayListError};
+use signed_core::{AnnouncementOptions, PrivateRelayListError, RepoStatus};
 #[cfg(target_arch = "wasm32")]
 use signed_git::WebHttpAuthorizer;
 use signed_git::{GitCache, GitHttpAuth};
@@ -63,6 +63,15 @@ const MAX_ANNOUNCEMENT_DISCOVERY_ROUNDS: usize = 3;
 pub(crate) type AuthCache = Arc<Mutex<HashMap<(PublicKey, String), (Instant, String)>>>;
 #[cfg(not(target_arch = "wasm32"))]
 pub type LoadedAnnouncement = (Announcement, Option<String>);
+
+#[cfg(not(target_arch = "wasm32"))]
+/// One-shot pull request, patch, and status events loaded for a repository.
+#[derive(Debug, Clone, Default)]
+pub struct RepoActivity {
+    pub pull_requests: Vec<Event>,
+    pub patches: Vec<Event>,
+    pub statuses: Vec<Event>,
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 struct TrackedSubscription {
@@ -1913,6 +1922,91 @@ impl Backend {
             sync_bootstrap_only(&client, addr.announcement_filter(), SyncOptions::default())
                 .await?;
             Self::stored_announcement(&client, &addr).await
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Fetches a repository's pull requests, patches, and statuses once from its relays and LMDB.
+    pub fn load_repo_activity(
+        &self,
+        announcement: Announcement,
+        cx: &App,
+    ) -> Task<Result<RepoActivity, Error>> {
+        let client = self.client.clone();
+        let subscriptions = self.subscriptions.clone();
+        let executor = cx.background_executor().clone();
+
+        cx.spawn_io(async move {
+            let addr = announcement.addr();
+            let mut filters = vec![addr.activity_filter()];
+            filters.extend(addr.deletion_filters());
+
+            let mut target_relays = Self::dedup_relays(&announcement.relays, None);
+            if !announcement.private {
+                for relay in BOOTSTRAP_RELAYS
+                    .iter()
+                    .filter_map(|url| RelayUrl::parse(url).ok())
+                {
+                    if !target_relays.contains(&relay) {
+                        target_relays.push(relay);
+                    }
+                }
+            }
+
+            if !target_relays.is_empty() {
+                Self::subscribe_relays_and_wait(
+                    &client,
+                    &subscriptions,
+                    &target_relays,
+                    filters,
+                    executor.timer(Duration::from_secs(10)),
+                )
+                .await;
+            }
+
+            let db = client.database();
+            let activity = db.query(addr.activity_filter()).await?;
+            let deletion_events = db.query(Filters::deletions()).await?;
+            let deletions = Deletions::from_events(deletion_events);
+
+            let mut pull_requests = Vec::new();
+            let mut patches = Vec::new();
+            let mut statuses = Vec::new();
+
+            for event in activity {
+                if deletions.is_deleted(&event) {
+                    continue;
+                }
+
+                match event.kind {
+                    Kind::GitPullRequest | Kind::GitPullRequestUpdate => {
+                        pull_requests.push(event);
+                    }
+                    Kind::GitPatch => patches.push(event),
+                    kind if RepoStatus::from_kind(kind).is_some() => statuses.push(event),
+                    _ => {}
+                }
+            }
+
+            let mut seen_statuses: HashSet<EventId> =
+                statuses.iter().map(|event| event.id).collect();
+            let pr_ids: Vec<EventId> = pull_requests.iter().map(|event| event.id).collect();
+            if !pr_ids.is_empty() {
+                for event in db.query(Filters::statuses_for(pr_ids)).await? {
+                    if !deletions.is_deleted(&event) && seen_statuses.insert(event.id) {
+                        statuses.push(event);
+                    }
+                }
+            }
+
+            utils::sort_newest_first(&mut pull_requests);
+            utils::sort_newest_first(&mut patches);
+
+            Ok(RepoActivity {
+                pull_requests,
+                patches,
+                statuses,
+            })
         })
     }
 

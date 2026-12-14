@@ -57,7 +57,7 @@ pub(super) fn resolve_crafting_target(
     CraftingTarget::PromptForParent
 }
 
-fn format_display_path(working_directory: &Path) -> SharedString {
+pub(crate) fn format_display_path(working_directory: &Path) -> SharedString {
     if let Some(home) = std::env::var_os("HOME") {
         let home = PathBuf::from(home);
         if let Ok(relative) = working_directory.strip_prefix(&home) {
@@ -70,7 +70,7 @@ fn format_display_path(working_directory: &Path) -> SharedString {
     SharedString::from(working_directory.display().to_string())
 }
 
-pub(super) struct RepoTerminalPanel {
+pub(crate) struct RepoTerminalPanel {
     panel_id: SharedString,
     title: SharedString,
     display_path: SharedString,

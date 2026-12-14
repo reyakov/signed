@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -5,14 +6,21 @@ use std::process::Stdio;
 use anyhow::{Context as _, bail};
 use clap::{Args, CommandFactory as _, Parser, Subcommand};
 use gpui::{AsyncApp, Entity};
-use nostr::nips::nip19::Nip19Coordinate;
-use nostr::prelude::{FromBech32 as _, PublicKey, RelayUrl, ToBech32 as _, Url};
+use nostr::nips::nip19::{Nip19Coordinate, Nip19Event};
+use nostr::prelude::{
+    Event, EventId, FromBech32 as _, Kind, PublicKey, RelayUrl, ToBech32 as _, Url,
+};
 use paths::APP_ID;
 use settings::SettingsStore;
 use signed_cli::{load_announcement, open, sign_in, try_restore_user};
-use signed_core::{AnnouncementOptions, Filters, RepoAddr};
+use signed_core::{
+    Announcement, AnnouncementOptions, Filters, GitEvent as _, RepoAddr, RepoStatus,
+};
 use signed_git::{GitCache, Repo};
-use signed_state::{Backend, CheckoutsStore, sync_bootstrap_only, user_private_git_relays};
+use signed_state::{
+    Backend, BackendEvent, CheckoutsStore, PrCheckoutSpec, RepoStore, sync_bootstrap_only,
+    user_private_git_relays,
+};
 
 /// Command line interface for Signed.
 #[derive(Parser)]
@@ -34,6 +42,8 @@ enum Command {
     Sync(SyncArgs),
     /// Delete a published repository from Nostr.
     Delete(DeleteArgs),
+    /// Inspect, check out, and remove pull request worktrees.
+    Pr(PrArgs),
 }
 
 #[derive(Args)]
@@ -103,6 +113,64 @@ struct DeleteArgs {
     signing: Signing,
 }
 
+#[derive(Args)]
+struct PrArgs {
+    #[command(subcommand)]
+    command: PrCommand,
+}
+
+#[derive(Subcommand)]
+enum PrCommand {
+    /// List pull requests for a repository.
+    List(PrListArgs),
+    /// Check out a pull request into a linked git worktree.
+    Checkout(PrCheckoutArgs),
+    /// Remove a pull request worktree and its `pr/` branch.
+    Remove(PrRemoveArgs),
+}
+
+#[derive(Args)]
+struct PrListArgs {
+    /// Repository address (`naddr1...`, `nostr:naddr1...`, `30617:<pubkey>:<id>`) or local folder.
+    repo: Option<String>,
+    /// Include closed, applied, and draft pull requests.
+    #[arg(short, long)]
+    all: bool,
+    #[command(flatten)]
+    signing: Signing,
+}
+
+#[derive(Args)]
+struct PrCheckoutArgs {
+    /// Pull request event id (hex, prefix, `nevent1...`, or `note1...`).
+    pr: String,
+    /// Repository address (`naddr1...`, `nostr:naddr1...`, `30617:<pubkey>:<id>`) or local folder.
+    #[arg(short, long)]
+    repo: Option<String>,
+    /// Custom destination directory for the linked worktree.
+    #[arg(short, long)]
+    path: Option<PathBuf>,
+    /// Update an existing worktree to the pull request's latest commit or patch.
+    #[arg(short, long)]
+    update: bool,
+    #[command(flatten)]
+    signing: Signing,
+}
+
+#[derive(Args)]
+struct PrRemoveArgs {
+    /// Pull request event id (hex, prefix, `nevent1...`, `note1...`) or `pr/...` branch name.
+    pr: String,
+    /// Repository address (`naddr1...`, `nostr:naddr1...`, `30617:<pubkey>:<id>`) or local folder.
+    #[arg(short, long)]
+    repo: Option<String>,
+    /// Remove even if the worktree has uncommitted or untracked changes.
+    #[arg(short, long)]
+    force: bool,
+    #[command(flatten)]
+    signing: Signing,
+}
+
 /// Options of the commands that sign events with the stored identity.
 #[derive(Args)]
 struct Signing {
@@ -158,6 +226,11 @@ async fn run(command: Command, cx: &mut AsyncApp) -> anyhow::Result<()> {
         Command::Publish(args) => publish(args, cx).await,
         Command::Sync(args) => sync(args, cx).await,
         Command::Delete(args) => delete(args, cx).await,
+        Command::Pr(args) => match args.command {
+            PrCommand::List(args) => pr_list(args, cx).await,
+            PrCommand::Checkout(args) => pr_checkout(args, cx).await,
+            PrCommand::Remove(args) => pr_remove(args, cx).await,
+        },
     }
 }
 
@@ -630,4 +703,396 @@ fn confirm(question: &str) -> anyhow::Result<bool> {
     std::io::stdin().read_line(&mut answer)?;
 
     Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
+}
+
+async fn resolve_cli_repo(
+    repo_arg: Option<&str>,
+    cx: &AsyncApp,
+) -> anyhow::Result<(RepoAddr, Vec<RelayUrl>, Option<PathBuf>)> {
+    if let Some(raw) = repo_arg.map(str::trim).filter(|value| !value.is_empty()) {
+        if let Ok(addr) = raw.parse::<RepoAddr>() {
+            let relay_hints =
+                Nip19Coordinate::from_bech32(raw.strip_prefix("nostr:").unwrap_or(raw))
+                    .map(|coordinate| coordinate.relays)
+                    .unwrap_or_default();
+
+            let addr_str = addr.to_string();
+            let recorded_checkout = cx.update(|cx| {
+                SettingsStore::global(cx)
+                    .read(cx)
+                    .settings()
+                    .checkouts
+                    .records
+                    .iter()
+                    .filter(|record| record.addr == addr_str && record.path.is_dir())
+                    .max_by_key(|record| record.last_used)
+                    .map(|record| record.path.clone())
+            });
+
+            return Ok((addr, relay_hints, recorded_checkout));
+        }
+
+        let path = Path::new(raw);
+        if path.is_dir() {
+            let canonical = path
+                .canonicalize()
+                .with_context(|| format!("cannot find the repository folder {}", path.display()))?;
+
+            let (main_path, binding) = cx
+                .background_executor()
+                .spawn(async move {
+                    let repo = Repo::discover(&canonical)?;
+                    let main_path = repo.main_worktree_path()?.unwrap_or(canonical);
+                    let binding = repo.nip34_binding();
+                    Ok::<_, anyhow::Error>((main_path, binding))
+                })
+                .await?;
+
+            let addr = binding
+                .and_then(|binding| Some(RepoAddr::new(binding.owner?, binding.identifier?)))
+                .with_context(|| {
+                    format!(
+                        "{} is not published to Nostr yet; run `si publish` first",
+                        main_path.display()
+                    )
+                })?;
+
+            return Ok((addr, Vec::new(), Some(main_path)));
+        }
+
+        bail!("`{raw}` is neither a repository address nor a local repository folder");
+    }
+
+    let discovered = cx
+        .background_executor()
+        .spawn(async move {
+            let Ok(repo) = Repo::discover(Path::new(".")) else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let main_path = match repo.main_worktree_path()? {
+                Some(path) => path,
+                None => std::env::current_dir()?,
+            };
+            let Some(binding) = repo.nip34_binding() else {
+                return Ok(None);
+            };
+            let Some((owner, identifier)) = binding.owner.zip(binding.identifier) else {
+                return Ok(None);
+            };
+            Ok(Some((RepoAddr::new(owner, identifier), main_path)))
+        })
+        .await?;
+
+    let (addr, main_path) =
+        discovered.context("not inside a published repository, pass --repo <naddr|path>")?;
+
+    Ok((addr, Vec::new(), Some(main_path)))
+}
+
+async fn load_cli_announcement(
+    backend: &Entity<Backend>,
+    receiver: &flume::Receiver<BackendEvent>,
+    addr: &RepoAddr,
+    relay_hints: &[RelayUrl],
+    signing: &Signing,
+    cx: &mut AsyncApp,
+) -> anyhow::Result<(Announcement, Option<String>)> {
+    let restored_user =
+        try_restore_user(backend, receiver, signing.passphrase_file.as_deref(), cx).await?;
+
+    let mut loaded = load_announcement(backend, addr, relay_hints, cx).await;
+    let needs_unlock = restored_user.is_none()
+        && cx.update(|cx| backend.read(cx).passphrase_required())
+        && (matches!(loaded, Ok(None)) || loaded.is_err());
+
+    if needs_unlock {
+        sign_in(backend, receiver, signing.passphrase_file.as_deref(), cx).await?;
+        loaded = load_announcement(backend, addr, relay_hints, cx).await;
+    }
+
+    loaded?.with_context(|| format!("no announcement of {addr} was found"))
+}
+
+fn resolve_pr_event<'a>(query: &str, pull_requests: &'a [Event]) -> anyhow::Result<&'a Event> {
+    let trimmed = query.trim();
+    let roots: Vec<&Event> = pull_requests
+        .iter()
+        .filter(|event| event.kind == Kind::GitPullRequest)
+        .collect();
+
+    let exact_id = EventId::parse(trimmed).ok().or_else(|| {
+        Nip19Event::from_bech32(trimmed.strip_prefix("nostr:").unwrap_or(trimmed))
+            .ok()
+            .map(|event| event.event_id)
+    });
+
+    if let Some(event_id) = exact_id {
+        return roots
+            .into_iter()
+            .find(|event| event.id == event_id)
+            .with_context(|| format!("pull request `{trimmed}` not found"));
+    }
+
+    if trimmed.len() < 4 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!(
+            "invalid pull request id `{trimmed}`: pass an event id, `nevent1...`, or at least 4 hex characters"
+        );
+    }
+
+    let prefix = trimmed.to_ascii_lowercase();
+    let matches: Vec<&Event> = roots
+        .into_iter()
+        .filter(|event| event.id.to_hex().starts_with(&prefix))
+        .collect();
+
+    match matches.as_slice() {
+        [] => bail!("pull request `{trimmed}` not found"),
+        [only] => Ok(only),
+        many => {
+            let ids = many
+                .iter()
+                .map(|event| {
+                    let hex = event.id.to_hex();
+                    hex.get(..8).unwrap_or(&hex).to_owned()
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            bail!("pull request prefix `{trimmed}` is ambiguous: {ids}")
+        }
+    }
+}
+
+fn status_label(status: RepoStatus) -> &'static str {
+    match status {
+        RepoStatus::Open => "open",
+        RepoStatus::Applied => "applied",
+        RepoStatus::Closed => "closed",
+        RepoStatus::Draft => "draft",
+    }
+}
+
+async fn pr_list(args: PrListArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let (backend, receiver, _subscription) = open(cx)?;
+    let (addr, relay_hints, base_repo) = resolve_cli_repo(args.repo.as_deref(), cx).await?;
+    let (announcement, default_branch) =
+        load_cli_announcement(&backend, &receiver, &addr, &relay_hints, &args.signing, cx).await?;
+
+    let activity = backend
+        .read_with(cx, |backend, cx| {
+            backend.load_repo_activity(announcement.clone(), cx)
+        })
+        .await?;
+
+    let maintainers = announcement.effective_maintainers();
+    let mut statuses_by_root: HashMap<EventId, Vec<&Event>> = HashMap::new();
+
+    for event in &activity.statuses {
+        for tag in event.tags.iter() {
+            if matches!(tag.kind(), "e" | "E")
+                && let Some(id) = tag.content().and_then(|hex| EventId::from_hex(hex).ok())
+            {
+                statuses_by_root.entry(id).or_default().push(event);
+            }
+        }
+    }
+
+    let mut rows: Vec<(String, &'static str, String, String)> = Vec::new();
+    for root in activity
+        .pull_requests
+        .iter()
+        .filter(|event| event.kind == Kind::GitPullRequest)
+    {
+        let root_statuses = statuses_by_root
+            .get(&root.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let status = RepoStatus::latest(root_statuses.iter().copied(), &root.pubkey, &maintainers)
+            .and_then(|event| RepoStatus::from_kind(event.kind))
+            .unwrap_or(RepoStatus::Open);
+
+        if !args.all && status != RepoStatus::Open {
+            continue;
+        }
+
+        let spec = PrCheckoutSpec::from_events(
+            root,
+            &activity.pull_requests,
+            &activity.patches,
+            Some(&announcement),
+            default_branch.as_deref(),
+        );
+
+        let hex = root.id.to_hex();
+        let short = hex.get(..8).unwrap_or(&hex).to_owned();
+
+        rows.push((
+            short,
+            status_label(status),
+            spec.branch,
+            root.activity_subject(),
+        ));
+    }
+
+    let local_candidates: Vec<PathBuf> = base_repo.into_iter().collect();
+    let branches: Vec<String> = rows
+        .iter()
+        .map(|(_, _, branch, _)| branch.clone())
+        .collect();
+
+    let worktrees = cx
+        .background_executor()
+        .spawn(async move {
+            branches
+                .into_iter()
+                .map(|branch| {
+                    RepoStore::inspect_pr_worktree_blocking(&addr, &branch, &local_candidates)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await;
+
+    for ((short, status, branch, subject), worktree) in rows.into_iter().zip(worktrees) {
+        if let Some(worktree) = worktree {
+            println!(
+                "{short}  {status}  {branch}  {subject}  [worktree: {}]",
+                worktree.path.display()
+            );
+        } else {
+            println!("{short}  {status}  {branch}  {subject}");
+        }
+    }
+
+    Ok(())
+}
+
+async fn pr_checkout(args: PrCheckoutArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let (backend, receiver, _subscription) = open(cx)?;
+    let (addr, relay_hints, base_repo) = resolve_cli_repo(args.repo.as_deref(), cx).await?;
+    let (announcement, default_branch) =
+        load_cli_announcement(&backend, &receiver, &addr, &relay_hints, &args.signing, cx).await?;
+
+    let activity = backend
+        .read_with(cx, |backend, cx| {
+            backend.load_repo_activity(announcement.clone(), cx)
+        })
+        .await?;
+
+    let root = resolve_pr_event(&args.pr, &activity.pull_requests)?;
+    let spec = PrCheckoutSpec::from_events(
+        root,
+        &activity.pull_requests,
+        &activity.patches,
+        Some(&announcement),
+        default_branch.as_deref(),
+    );
+
+    let auth = if announcement.private {
+        sign_in(
+            &backend,
+            &receiver,
+            args.signing.passphrase_file.as_deref(),
+            cx,
+        )
+        .await?;
+        let url_strings: Vec<String> = spec.clone_urls.iter().map(ToString::to_string).collect();
+        let auth_task = cx.update(|cx| backend.read(cx).git_http_auth(url_strings, cx));
+        Some(auth_task.await?)
+    } else {
+        None
+    };
+
+    let worktree_path = args.path;
+    let update = args.update;
+
+    let worktree = cx
+        .background_executor()
+        .spawn(async move {
+            RepoStore::checkout_pr_worktree_blocking(
+                &addr,
+                &spec,
+                base_repo.as_deref(),
+                worktree_path.as_deref(),
+                update,
+                auth.as_ref(),
+            )
+        })
+        .await?;
+
+    println!("branch: {}", worktree.branch);
+    println!("worktree: {}", worktree.path.display());
+
+    if let Some(head) = &worktree.head {
+        println!("commit: {head}");
+    }
+
+    if worktree.mirror_backed {
+        println!("source: mirror");
+    }
+
+    Ok(())
+}
+
+async fn pr_remove(args: PrRemoveArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let (backend, receiver, _subscription) = open(cx)?;
+    let (addr, relay_hints, base_repo) = resolve_cli_repo(args.repo.as_deref(), cx).await?;
+
+    let query = args.pr.trim();
+    let branch = if query.starts_with("pr/") {
+        query.to_owned()
+    } else {
+        let (announcement, _default_branch) =
+            load_cli_announcement(&backend, &receiver, &addr, &relay_hints, &args.signing, cx)
+                .await?;
+
+        let activity = backend
+            .read_with(cx, |backend, cx| {
+                backend.load_repo_activity(announcement, cx)
+            })
+            .await?;
+
+        let root = resolve_pr_event(query, &activity.pull_requests)?;
+
+        Repo::pr_branch_name(
+            &root.id.to_hex(),
+            root.branch_name().as_deref(),
+            &root.activity_subject(),
+        )
+    };
+
+    let force = args.force;
+    let removed_path = cx
+        .background_executor()
+        .spawn(async move {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+
+            if let Some(path) = base_repo {
+                candidates.push(path);
+            }
+
+            if GitCache::global().open(&addr)?.is_some() {
+                candidates.push(GitCache::global().repo_path(&addr));
+            }
+
+            for candidate in candidates {
+                let Ok(repo) = Repo::open(&candidate) else {
+                    continue;
+                };
+
+                if let Some(worktree) = repo.worktree_for_branch(&branch)? {
+                    if worktree.is_main {
+                        bail!("cannot remove the main repository worktree");
+                    }
+                    repo.remove_worktree(&worktree.path, Some(&branch), force)?;
+                    return Ok::<_, anyhow::Error>((branch, worktree.path));
+                }
+            }
+
+            bail!("no worktree found for branch `{branch}`")
+        })
+        .await?;
+
+    println!("removed {} ({})", removed_path.0, removed_path.1.display());
+
+    Ok(())
 }

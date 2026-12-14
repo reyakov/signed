@@ -2,6 +2,8 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(not(target_arch = "wasm32"))]
+use gpui::ClipboardItem;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _,
@@ -12,10 +14,12 @@ use gpui::{
 use metadata::ProfileDirectory;
 use nostr::prelude::{EventId, Kind, Url};
 use signed_core::{GitEvent, PullRequest, RepoAddr, RepoStatus};
-use signed_git::{FileCommit, GitCache, PatchParser};
 #[cfg(not(target_arch = "wasm32"))]
-use signed_state::PatchSource;
+use signed_git::Repo;
+use signed_git::{FileCommit, GitCache, PatchParser};
 use signed_state::{Backend, RepoStore};
+#[cfg(not(target_arch = "wasm32"))]
+use signed_state::{PatchSource, PrWorktree, RepoStoreEvent};
 use ui::avatar::Avatar;
 use ui::badge::{Badge, BadgeVariant, GroupedBadge};
 use ui::button::{Button, ButtonVariant};
@@ -38,6 +42,8 @@ use crate::app::AppRoot;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pull_requests::dialogs::apply::ApplyPatchDialog;
 use crate::pull_requests::dialogs::update::UpdatePrDialog;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::repo::terminal::{RepoTerminalPanel, format_display_path};
 use crate::shared::commit_diff::{CommitDiffView, DiffPane};
 use crate::shared::labels::{ProfileDirectoryExt as _, ShortIdExt as _};
 use crate::shared::log_dropped;
@@ -53,6 +59,8 @@ struct PrBinding {
     patch: Arc<str>,
     tip: Option<String>,
     base: Option<String>,
+    latest_event_id: Option<EventId>,
+    source_branch: Option<String>,
     clone_urls: Vec<Url>,
     addr: RepoAddr,
     has_patch_link: bool,
@@ -98,11 +106,25 @@ pub struct PullRequestDetailView {
     commits: Arc<Vec<CommitRow>>,
     #[cfg(not(target_arch = "wasm32"))]
     apply_source: Option<PatchSource>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pr_worktree: Option<PrWorktree>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worktree_menu_open: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worktree_remove_needs_force: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    worktree_inspect_task: Option<Task<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    worktree_task: Option<Task<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    terminal_panel: Option<WeakEntity<RepoTerminalPanel>>,
     loading: bool,
     error: Option<SharedString>,
     bound: Option<PrBinding>,
     load_generation: u64,
     _store_subscription: Subscription,
+    #[cfg(not(target_arch = "wasm32"))]
+    _store_events_subscription: Subscription,
     pane: Entity<DiffPane>,
     scroll_handle: ScrollHandle,
     load_task: Option<gpui::Task<Result<(), anyhow::Error>>>,
@@ -127,6 +149,14 @@ impl PullRequestDetailView {
             this.sync(cx);
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let store_events_subscription = cx.subscribe(&store, |this, _store, event, cx| {
+            if matches!(event, RepoStoreEvent::PrWorktreeChanged { pr_id } if *pr_id == this.pr_id)
+            {
+                this.inspect_pr_worktree(cx);
+            }
+        });
+
         cx.defer_in(window, move |this, _window, cx| {
             this.sync(cx);
         });
@@ -142,11 +172,25 @@ impl PullRequestDetailView {
             commits: Arc::new(Vec::new()),
             #[cfg(not(target_arch = "wasm32"))]
             apply_source: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pr_worktree: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worktree_menu_open: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            worktree_remove_needs_force: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            worktree_inspect_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            worktree_task: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            terminal_panel: None,
             loading: true,
             error: None,
             bound: None,
             load_generation: 0,
             _store_subscription: store_subscription,
+            #[cfg(not(target_arch = "wasm32"))]
+            _store_events_subscription: store_events_subscription,
             pane,
             scroll_handle: ScrollHandle::new(),
             load_task: None,
@@ -226,10 +270,21 @@ impl PullRequestDetailView {
                             .and_then(GitEvent::merge_base)
                             .or_else(|| root.merge_base());
 
-                        let clone_urls = root
-                            .clone_urls()
-                            .or_else(|| store.announcement.as_ref().map(|a| a.clone.clone()))
-                            .unwrap_or_default();
+                        let mut clone_urls: Vec<Url> = Vec::new();
+                        for urls in [
+                            update.and_then(GitEvent::clone_urls),
+                            root.clone_urls(),
+                            store.announcement.as_ref().map(|a| a.clone.clone()),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            for url in urls {
+                                if !clone_urls.contains(&url) {
+                                    clone_urls.push(url);
+                                }
+                            }
+                        }
 
                         PrBinding {
                             description: root.content.clone(),
@@ -238,6 +293,8 @@ impl PullRequestDetailView {
                                 .into(),
                             tip,
                             base,
+                            latest_event_id: update.map(|event| event.id),
+                            source_branch: root.branch_name(),
                             clone_urls,
                             addr: addr.clone(),
                             has_patch_link: root.tags.event_ids().next().is_some(),
@@ -251,6 +308,8 @@ impl PullRequestDetailView {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 self.apply_source = None;
+                self.pr_worktree = None;
+                self.worktree_remove_needs_force = false;
             }
             if !loaded {
                 self.loading = true;
@@ -268,6 +327,8 @@ impl PullRequestDetailView {
         }
 
         self.bound = Some(binding.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        self.inspect_pr_worktree(cx);
         self.load_diff(binding, cx);
     }
 
@@ -286,12 +347,18 @@ impl PullRequestDetailView {
         let generation = self.load_generation;
 
         let is_private = self.store.read(cx).is_private();
+        #[cfg(not(target_arch = "wasm32"))]
+        let pr_id = self.pr_id;
 
         let PrBinding {
             patch,
             has_patch_link,
             tip,
             base,
+            #[cfg(not(target_arch = "wasm32"))]
+            latest_event_id,
+            #[cfg(not(target_arch = "wasm32"))]
+            source_branch,
             clone_urls,
             addr,
             ..
@@ -351,6 +418,30 @@ impl PullRequestDetailView {
                             let key = cache
                                 .ensure_mirror(&addr, &clone_urls, auth.as_ref())
                                 .await?;
+
+                            #[cfg(not(target_arch = "wasm32"))]
+                            if let Some(tip) = tip.as_deref() {
+                                let repo = Repo::open(&key)?;
+                                if repo.commit(tip)?.is_none() {
+                                    let event_id_hexes: Vec<String> =
+                                        [latest_event_id, Some(pr_id)]
+                                            .into_iter()
+                                            .flatten()
+                                            .map(|id| id.to_hex())
+                                            .collect();
+
+                                    let event_ids: Vec<&str> =
+                                        event_id_hexes.iter().map(String::as_str).collect();
+
+                                    repo.fetch_pr_commit(
+                                        tip,
+                                        &event_ids,
+                                        &clone_urls,
+                                        source_branch.as_deref(),
+                                        auth.as_ref(),
+                                    )?;
+                                }
+                            }
 
                             let head = cache
                                 .head(&key)
@@ -450,6 +541,353 @@ impl PullRequestDetailView {
 
         // Assigning drops the previous load task, cancelling superseded work.
         self.load_task = Some(task);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn inspect_pr_worktree(&mut self, cx: &mut Context<Self>) {
+        let task = self.store.read(cx).inspect_pr_worktree(self.pr_id, cx);
+        self.worktree_inspect_task = Some(cx.spawn(async move |this, cx| {
+            let worktree = task.await;
+            log_dropped(this.update(cx, |this, cx| {
+                if worktree.as_ref().is_none_or(|wt| !wt.dirty) {
+                    this.worktree_remove_needs_force = false;
+                }
+                this.pr_worktree = worktree;
+                cx.notify();
+            }));
+        }));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_worktree_terminal(
+        &mut self,
+        worktree: &PrWorktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let panel_id = SharedString::from(format!("pr-terminal:{}", self.pr_id));
+        let title = SharedString::from(worktree.branch.clone());
+        let working_directory = worktree.path.clone();
+        let mut created: Option<WeakEntity<RepoTerminalPanel>> = None;
+
+        let opened = self.workspace.update(cx, |workspace, cx| {
+            let panels = workspace.panels().clone();
+            panels.update(cx, |stack, cx| {
+                let panels_for_view = panels.clone();
+                let id_for_view = panel_id.clone();
+
+                stack.open_split_at(
+                    panel_id,
+                    RepoTerminalPanel::WIDTH,
+                    SplitSide::Trailing,
+                    |window, cx| {
+                        let panel = cx.new(|cx| {
+                            RepoTerminalPanel::new(
+                                id_for_view,
+                                title,
+                                working_directory,
+                                &panels_for_view,
+                                window,
+                                cx,
+                            )
+                        });
+                        created = Some(panel.downgrade());
+                        panel
+                    },
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        match opened {
+            Ok(true) => {
+                self.terminal_panel = created;
+            }
+            Ok(false) => {
+                if let Some(panel) = &self.terminal_panel {
+                    log_dropped(panel.update(cx, |panel, cx| {
+                        panel.focus(window, cx);
+                    }));
+                }
+            }
+            Err(error) => {
+                log::warn!("failed to open pull request terminal split: {error}");
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_worktree_terminal(&mut self, cx: &mut Context<Self>) {
+        let panel_id = SharedString::from(format!("pr-terminal:{}", self.pr_id));
+        log_dropped(self.workspace.update(cx, |workspace, cx| {
+            let panels = workspace.panels().clone();
+            panels.update(cx, |stack, cx| {
+                stack.close(PanelSlot::Split, &panel_id, cx);
+            });
+        }));
+        self.terminal_panel = None;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn checkout_pr_worktree(&mut self, update: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let task = self.store.update(cx, |store, cx| {
+            store.checkout_pr_worktree(self.pr_id, update, cx)
+        });
+
+        self.worktree_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            log_dropped(this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(worktree) => {
+                        this.pr_worktree = Some(worktree.clone());
+                        this.worktree_remove_needs_force = false;
+                        let message = if update {
+                            format!("Updated {}", worktree.branch)
+                        } else {
+                            format!("Checked out {}", worktree.branch)
+                        };
+                        cx.toast(Toast::new(message).icon(IconRole::Check));
+                        this.open_worktree_terminal(&worktree, window, cx);
+                    }
+                    Err(error) => {
+                        cx.toast(
+                            Toast::new(format!("Could not check out pull request: {error:#}"))
+                                .icon(IconRole::Warning),
+                        );
+                    }
+                }
+                cx.notify();
+            }));
+        }));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remove_pr_worktree(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(worktree) = self.pr_worktree.clone() else {
+            return;
+        };
+
+        let branch = worktree.branch.clone();
+        self.close_worktree_terminal(cx);
+
+        let task = self.store.update(cx, |store, cx| {
+            store.remove_pr_worktree(self.pr_id, worktree, force, cx)
+        });
+
+        self.worktree_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            log_dropped(this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.pr_worktree = None;
+                        this.worktree_remove_needs_force = false;
+                        cx.toast(
+                            Toast::new(format!("Removed worktree {branch}")).icon(IconRole::Check),
+                        );
+                    }
+                    Err(error) => {
+                        if !force {
+                            this.worktree_remove_needs_force = true;
+                        }
+                        this.inspect_pr_worktree(cx);
+                        cx.toast(
+                            Toast::new(format!("Could not remove worktree: {error:#}"))
+                                .icon(IconRole::Warning),
+                        );
+                    }
+                }
+                cx.notify();
+            }));
+        }));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_worktree_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.store.read(cx).checking_out_pr;
+
+        let Some(worktree) = self.pr_worktree.as_ref() else {
+            return Button::new("checkout-pr")
+                .label("Check out")
+                .icon(Icon::named(IconRole::GitBranch))
+                .variant(ButtonVariant::Secondary)
+                .small()
+                .loading(busy)
+                .disabled(busy)
+                .tooltip(Tooltip::text(
+                    "Check out into a git worktree and open terminal",
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.checkout_pr_worktree(false, window, cx);
+                }))
+                .into_any_element();
+        };
+
+        let weak = cx.weak_entity();
+        let path_text = worktree.path.display().to_string();
+        let branch_text = worktree.branch.clone();
+        let is_main = worktree.is_main;
+        let show_force_remove = worktree.dirty || self.worktree_remove_needs_force;
+
+        DropdownMenu::new(SharedString::from(format!(
+            "pr-worktree-actions:{}",
+            self.pr_id
+        )))
+        .flex_none()
+        .label("Terminal")
+        .icon(Icon::named(IconRole::Terminal))
+        .variant(ButtonVariant::Secondary)
+        .small()
+        .loading(busy)
+        .disabled(busy)
+        .open(self.worktree_menu_open)
+        .on_click(cx.listener(|this, _, window, cx| {
+            if let Some(worktree) = this.pr_worktree.clone() {
+                this.open_worktree_terminal(&worktree, window, cx);
+            }
+        }))
+        .on_open_change(cx.processor(|this, open: bool, _, cx| {
+            this.worktree_menu_open = open;
+            cx.notify();
+        }))
+        .items(move |_, _| {
+            let mut items = vec![
+                MenuItem::new("Update worktree")
+                    .icon(Icon::named(IconRole::Refresh))
+                    .handler({
+                        let weak = weak.clone();
+                        move |window, cx| {
+                            log_dropped(weak.update(cx, |this, cx| {
+                                this.checkout_pr_worktree(true, window, cx);
+                            }));
+                        }
+                    }),
+                MenuItem::new("Copy worktree path")
+                    .icon(Icon::named(IconRole::Copy))
+                    .handler({
+                        let path = path_text.clone();
+                        move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            cx.toast(Toast::new("Copied worktree path").icon(IconRole::Check));
+                        }
+                    }),
+                MenuItem::new("Copy branch name")
+                    .icon(Icon::named(IconRole::GitBranch))
+                    .handler({
+                        let branch = branch_text.clone();
+                        move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(branch.clone()));
+                            cx.toast(Toast::new("Copied branch name").icon(IconRole::Check));
+                        }
+                    }),
+            ];
+
+            if !is_main {
+                items.push(MenuItem::separator());
+                items.push(
+                    MenuItem::new("Remove worktree")
+                        .icon(Icon::named(IconRole::Close))
+                        .destructive(true)
+                        .handler({
+                            let weak = weak.clone();
+                            move |_, cx| {
+                                log_dropped(weak.update(cx, |this, cx| {
+                                    this.remove_pr_worktree(false, cx);
+                                }));
+                            }
+                        }),
+                );
+
+                if show_force_remove {
+                    items.push(
+                        MenuItem::new("Force remove worktree")
+                            .icon(Icon::named(IconRole::Warning))
+                            .destructive(true)
+                            .handler({
+                                let weak = weak.clone();
+                                move |_, cx| {
+                                    log_dropped(weak.update(cx, |this, cx| {
+                                        this.remove_pr_worktree(true, cx);
+                                    }));
+                                }
+                            }),
+                    );
+                }
+            }
+
+            items
+        })
+        .into_any_element()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn render_worktree_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(worktree) = self.pr_worktree.as_ref() else {
+            return div().into_any_element();
+        };
+
+        let theme = cx.theme();
+        let border = theme.colors.border;
+        let muted = theme.colors.muted_foreground;
+        let mono = theme.mono_font;
+        let full_path = worktree.path.display().to_string();
+        let display_path = format_display_path(&worktree.path);
+        let behind_pr = self
+            .bound
+            .as_ref()
+            .and_then(|bound| bound.tip.as_deref())
+            .is_some_and(|tip| worktree.head.as_deref() != Some(tip));
+
+        h_flex()
+            .flex_none()
+            .h_9()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(border)
+            .text_xs()
+            .child(Icon::named(IconRole::GitBranch).size(px(14.)).color(muted))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mono)
+                    .child(SharedString::from(worktree.branch.clone())),
+            )
+            .child(
+                div()
+                    .id("pr-worktree-path")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(muted)
+                    .tooltip(Tooltip::text(full_path))
+                    .child(display_path),
+            )
+            .when(worktree.mirror_backed, |this| {
+                this.child(
+                    Badge::new("pr-worktree-mirror", "Mirror")
+                        .variant(BadgeVariant::Outline)
+                        .small()
+                        .flex_none(),
+                )
+            })
+            .when(behind_pr, |this| {
+                this.child(
+                    Badge::new("pr-worktree-behind", "Behind PR")
+                        .variant(BadgeVariant::Outline)
+                        .small()
+                        .flex_none(),
+                )
+            })
+            .when(worktree.dirty, |this| {
+                this.child(
+                    Badge::new("pr-worktree-dirty", "Modified")
+                        .variant(BadgeVariant::Outline)
+                        .small()
+                        .flex_none(),
+                )
+            })
+            .into_any_element()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -883,19 +1321,21 @@ impl PullRequestDetailView {
                     })
                     .map(|this| {
                         #[cfg(not(target_arch = "wasm32"))]
-                        let this = this.when(can_apply, |this| {
-                            this.child(
-                                Button::new("apply-patch")
-                                    .label("Apply patch")
-                                    .icon(Icon::named(IconRole::GitCommit))
-                                    .small()
-                                    .loading(applying)
-                                    .disabled(applying)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_apply_dialog(window, cx);
-                                    })),
-                            )
-                        });
+                        let this =
+                            this.child(self.render_worktree_actions(cx))
+                                .when(can_apply, |this| {
+                                    this.child(
+                                        Button::new("apply-patch")
+                                            .label("Apply patch")
+                                            .icon(Icon::named(IconRole::GitCommit))
+                                            .small()
+                                            .loading(applying)
+                                            .disabled(applying)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_apply_dialog(window, cx);
+                                            })),
+                                    )
+                                });
                         this
                     }),
             )
@@ -1198,6 +1638,13 @@ impl Render for PullRequestDetailView {
                     .id("pull-request-detail")
                     .w_full()
                     .child(self.render_header(cx))
+                    .map(|this| {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let this = this.when(self.pr_worktree.is_some(), |this| {
+                            this.child(self.render_worktree_bar(cx))
+                        });
+                        this
+                    })
                     .child(self.render_body(cx))
                     .child(self.render_commits(cx))
                     .child(self.pane.update(cx, |pane, cx| pane.render_flow(cx))),

@@ -24,6 +24,8 @@ pub struct GitCache {
     #[cfg(not(target_arch = "wasm32"))]
     root: PathBuf,
     #[cfg(not(target_arch = "wasm32"))]
+    worktrees_root: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
     clone_locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     #[cfg(target_arch = "wasm32")]
     http: Arc<dyn HttpClient>,
@@ -35,8 +37,16 @@ impl GitCache {
     /// Creates a cache rooted at `root`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn new(root: PathBuf) -> Self {
+        let worktrees_root = root.join("worktrees");
+        Self::with_worktrees_root(root, worktrees_root)
+    }
+
+    /// Creates a cache rooted at `root` with managed worktrees stored under `worktrees_root`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_worktrees_root(root: PathBuf, worktrees_root: PathBuf) -> Self {
         Self {
             root,
+            worktrees_root,
             clone_locks: Arc::default(),
         }
     }
@@ -54,6 +64,26 @@ impl GitCache {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns the managed worktrees root directory.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn worktrees_root(&self) -> &Path {
+        &self.worktrees_root
+    }
+
+    /// Returns the managed worktrees directory for `addr`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn worktrees_dir(&self, addr: &RepoAddr) -> PathBuf {
+        self.worktrees_root.join(Self::mirror_name(addr))
+    }
+
+    /// Returns the managed worktree path for pull request `branch` of `addr`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pr_worktree_path(&self, addr: &RepoAddr, branch: &str) -> PathBuf {
+        self.worktrees_dir(addr).join(Self::sanitize_path_component(
+            branch.strip_prefix("pr/").unwrap_or(branch),
+        ))
     }
 
     /// Returns the cache path for a repository address.
@@ -186,6 +216,16 @@ impl GitCache {
                     path.display()
                 );
             }
+
+            let worktrees = self.worktrees_dir(addr);
+            if let Err(error) = std::fs::remove_dir_all(&worktrees)
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                log::warn!(
+                    "failed to evict worktrees at {}: {error}",
+                    worktrees.display()
+                );
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -251,6 +291,23 @@ impl GitCache {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn install_global(root: impl Into<PathBuf>) {
         if GLOBAL.set(Self::new(root.into())).is_err() {
+            log::warn!("git cache root is already set, keeping the first one");
+        }
+    }
+
+    /// Installs the process-wide cache rooted at `root` with worktrees under `worktrees_root`; later calls keep the first one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_global_with_worktrees(
+        root: impl Into<PathBuf>,
+        worktrees_root: impl Into<PathBuf>,
+    ) {
+        if GLOBAL
+            .set(Self::with_worktrees_root(
+                root.into(),
+                worktrees_root.into(),
+            ))
+            .is_err()
+        {
             log::warn!("git cache root is already set, keeping the first one");
         }
     }

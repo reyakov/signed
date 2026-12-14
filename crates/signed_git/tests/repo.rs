@@ -2130,3 +2130,236 @@ fn commits_since_none_returns_all_commits_oldest_first() {
         vec![initial, second]
     );
 }
+
+#[test]
+fn pr_branch_name_normalizes_prefixes_punctuation_and_length() {
+    assert_eq!(
+        Repo::pr_branch_name("ABCDEF1234567890", Some("feat/worktree_support"), "ignored"),
+        "pr/feat-worktree-support-abcdef12"
+    );
+    assert_eq!(
+        Repo::pr_branch_name(
+            "abcdef1234567890",
+            Some("refs/heads/pr/pr/fix/bug"),
+            "ignored"
+        ),
+        "pr/fix-bug-abcdef12"
+    );
+    assert_eq!(
+        Repo::pr_branch_name("abcdef1234567890", Some("   "), "Add PR worktrees!"),
+        "pr/add-pr-worktrees-abcdef12"
+    );
+    assert_eq!(
+        Repo::pr_branch_name("abcdef1234567890", None, "!!!"),
+        "pr/abcdef12"
+    );
+
+    let long_subject = format!("{}-tail", "a".repeat(47));
+    let long_branch = Repo::pr_branch_name("abcdef1234567890", None, &long_subject);
+    assert_eq!(long_branch, format!("pr/{}-abcdef12", "a".repeat(47)));
+}
+
+#[test]
+fn worktree_pr_lifecycle_fetch_update_and_remove() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Origin remote holds only the base commit; a separate GRASP-06 remote holds PR refs.
+    let origin_remote = bare_server(temp.path(), "npub1origin", "repo");
+    let pr_remote = bare_server(temp.path(), "npub1contrib", "repo");
+
+    let author_dir = temp.path().join("author");
+    let base_commit = Repo::init(&author_dir, "Repo", "desc").expect("init");
+    configure_git_identity(&author_dir);
+    let author_repo = Repo::open(&author_dir).expect("open author");
+
+    let origin_url = format!("file://{}", origin_remote.display());
+    let pr_remote_url = format!("file://{}", pr_remote.display());
+    author_repo
+        .push_ref(&origin_url, &base_commit, "refs/heads/main", None)
+        .expect("push main to origin");
+
+    // Clone a local checkout that only knows about origin.
+    let local_dir = temp.path().join("local");
+    let local_repo = Repo::clone(&[&origin_url], &local_dir, None).expect("clone local");
+
+    // Author makes PR commit v1 and pushes it to refs/nostr/<pr_id> on the separate PR remote.
+    let pr_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    std::fs::write(author_dir.join(".gitignore"), "target/\n").expect("write gitignore");
+    std::fs::write(author_dir.join("feature.txt"), "v1\n").expect("write feature v1");
+    commit_all(&author_repo, "pr v1");
+    let pr_v1 = author_repo.head().expect("pr v1 head");
+    author_repo
+        .push_ref(&pr_remote_url, &pr_v1, &format!("refs/nostr/{pr_id}"), None)
+        .expect("push pr v1");
+
+    // Fetch PR commit from the separate remote (origin does not have it).
+    let fetched_v1 = local_repo
+        .fetch_pr_commit(
+            &pr_v1,
+            &[pr_id],
+            &[&origin_url, &pr_remote_url],
+            Some("feat/demo"),
+            None,
+        )
+        .expect("fetch pr v1");
+    assert_eq!(fetched_v1, pr_v1);
+
+    let branch = Repo::pr_branch_name(pr_id, Some("feat/demo"), "PR v1");
+    let worktree_path = temp.path().join("worktrees").join("pr-demo");
+    local_repo
+        .add_worktree(&branch, &worktree_path, &fetched_v1)
+        .expect("add worktree");
+
+    assert_eq!(
+        std::fs::read_to_string(worktree_path.join("feature.txt")).expect("read v1"),
+        "v1\n"
+    );
+
+    // Inspect worktrees and discover from a nested subdirectory of the linked worktree.
+    let worktrees = local_repo.list_worktrees().expect("list worktrees");
+    assert_eq!(worktrees.len(), 2);
+    assert!(worktrees[0].is_main);
+    assert!(!worktrees[1].is_main);
+
+    let found = local_repo
+        .worktree_for_branch(&branch)
+        .expect("worktree_for_branch")
+        .expect("linked worktree");
+    assert_eq!(
+        found.path.canonicalize().expect("canon found"),
+        worktree_path.canonicalize().expect("canon target")
+    );
+    assert_eq!(found.head.as_deref(), Some(pr_v1.as_str()));
+
+    let nested = worktree_path.join("subdir");
+    std::fs::create_dir_all(&nested).expect("mkdir nested");
+    let discovered = Repo::discover(&nested).expect("discover from linked worktree");
+    assert_eq!(
+        discovered
+            .main_worktree_path()
+            .expect("main_worktree_path")
+            .expect("main path")
+            .canonicalize()
+            .expect("canon main"),
+        local_dir.canonicalize().expect("canon local")
+    );
+
+    // Ignored build output persists across clean updates.
+    let build_cache = worktree_path.join("target/cache.bin");
+    std::fs::create_dir_all(build_cache.parent().expect("target parent")).expect("mkdir target");
+    std::fs::write(&build_cache, b"cached").expect("write build cache");
+
+    // Author pushes PR update v2 under a new event id.
+    let update_id = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    std::fs::write(author_dir.join("feature.txt"), "v2\n").expect("write feature v2");
+    commit_all(&author_repo, "pr v2");
+    let pr_v2 = author_repo.head().expect("pr v2 head");
+    author_repo
+        .push_ref(
+            &pr_remote_url,
+            &pr_v2,
+            &format!("refs/nostr/{update_id}"),
+            None,
+        )
+        .expect("push pr v2");
+
+    let fetched_v2 = local_repo
+        .fetch_pr_commit(&pr_v2, &[update_id, pr_id], &[&pr_remote_url], None, None)
+        .expect("fetch pr v2");
+    assert_eq!(fetched_v2, pr_v2);
+
+    // Dirty tracked file blocks update and non-force removal.
+    std::fs::write(worktree_path.join("feature.txt"), "local edit\n").expect("dirty file");
+    let update_err = Repo::update_worktree_branch(&worktree_path, &branch, &fetched_v2)
+        .expect_err("dirty worktree must refuse update");
+    assert!(update_err.to_string().contains("uncommitted changes"));
+
+    let remove_err = local_repo
+        .remove_worktree(&worktree_path, Some(&branch), false)
+        .expect_err("dirty worktree must refuse non-force removal");
+    assert!(
+        remove_err
+            .to_string()
+            .contains("git worktree remove failed")
+    );
+
+    // Restore clean tracked content and update to v2; build cache remains intact.
+    std::fs::write(worktree_path.join("feature.txt"), "v1\n").expect("restore v1");
+    Repo::update_worktree_branch(&worktree_path, &branch, &fetched_v2).expect("update to v2");
+    assert_eq!(
+        std::fs::read_to_string(worktree_path.join("feature.txt")).expect("read v2"),
+        "v2\n"
+    );
+    assert!(build_cache.is_file());
+
+    // Main worktree removal is always refused.
+    let main_err = local_repo
+        .remove_worktree(&local_dir, Some("main"), true)
+        .expect_err("main worktree removal must fail");
+    assert!(main_err.to_string().contains("main repository worktree"));
+
+    // Clean removal succeeds and deletes the pr/ branch.
+    local_repo
+        .remove_worktree(&worktree_path, Some(&branch), false)
+        .expect("clean remove");
+    assert!(!worktree_path.exists());
+    assert!(
+        local_repo
+            .worktree_for_branch(&branch)
+            .expect("after remove")
+            .is_none()
+    );
+    assert!(!local_repo.branches().expect("branches").contains(&branch));
+
+    // Force removal cleans up a dirty worktree and never deletes non-pr/ branches.
+    let worktree_force = temp.path().join("worktrees").join("force-demo");
+    local_repo
+        .add_worktree("custom-keep", &worktree_force, &fetched_v2)
+        .expect("add non-pr worktree");
+    std::fs::write(worktree_force.join("feature.txt"), "dirty\n").expect("dirty force");
+    local_repo
+        .remove_worktree(&worktree_force, Some("custom-keep"), true)
+        .expect("force remove");
+    assert!(!worktree_force.exists());
+    assert!(
+        local_repo
+            .branches()
+            .expect("branches")
+            .contains(&"custom-keep".to_owned())
+    );
+}
+
+#[test]
+fn git_cache_evict_removes_managed_worktrees_alongside_mirror() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let server_repo = bare_server(temp.path(), "npub1evict", "repo");
+
+    let (work_dir, work_repo) = fixture(&[("a.txt", b"one")]);
+    commit_all(&work_repo, "initial");
+    let base_url = format!("file://{}", temp.path().display());
+    Repo::open(work_dir.path())
+        .expect("open")
+        .push_all(&base_url, "npub1evict", "repo", false, None)
+        .expect("push");
+
+    let cache =
+        GitCache::with_worktrees_root(temp.path().join("repos"), temp.path().join("worktrees"));
+    let addr = RepoAddr::new(Keys::generate().public_key(), "repo");
+    let clone_url = format!("file://{}", server_repo.display());
+    let mirror = cache
+        .ensure_clone(&addr, &[&clone_url], None)
+        .expect("ensure_clone");
+    let head = mirror.head().expect("head");
+
+    let wt_path = cache.pr_worktree_path(&addr, "pr/demo-12345678");
+    mirror
+        .add_worktree("pr/demo-12345678", &wt_path, &head)
+        .expect("add worktree");
+    assert!(cache.repo_path(&addr).is_dir());
+    assert!(wt_path.is_dir());
+
+    cache.evict(&addr);
+
+    assert!(!cache.repo_path(&addr).exists());
+    assert!(!cache.worktrees_dir(&addr).exists());
+}
