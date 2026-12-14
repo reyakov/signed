@@ -22,6 +22,7 @@ signed_git = { path = "../signed_git" }
 signed_state = { path = "../signed_state" }
 settings.workspace = true
 paths = { path = "../paths" }
+utils = { path = "../utils" }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "system-proxy"] }
 
 rpassword = "7"

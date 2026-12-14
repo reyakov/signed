@@ -33,7 +33,7 @@
 
 ## Contributor workflow
 
-- [ ] Check PRs out into a worktree to build/test, diffs are view-only in the mirror (ngit `pr checkout`, `pr/` branches).
+- [x] Check PRs out into a worktree to build/test, diffs are view-only in the mirror (ngit `pr checkout`, `pr/` branches).
 
 ## Identity
 
@@ -47,5 +47,5 @@
 ## Minor
 
 - [ ] Open a repo by address (naddr, `npub/identifier`, NIP-05), discovery is currently Explore/Sidebar only.
-- [ ] Per-grasp-server announcement freshness view (nak `git status`).
-- [ ] Publish PR labels, they are always empty today.
+- [x] Per-grasp-server announcement freshness view (nak `git status`).
+- [x] Publish PR labels, they are always empty today.

@@ -7639,6 +7639,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "utils",
 ]
 
 [[package]]

@@ -1173,6 +1173,7 @@ impl PullRequestDetailView {
             created_at,
             target_branch,
             applied_commits,
+            labels,
         ) = {
             let store = self.store.read(cx);
             let Some(root) = store
@@ -1191,6 +1192,10 @@ impl PullRequestDetailView {
                 root.created_at,
                 store.head.clone(),
                 store.applied_commits_of(root).to_vec(),
+                root.labels()
+                    .into_iter()
+                    .map(SharedString::from)
+                    .collect::<Vec<_>>(),
             )
         };
 
@@ -1339,6 +1344,22 @@ impl PullRequestDetailView {
                         this
                     }),
             )
+            .when(!labels.is_empty(), |this| {
+                this.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .children(labels.iter().enumerate().map(|(ix, label)| {
+                            Badge::new(
+                                SharedString::from(format!("pr-header-label:{ix}")),
+                                label.clone(),
+                            )
+                            .variant(BadgeVariant::Outline)
+                            .xsmall()
+                            .flex_none()
+                        })),
+                )
+            })
     }
 }
 
@@ -1499,6 +1520,7 @@ impl Render for PullRequestSidebarView {
         };
 
         let root_id = root.id;
+        let labels: Vec<SharedString> = root.labels().into_iter().map(SharedString::from).collect();
         let comments = self.store.read(cx).comments_of(&root_id).count();
 
         if self.comments_scroll.item_count() != comments {
@@ -1517,6 +1539,40 @@ impl Render for PullRequestSidebarView {
                         v_flex()
                             .p_2()
                             .gap_4()
+                            .child(
+                                v_flex()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(cx.theme().colors.muted_foreground)
+                                            .child("Labels"),
+                                    )
+                                    .when(labels.is_empty(), |this| {
+                                        this.child(
+                                            div()
+                                                .text_sm()
+                                                .text_color(cx.theme().colors.muted_foreground)
+                                                .child("None yet."),
+                                        )
+                                    })
+                                    .when(!labels.is_empty(), |this| {
+                                        this.child(h_flex().flex_wrap().gap_1().children(
+                                            labels.iter().enumerate().map(|(ix, label)| {
+                                                Badge::new(
+                                                    SharedString::from(format!(
+                                                        "pr-sidebar-label:{ix}"
+                                                    )),
+                                                    label.clone(),
+                                                )
+                                                .variant(BadgeVariant::Outline)
+                                                .small()
+                                                .flex_none()
+                                            }),
+                                        ))
+                                    }),
+                            )
                             .child(
                                 h_flex()
                                     .gap_2()

@@ -12,7 +12,10 @@ use nostr_sdk::local_relay::{LocalRelay, PolicyContext, WritePolicy, WritePolicy
 use nostr_sdk::prelude::*;
 use signed_core::RepoAddr;
 use signed_nostr::UniversalSigner;
-use signed_state::{AnnouncementRelayStatus, Backend};
+use signed_state::{
+    AnnouncementFreshnessStatus, AnnouncementRelayResult, AnnouncementRelayStatus,
+    AnnouncementSyncOutcome, Backend,
+};
 
 #[derive(Debug)]
 struct CountingWritePolicy {
@@ -40,6 +43,26 @@ async fn start_public_relay() -> (LocalRelay, RelayUrl) {
     relay.run().await.expect("start public local relay");
     let url = relay.url().await;
     (relay, url)
+}
+
+async fn start_counting_relay() -> (LocalRelay, RelayUrl, Arc<AtomicUsize>) {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let relay = LocalRelay::builder()
+        .database(MemoryDatabase::unbounded())
+        .write_policy(CountingWritePolicy {
+            writes: Arc::clone(&writes),
+        })
+        .build();
+    relay.run().await.expect("start counting local relay");
+    let url = relay.url().await;
+    (relay, url, writes)
+}
+
+fn unused_relay_url() -> RelayUrl {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+    drop(listener);
+    RelayUrl::parse(&format!("ws://127.0.0.1:{port}")).expect("valid relay url")
 }
 
 async fn sign_announcement(
@@ -456,4 +479,336 @@ async fn does_not_republish_deleted_announcement() {
     );
 
     drop(relay_b);
+}
+
+#[tokio::test]
+async fn inspects_per_relay_freshness_without_republishing() {
+    let (relay_a, url_a) = start_public_relay().await;
+    let (relay_b, url_b, writes_b) = start_counting_relay().await;
+    let (relay_c, url_c, writes_c) = start_counting_relay().await;
+    let unreachable_url = unused_relay_url();
+
+    let owner_keys = Keys::generate();
+    let owner_signer = UniversalSigner::new(owner_keys.clone());
+    let viewer_signer = UniversalSigner::new(Keys::generate());
+
+    let relays = vec![
+        url_a.clone(),
+        url_b.clone(),
+        url_c.clone(),
+        unreachable_url.clone(),
+    ];
+    let v1 = sign_announcement(
+        &owner_signer,
+        "freshness-repo",
+        "Freshness v1",
+        &relays,
+        Timestamp::from(100),
+    )
+    .await;
+    let v2 = sign_announcement(
+        &owner_signer,
+        "freshness-repo",
+        "Freshness v2",
+        &relays,
+        Timestamp::from(200),
+    )
+    .await;
+
+    relay_a.add_event(v2.clone()).await.expect("seed relay a");
+    relay_b.add_event(v1.clone()).await.expect("seed relay b");
+
+    let addr = RepoAddr::new(owner_keys.public_key(), "freshness-repo");
+    let client = client_with_signer(viewer_signer);
+
+    let freshness = Backend::inspect_announcement_freshness_with_sources(
+        &client,
+        &addr,
+        &relays,
+        &[],
+        false,
+        &HashSet::new(),
+    )
+    .await
+    .expect("inspect freshness");
+
+    assert_eq!(freshness.announcement.event_id, v2.id);
+    assert_eq!(freshness.up_to_date_count(), 1);
+    assert_eq!(freshness.stale_count(), 1);
+    assert_eq!(freshness.missing_count(), 1);
+    assert_eq!(freshness.unreachable_count(), 1);
+    assert_eq!(freshness.outdated_count(), 2);
+    assert!(freshness.needs_sync());
+    assert!(!freshness.is_all_up_to_date());
+    assert_eq!(
+        freshness.summary(),
+        "1 up to date, 1 stale, 1 missing, 1 unreachable"
+    );
+
+    assert_eq!(
+        freshness.relays[0].status,
+        AnnouncementFreshnessStatus::UpToDate {
+            event_id: v2.id,
+            created_at: v2.created_at,
+        }
+    );
+    assert_eq!(
+        freshness.relays[1].status,
+        AnnouncementFreshnessStatus::Stale {
+            event_id: v1.id,
+            created_at: v1.created_at,
+        }
+    );
+    assert_eq!(
+        freshness.relays[2].status,
+        AnnouncementFreshnessStatus::Missing
+    );
+    assert!(matches!(
+        freshness.relays[3].status,
+        AnnouncementFreshnessStatus::Unreachable(_)
+    ));
+
+    assert_eq!(writes_b.load(Ordering::SeqCst), 0);
+    assert_eq!(writes_c.load(Ordering::SeqCst), 0);
+    assert!(client.relay(&url_a).await.expect("relay lookup").is_none());
+
+    drop(relay_a);
+    drop(relay_b);
+    drop(relay_c);
+}
+
+#[tokio::test]
+async fn inspect_discovers_newer_announcement_from_outbox_without_mutating_relays() {
+    let (relay_a, url_a, writes_a) = start_counting_relay().await;
+    let (relay_b, url_b, writes_b) = start_counting_relay().await;
+    let (outbox_relay, outbox_url, writes_outbox) = start_counting_relay().await;
+
+    let owner_keys = Keys::generate();
+    let owner_signer = UniversalSigner::new(owner_keys.clone());
+    let viewer_signer = UniversalSigner::new(Keys::generate());
+
+    let v1 = sign_announcement(
+        &owner_signer,
+        "outbox-inspect",
+        "Outbox v1",
+        std::slice::from_ref(&url_a),
+        Timestamp::from(100),
+    )
+    .await;
+    let v2 = sign_announcement(
+        &owner_signer,
+        "outbox-inspect",
+        "Outbox v2",
+        &[url_a.clone(), url_b.clone()],
+        Timestamp::from(200),
+    )
+    .await;
+
+    relay_a.add_event(v1.clone()).await.expect("seed relay a");
+    outbox_relay
+        .add_event(v2.clone())
+        .await
+        .expect("seed outbox relay");
+
+    let addr = RepoAddr::new(owner_keys.public_key(), "outbox-inspect");
+    let client = client_with_signer(viewer_signer);
+
+    let freshness = Backend::inspect_announcement_freshness_with_sources(
+        &client,
+        &addr,
+        std::slice::from_ref(&url_a),
+        std::slice::from_ref(&outbox_url),
+        false,
+        &HashSet::new(),
+    )
+    .await
+    .expect("inspect via outbox");
+
+    assert_eq!(freshness.announcement.event_id, v2.id);
+    assert_eq!(freshness.relays.len(), 2);
+    assert_eq!(
+        freshness.relays[0].status,
+        AnnouncementFreshnessStatus::Stale {
+            event_id: v1.id,
+            created_at: v1.created_at,
+        }
+    );
+    assert_eq!(
+        freshness.relays[1].status,
+        AnnouncementFreshnessStatus::Missing
+    );
+
+    assert_eq!(writes_a.load(Ordering::SeqCst), 0);
+    assert_eq!(writes_b.load(Ordering::SeqCst), 0);
+    assert_eq!(writes_outbox.load(Ordering::SeqCst), 0);
+    assert!(
+        client
+            .relay(&outbox_url)
+            .await
+            .expect("relay lookup")
+            .is_none()
+    );
+
+    drop(relay_a);
+    drop(relay_b);
+    drop(outbox_relay);
+}
+
+#[tokio::test]
+async fn inspect_tiebreaks_equal_timestamp_and_rejects_deleted_announcement() {
+    let (relay_a, url_a) = start_public_relay().await;
+    let (relay_b, url_b) = start_public_relay().await;
+
+    let owner_keys = Keys::generate();
+    let owner_signer = UniversalSigner::new(owner_keys.clone());
+    let viewer_signer = UniversalSigner::new(Keys::generate());
+
+    let relays = vec![url_a.clone(), url_b.clone()];
+    let first = sign_announcement(
+        &owner_signer,
+        "tie-inspect",
+        "Candidate A",
+        &relays,
+        Timestamp::from(300),
+    )
+    .await;
+    let second = sign_announcement(
+        &owner_signer,
+        "tie-inspect",
+        "Candidate B",
+        &relays,
+        Timestamp::from(300),
+    )
+    .await;
+    let (winner, loser) = if first.id < second.id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+
+    relay_a
+        .add_event(winner.clone())
+        .await
+        .expect("seed winner on relay a");
+    relay_b
+        .add_event(loser.clone())
+        .await
+        .expect("seed loser on relay b");
+
+    let addr = RepoAddr::new(owner_keys.public_key(), "tie-inspect");
+    let client = client_with_signer(viewer_signer.clone());
+
+    let freshness = Backend::inspect_announcement_freshness_with_sources(
+        &client,
+        &addr,
+        &relays,
+        &[],
+        false,
+        &HashSet::new(),
+    )
+    .await
+    .expect("inspect tiebreak");
+
+    assert_eq!(freshness.announcement.event_id, winner.id);
+    assert_eq!(
+        freshness.relays[0].status,
+        AnnouncementFreshnessStatus::UpToDate {
+            event_id: winner.id,
+            created_at: winner.created_at,
+        }
+    );
+    assert_eq!(
+        freshness.relays[1].status,
+        AnnouncementFreshnessStatus::Stale {
+            event_id: loser.id,
+            created_at: loser.created_at,
+        }
+    );
+
+    let deletion = EventDeletionRequest::new()
+        .coordinate(addr.clone().into())
+        .into_event_builder()
+        .finalize_async(&owner_signer)
+        .await
+        .expect("sign deletion");
+    let client_deleted = client_with_signer(viewer_signer);
+    client_deleted
+        .database()
+        .save_event(&deletion)
+        .await
+        .expect("store deletion");
+
+    let deleted_result = Backend::inspect_announcement_freshness_with_sources(
+        &client_deleted,
+        &addr,
+        &relays,
+        &[],
+        false,
+        &HashSet::new(),
+    )
+    .await;
+    assert!(deleted_result.is_err());
+
+    drop(relay_a);
+    drop(relay_b);
+}
+
+#[tokio::test]
+async fn reconcile_outcome_freshness_maps_republished_and_failed_relays() {
+    let owner_keys = Keys::generate();
+    let owner_signer = UniversalSigner::new(owner_keys.clone());
+    let url_a = RelayUrl::parse("ws://127.0.0.1:40001").expect("valid url");
+    let url_b = RelayUrl::parse("ws://127.0.0.1:40002").expect("valid url");
+    let url_c = RelayUrl::parse("ws://127.0.0.1:40003").expect("valid url");
+
+    let event = sign_announcement(
+        &owner_signer,
+        "map-freshness",
+        "Mapped",
+        &[url_a.clone(), url_b.clone(), url_c.clone()],
+        Timestamp::from(500),
+    )
+    .await;
+    let announcement = signed_core::Announcement::from_event(&event).expect("parse announcement");
+
+    let outcome = AnnouncementSyncOutcome {
+        announcement: announcement.clone(),
+        relays: vec![
+            AnnouncementRelayResult {
+                relay: url_a.clone(),
+                status: AnnouncementRelayStatus::UpToDate,
+            },
+            AnnouncementRelayResult {
+                relay: url_b.clone(),
+                status: AnnouncementRelayStatus::Republished,
+            },
+            AnnouncementRelayResult {
+                relay: url_c.clone(),
+                status: AnnouncementRelayStatus::Failed("rejected".to_owned()),
+            },
+        ],
+    };
+
+    let freshness = outcome.freshness();
+    assert_eq!(freshness.announcement, announcement);
+    assert_eq!(freshness.up_to_date_count(), 2);
+    assert_eq!(freshness.unreachable_count(), 1);
+    assert_eq!(
+        freshness.relays[0].status,
+        AnnouncementFreshnessStatus::UpToDate {
+            event_id: event.id,
+            created_at: event.created_at,
+        }
+    );
+    assert_eq!(
+        freshness.relays[1].status,
+        AnnouncementFreshnessStatus::UpToDate {
+            event_id: event.id,
+            created_at: event.created_at,
+        }
+    );
+    assert_eq!(
+        freshness.relays[2].status,
+        AnnouncementFreshnessStatus::Unreachable("rejected".to_owned())
+    );
 }

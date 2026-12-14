@@ -13,6 +13,7 @@ use signed_core::{GitEvent, RepoStatus};
 use signed_state::RepoStore;
 use ui::alert::{Alert, AlertSeverity};
 use ui::avatar::Avatar;
+use ui::badge::{Badge, BadgeVariant};
 #[cfg(target_arch = "wasm32")]
 use ui::button::Button;
 use ui::common::{Sizable, h_flex, v_flex};
@@ -26,6 +27,7 @@ use ui::menu::MenuItem;
 use ui::scrollbar::Scrollbar;
 use ui::segmented::{Segmented, SegmentedOption};
 use ui::theme::ActiveTheme as _;
+use ui::tooltip::Tooltip;
 use utils::relative_time;
 
 mod detail;
@@ -53,6 +55,7 @@ struct PrRow {
     element_id: SharedString,
     status: RepoStatus,
     subject: SharedString,
+    labels: Vec<SharedString>,
     author: PublicKey,
     age: SharedString,
     short: SharedString,
@@ -135,6 +138,7 @@ impl PullRequestsView {
                     element_id: SharedString::from(format!("pr:{}", pr.id.to_hex())),
                     status: store.status_of(pr),
                     subject: SharedString::from(pr.activity_subject()),
+                    labels: pr.labels().into_iter().map(SharedString::from).collect(),
                     author: pr.pubkey,
                     age: SharedString::from(relative_time(pr.created_at)),
                     short: pr.id.to_hex().short_id(),
@@ -277,11 +281,51 @@ impl PullRequestsView {
                             .min_w_0()
                             .gap_1()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .child(row.subject.clone()),
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_sm()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .child(row.subject.clone()),
+                                    )
+                                    .children(row.labels.iter().take(3).enumerate().map(
+                                        |(ix, label)| {
+                                            Badge::new(
+                                                SharedString::from(format!(
+                                                    "pr-row-label:{pr_id}:{ix}"
+                                                )),
+                                                label.clone(),
+                                            )
+                                            .variant(BadgeVariant::Outline)
+                                            .xsmall()
+                                            .flex_none()
+                                        },
+                                    ))
+                                    .when(row.labels.len() > 3, |this| {
+                                        let all_labels = row
+                                            .labels
+                                            .iter()
+                                            .map(SharedString::as_str)
+                                            .collect::<Vec<_>>()
+                                            .join(", ");
+                                        this.child(
+                                            Badge::new(
+                                                SharedString::from(format!(
+                                                    "pr-row-label-more:{pr_id}"
+                                                )),
+                                                format!("+{}", row.labels.len() - 3),
+                                            )
+                                            .variant(BadgeVariant::Neutral)
+                                            .xsmall()
+                                            .tooltip(Tooltip::text(all_labels))
+                                            .flex_none(),
+                                        )
+                                    }),
                             )
                             .child(
                                 h_flex()

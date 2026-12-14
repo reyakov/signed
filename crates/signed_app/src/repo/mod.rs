@@ -1931,7 +1931,7 @@ impl RepoDetailView {
     }
 
     /// Opens the repository's announcement in the split pane.
-    fn open_about(&mut self, cx: &mut Context<Self>) {
+    fn open_about(&mut self, force_check: bool, cx: &mut Context<Self>) {
         let Some(announcement) = self.store.read(cx).announcement.as_ref() else {
             return;
         };
@@ -1942,7 +1942,7 @@ impl RepoDetailView {
 
         log_dropped(self.workspace.update(cx, |workspace, cx| {
             workspace.panels().clone().update(cx, |panels, cx| {
-                let view = cx.new(|_| RepoAboutView::new(store, directory));
+                let view = cx.new(|cx| RepoAboutView::new(store, directory, force_check, cx));
                 panels.insert_split_at(
                     id,
                     RepoAboutView::WIDTH,
@@ -2137,7 +2137,7 @@ impl RepoDetailView {
 
                                     move |_, cx| {
                                         if let Err(error) = weak.update(cx, |this, cx| {
-                                            this.open_about(cx);
+                                            this.open_about(false, cx);
                                         }) {
                                             log::warn!("failed to open about: {error}");
                                         }
@@ -2147,6 +2147,19 @@ impl RepoDetailView {
                                 if !announcement_for_menu.private || current_user.is_some() {
                                     let syncing_announcement =
                                         store_for_menu.read(cx).syncing_announcement;
+
+                                    items.push(MenuItem::new("Announcement status").handler({
+                                        let weak = weak_menu_items.clone();
+                                        move |_, cx| {
+                                            if let Err(error) = weak.update(cx, |this, cx| {
+                                                this.open_about(true, cx);
+                                            }) {
+                                                log::warn!(
+                                                    "failed to open announcement status: {error}"
+                                                );
+                                            }
+                                        }
+                                    }));
 
                                     items.push(
                                         MenuItem::new("Sync announcement")

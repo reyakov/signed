@@ -40,6 +40,8 @@ enum Command {
     Publish(PublishArgs),
     /// Push the current branch of a published local repository to its grasp servers.
     Sync(SyncArgs),
+    /// Show per-grasp-server announcement freshness for a repository.
+    Status(StatusArgs),
     /// Delete a published repository from Nostr.
     Delete(DeleteArgs),
     /// Inspect, check out, and remove pull request worktrees.
@@ -98,6 +100,14 @@ struct SyncArgs {
     /// Overwrite the remote branch even when it is not a fast-forward.
     #[arg(short, long)]
     force: bool,
+    #[command(flatten)]
+    signing: Signing,
+}
+
+#[derive(Args)]
+struct StatusArgs {
+    /// Repository address (`naddr1...`, `nostr:naddr1...`, `30617:<pubkey>:<id>`) or local folder.
+    repo: Option<String>,
     #[command(flatten)]
     signing: Signing,
 }
@@ -225,6 +235,7 @@ async fn run(command: Command, cx: &mut AsyncApp) -> anyhow::Result<()> {
         Command::Clone(args) => clone(args, cx).await,
         Command::Publish(args) => publish(args, cx).await,
         Command::Sync(args) => sync(args, cx).await,
+        Command::Status(args) => status(args, cx).await,
         Command::Delete(args) => delete(args, cx).await,
         Command::Pr(args) => match args.command {
             PrCommand::List(args) => pr_list(args, cx).await,
@@ -871,6 +882,27 @@ fn status_label(status: RepoStatus) -> &'static str {
     }
 }
 
+fn format_pr_list_line(
+    short: &str,
+    status: &str,
+    branch: &str,
+    subject: &str,
+    labels: &[String],
+    worktree_path: Option<&Path>,
+) -> String {
+    let mut line = format!("{short}  {status}  {branch}  {subject}");
+
+    if !labels.is_empty() {
+        line.push_str(&format!("  [{}]", labels.join(", ")));
+    }
+
+    if let Some(path) = worktree_path {
+        line.push_str(&format!("  [worktree: {}]", path.display()));
+    }
+
+    line
+}
+
 async fn pr_list(args: PrListArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
     let (backend, receiver, _subscription) = open(cx)?;
     let (addr, relay_hints, base_repo) = resolve_cli_repo(args.repo.as_deref(), cx).await?;
@@ -896,7 +928,7 @@ async fn pr_list(args: PrListArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         }
     }
 
-    let mut rows: Vec<(String, &'static str, String, String)> = Vec::new();
+    let mut rows: Vec<(String, &'static str, String, String, Vec<String>)> = Vec::new();
     for root in activity
         .pull_requests
         .iter()
@@ -931,13 +963,14 @@ async fn pr_list(args: PrListArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
             status_label(status),
             spec.branch,
             root.activity_subject(),
+            root.labels(),
         ));
     }
 
     let local_candidates: Vec<PathBuf> = base_repo.into_iter().collect();
     let branches: Vec<String> = rows
         .iter()
-        .map(|(_, _, branch, _)| branch.clone())
+        .map(|(_, _, branch, _, _)| branch.clone())
         .collect();
 
     let worktrees = cx
@@ -952,15 +985,12 @@ async fn pr_list(args: PrListArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
         })
         .await;
 
-    for ((short, status, branch, subject), worktree) in rows.into_iter().zip(worktrees) {
-        if let Some(worktree) = worktree {
-            println!(
-                "{short}  {status}  {branch}  {subject}  [worktree: {}]",
-                worktree.path.display()
-            );
-        } else {
-            println!("{short}  {status}  {branch}  {subject}");
-        }
+    for ((short, status, branch, subject, labels), worktree) in rows.into_iter().zip(worktrees) {
+        let worktree_path = worktree.as_ref().map(|item| item.path.as_path());
+        println!(
+            "{}",
+            format_pr_list_line(&short, status, &branch, &subject, &labels, worktree_path)
+        );
     }
 
     Ok(())
@@ -1093,6 +1123,100 @@ async fn pr_remove(args: PrRemoveArgs, cx: &mut AsyncApp) -> anyhow::Result<()> 
         .await?;
 
     println!("removed {} ({})", removed_path.0, removed_path.1.display());
+
+    Ok(())
+}
+
+fn short_hex(id: &EventId) -> String {
+    let hex = id.to_hex();
+    hex.get(..8).unwrap_or(&hex).to_owned()
+}
+
+fn format_status_lines(freshness: &signed_state::AnnouncementFreshness) -> Vec<String> {
+    let display_name = freshness
+        .announcement
+        .name
+        .as_deref()
+        .unwrap_or(&freshness.announcement.id);
+
+    let mut lines = vec![
+        format!("repo: {display_name} ({})", freshness.announcement.addr()),
+        format!(
+            "latest: {} ({})",
+            short_hex(&freshness.announcement.event_id),
+            utils::relative_time(freshness.announcement.created_at),
+        ),
+        format!("relays: {}", freshness.summary()),
+    ];
+
+    if !freshness.relays.is_empty() {
+        lines.push(String::new());
+        let url_width = freshness
+            .relays
+            .iter()
+            .map(|entry| entry.relay.as_str().len())
+            .max()
+            .unwrap_or(0);
+
+        for entry in &freshness.relays {
+            let url = entry.relay.as_str();
+            let line = match &entry.status {
+                signed_state::AnnouncementFreshnessStatus::UpToDate {
+                    event_id,
+                    created_at,
+                } => format!(
+                    "{url:<url_width$}  {:<11}  {} ({})",
+                    "up-to-date",
+                    short_hex(event_id),
+                    utils::relative_time(*created_at),
+                ),
+                signed_state::AnnouncementFreshnessStatus::Stale {
+                    event_id,
+                    created_at,
+                } => format!(
+                    "{url:<url_width$}  {:<11}  {} ({})",
+                    "stale",
+                    short_hex(event_id),
+                    utils::relative_time(*created_at),
+                ),
+                signed_state::AnnouncementFreshnessStatus::Missing => {
+                    format!("{url:<url_width$}  missing")
+                }
+                signed_state::AnnouncementFreshnessStatus::Unreachable(reason) => format!(
+                    "{url:<url_width$}  {:<11}  {}",
+                    "unreachable",
+                    utils::flatten_whitespace(reason),
+                ),
+            };
+            lines.push(line);
+        }
+    }
+
+    lines
+}
+
+async fn status(args: StatusArgs, cx: &mut AsyncApp) -> anyhow::Result<()> {
+    let (backend, receiver, _subscription) = open(cx)?;
+    let (addr, relay_hints, _base_repo) = resolve_cli_repo(args.repo.as_deref(), cx).await?;
+    let (announcement, _default_branch) =
+        load_cli_announcement(&backend, &receiver, &addr, &relay_hints, &args.signing, cx).await?;
+
+    let mut seen = std::collections::HashSet::new();
+    let hints: Vec<RelayUrl> = relay_hints
+        .into_iter()
+        .chain(announcement.relays.iter().cloned())
+        .filter(|relay| seen.insert(relay.clone()))
+        .collect();
+
+    let freshness = backend
+        .update(cx, |backend, cx| {
+            backend.inspect_announcement_freshness(addr, hints, announcement.private, cx)
+        })
+        .await?;
+
+    for line in format_status_lines(&freshness) {
+        println!("{line}");
+    }
 
     Ok(())
 }

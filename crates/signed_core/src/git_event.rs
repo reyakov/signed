@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use nostr::prelude::*;
 
 pub trait GitEvent {
@@ -21,6 +23,9 @@ pub trait GitEvent {
 
     /// Reads the `merge-commit` tag, then every `applied-as-commits` tag.
     fn applied_commits(&self) -> Vec<String>;
+
+    /// Returns deduplicated NIP-34 labels (`t` tags), excluding patch revision markers on patches.
+    fn labels(&self) -> Vec<String>;
 }
 
 impl GitEvent for Event {
@@ -121,5 +126,28 @@ impl GitEvent for Event {
         );
 
         commits
+    }
+
+    fn labels(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut labels = Vec::new();
+
+        for raw in self.tags.hashtags() {
+            let label = raw.trim();
+
+            if label.is_empty() {
+                continue;
+            }
+
+            if self.kind == Kind::GitPatch && matches!(label, "root" | "root-revision") {
+                continue;
+            }
+
+            if seen.insert(label.to_owned()) {
+                labels.push(label.to_owned());
+            }
+        }
+
+        labels
     }
 }

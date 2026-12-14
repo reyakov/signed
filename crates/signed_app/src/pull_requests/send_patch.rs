@@ -3,6 +3,7 @@ use gpui::{
     App, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
     SharedString, Styled as _, Task, WeakEntity, Window, div,
 };
+use signed_core::PullRequest;
 use signed_state::RepoStore;
 use ui::button::Button;
 use ui::common::{ResultLogErr as _, h_flex, v_flex};
@@ -20,6 +21,7 @@ pub struct SendPatchView {
     store: Entity<RepoStore>,
     subject: Entity<InputState>,
     description: Entity<InputState>,
+    labels: Entity<InputState>,
     patch: Entity<InputState>,
     submitting: bool,
     error: Option<SharedString>,
@@ -37,6 +39,7 @@ impl SendPatchView {
     ) -> Self {
         let subject = InputState::new(cx);
         let description = InputState::builder().multiline().build(cx);
+        let labels = InputState::new(cx);
         let patch = InputState::builder().multiline().build(cx);
 
         Self {
@@ -45,6 +48,7 @@ impl SendPatchView {
             store,
             subject,
             description,
+            labels,
             patch,
             submitting: false,
             error: None,
@@ -59,6 +63,7 @@ impl SendPatchView {
 
         let subject = self.subject.read(cx).value().to_string();
         let description = self.description.read(cx).value().to_string();
+        let labels = PullRequest::parse_labels(self.labels.read(cx).value());
         let patch = self.patch.read(cx).value().to_string();
 
         if patch.is_empty() {
@@ -73,6 +78,7 @@ impl SendPatchView {
             store.open_pull_request(
                 (!subject.is_empty()).then_some(subject),
                 description,
+                labels,
                 None,
                 patch,
                 false,
@@ -160,6 +166,10 @@ impl Render for SendPatchView {
                         Input::new("patch-description", self.description.clone())
                             .rows(2)
                             .placeholder("Describe the change"),
+                    )
+                    .child(
+                        Input::new("patch-labels", self.labels.clone())
+                            .placeholder("Labels (comma-separated, e.g. bug, ui)"),
                     )
                     .child(
                         div()

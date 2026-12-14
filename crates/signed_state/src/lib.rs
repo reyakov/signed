@@ -16,6 +16,7 @@ mod state;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::RepoActivity;
 pub use backend::{
+    AnnouncementFreshness, AnnouncementFreshnessStatus, AnnouncementRelayFreshness,
     AnnouncementRelayResult, AnnouncementRelayStatus, AnnouncementSyncOutcome, Backend,
     BackendEvent,
 };

@@ -1,5 +1,5 @@
 use nostr::prelude::*;
-use signed_core::PullRequest;
+use signed_core::{GitEvent, PullRequest};
 
 fn keys() -> Keys {
     Keys::new(
@@ -245,5 +245,88 @@ fn pull_request_patches_for_tip_stops_at_root_revision() {
             .map(|patch| patch.content.as_str())
             .collect::<Vec<_>>(),
         vec!["rev-1", "rev-2"]
+    );
+}
+
+#[test]
+fn parse_labels_normalizes_and_deduplicates() {
+    assert!(PullRequest::parse_labels("").is_empty());
+    assert!(PullRequest::parse_labels("  , , # , ## ").is_empty());
+    assert_eq!(
+        PullRequest::parse_labels(" #bug , good first issue , bug , , #UI , ## bug "),
+        vec![
+            "bug".to_owned(),
+            "good first issue".to_owned(),
+            "UI".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn pull_request_labels_round_trip_and_patch_skips_markers() {
+    let keys = keys();
+    let repo_addr = Coordinate::new(Kind::GitRepoAnnouncement, keys.public_key()).identifier("demo");
+    let commit = Sha1Hash::from_hex(COMMIT_HEX).expect("valid commit hash");
+
+    let with_labels = GitPullRequest {
+        repository: repo_addr.clone(),
+        content: "Body".to_owned(),
+        subject: Some("Add labels".to_owned()),
+        labels: PullRequest::normalize_labels(["#bug", "good first issue", "bug", "UI"]),
+        current_commit: commit,
+        clone: vec![Url::parse("https://example.com/demo.git").expect("valid url")],
+        branch_name: Some("feat/labels".to_owned()),
+        merge_base: None,
+        root_patch_event: None,
+    }
+    .into_event_builder()
+    .finalize(&keys)
+    .expect("sign pull request");
+
+    let t_tags: Vec<&str> = with_labels.tags.hashtags().collect();
+    assert_eq!(t_tags, vec!["bug", "good first issue", "ui"]);
+    assert_eq!(
+        with_labels.labels(),
+        vec![
+            "bug".to_owned(),
+            "good first issue".to_owned(),
+            "ui".to_owned(),
+        ]
+    );
+
+    let without_labels = GitPullRequest {
+        repository: repo_addr,
+        content: "Body".to_owned(),
+        subject: Some("No labels".to_owned()),
+        labels: PullRequest::normalize_labels(Vec::<String>::new()),
+        current_commit: commit,
+        clone: vec![Url::parse("https://example.com/demo.git").expect("valid url")],
+        branch_name: None,
+        merge_base: None,
+        root_patch_event: None,
+    }
+    .into_event_builder()
+    .finalize(&keys)
+    .expect("sign pull request");
+
+    assert_eq!(without_labels.tags.hashtags().count(), 0);
+    assert!(without_labels.labels().is_empty());
+
+    let patch = patch_event(
+        "patch body",
+        vec![
+            tag(&["t", "root"]),
+            tag(&["t", "root-revision"]),
+            tag(&["t", "bug"]),
+            tag(&["t", "bug"]),
+        ],
+        100,
+    );
+    assert_eq!(patch.labels(), vec!["bug".to_owned()]);
+
+    let pr_with_root_label = pr_event("pr body", vec![tag(&["t", "root"]), tag(&["t", "ui"])]);
+    assert_eq!(
+        pr_with_root_label.labels(),
+        vec!["root".to_owned(), "ui".to_owned()]
     );
 }

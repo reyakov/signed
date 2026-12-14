@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use nostr::prelude::*;
 
 use crate::git_event::GitEvent;
@@ -8,6 +10,35 @@ impl<'a> PullRequest<'a> {
     /// Wraps a pull request root event.
     pub fn new(event: &'a Event) -> Self {
         Self(event)
+    }
+
+    /// Trims whitespace and leading `#`, drops blanks, and deduplicates preserving order and case.
+    pub fn normalize_labels<I, S>(labels: I) -> Vec<String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut seen = HashSet::new();
+        let mut normalized = Vec::new();
+
+        for item in labels {
+            let label = item.as_ref().trim().trim_start_matches('#').trim();
+
+            if label.is_empty() {
+                continue;
+            }
+
+            if seen.insert(label.to_owned()) {
+                normalized.push(label.to_owned());
+            }
+        }
+
+        normalized
+    }
+
+    /// Parses comma-separated PR labels, stripping optional leading `#` and deduplicating.
+    pub fn parse_labels(input: &str) -> Vec<String> {
+        Self::normalize_labels(input.split(','))
     }
 
     fn is_root_revision(event: &Event) -> bool {

@@ -11,7 +11,7 @@ use gpui::{
     px, uniform_list,
 };
 use nostr::prelude::{PublicKey, Url};
-use signed_core::Announcement;
+use signed_core::{Announcement, PullRequest};
 use signed_git::{GitCache, Repo};
 use signed_state::{Backend, BackendEvent, CheckoutsStore, RepoListStore, RepoStore};
 use ui::button::{Button, ButtonVariant};
@@ -47,6 +47,7 @@ pub struct NewPullRequestView {
     pub(super) compare_select: Entity<ComboboxState<SharedString>>,
     subject: Entity<InputState>,
     description: Entity<InputState>,
+    labels: Entity<InputState>,
     pub(super) merge_base: Option<String>,
     pub(super) commits: Option<Arc<Vec<signed_git::FileCommit>>>,
     pub(super) loading: bool,
@@ -82,6 +83,7 @@ impl NewPullRequestView {
 
         let subject = InputState::new(cx);
         let description = InputState::builder().multiline().build(cx);
+        let labels = InputState::new(cx);
 
         let pane = cx.new(|cx| DiffPane::new(false, cx));
         let weak = cx.weak_entity();
@@ -179,6 +181,7 @@ impl NewPullRequestView {
             compare_select,
             subject,
             description,
+            labels,
             merge_base: None,
             commits: None,
             loading: false,
@@ -214,6 +217,7 @@ impl NewPullRequestView {
 
         let subject = self.subject.read(cx).value().to_string();
         let description = self.description.read(cx).value().to_string();
+        let labels = PullRequest::parse_labels(self.labels.read(cx).value());
         let branch_name = self.compare.to_string();
         let compare_ref = self.compare_ref();
         let store = self.store.clone();
@@ -232,6 +236,7 @@ impl NewPullRequestView {
                     compare_ref,
                     (!subject.is_empty()).then_some(subject),
                     description,
+                    labels,
                     Some(branch_name),
                     false,
                     cx,
@@ -1054,6 +1059,10 @@ impl Render for NewPullRequestView {
                                 Input::new("pr-description", self.description.clone())
                                     .rows(3)
                                     .placeholder("Describe..."),
+                            )
+                            .child(
+                                Input::new("pr-labels", self.labels.clone())
+                                    .placeholder("Labels (comma-separated, e.g. bug, ui)"),
                             )
                             .when_some(self.error.clone(), |this, error| {
                                 this.child(

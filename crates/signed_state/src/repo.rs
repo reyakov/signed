@@ -23,7 +23,7 @@ use signed_git::Nip34Binding;
 use signed_git::{GitCache, GitHttpAuth, PatchParser, Repo, RepoSyncStatus};
 
 use crate::IoSpawn as _;
-use crate::backend::{AnnouncementSyncOutcome, Backend, BackendEvent};
+use crate::backend::{AnnouncementFreshness, AnnouncementSyncOutcome, Backend, BackendEvent};
 use crate::bootstrap::user_grasp_list_servers;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::checkouts::CheckoutsStore;
@@ -231,6 +231,9 @@ pub struct RepoStore {
     #[cfg(not(target_arch = "wasm32"))]
     pub checking_out_pr: bool,
     pub syncing_announcement: bool,
+    pub checking_announcement_freshness: bool,
+    pub announcement_freshness: Option<AnnouncementFreshness>,
+    pub announcement_freshness_error: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub sync_statuses: Vec<CheckoutSyncStatus>,
     // Avoids re-subscribing and re-fetching on every refresh.
@@ -328,6 +331,8 @@ impl RepoStore {
         self.addr = Some(announcement.addr());
         self.announcement = Some(announcement.clone());
         self.loaded = false;
+        self.announcement_freshness = None;
+        self.announcement_freshness_error = None;
 
         if self._subscriptions.is_empty() {
             #[cfg(not(target_arch = "wasm32"))]
@@ -1029,6 +1034,7 @@ impl RepoStore {
         &mut self,
         subject: Option<String>,
         description: String,
+        labels: Vec<String>,
         branch_name: Option<String>,
         patch: String,
         draft: bool,
@@ -1038,6 +1044,8 @@ impl RepoStore {
     ) -> Task<Result<(), Error>> {
         self.last_error = None;
         self.last_warning = None;
+
+        let labels = PullRequest::normalize_labels(labels);
 
         let Some(addr) = self.addr.clone() else {
             self.not_announced(cx);
@@ -1224,7 +1232,7 @@ impl RepoStore {
                     repository: addr.clone().into(),
                     content: description,
                     subject,
-                    labels: Vec::new(),
+                    labels,
                     branch_name,
                     clone,
                     current_commit,
@@ -1340,6 +1348,7 @@ impl RepoStore {
         compare_ref: String,
         subject: Option<String>,
         description: String,
+        labels: Vec<String>,
         branch_name: Option<String>,
         draft: bool,
         cx: &mut Context<Self>,
@@ -1368,6 +1377,7 @@ impl RepoStore {
                 let publish = this.open_pull_request(
                     subject,
                     description,
+                    labels,
                     branch_name,
                     patch,
                     draft,
@@ -1612,6 +1622,72 @@ impl RepoStore {
         })
     }
 
+    /// Inspects per-grasp-server announcement freshness without re-publishing.
+    pub fn check_announcement_freshness(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AnnouncementFreshness, Error>> {
+        if self.checking_announcement_freshness {
+            return Task::ready(Err(anyhow::anyhow!(
+                "An announcement freshness check is already in progress"
+            )));
+        }
+
+        let Some(addr) = self.addr.clone() else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "This repository is not published to Nostr yet"
+            )));
+        };
+
+        let announcement = self.action_announcement(cx);
+        let hint_relays = announcement
+            .as_ref()
+            .map(|item| item.relays.clone())
+            .unwrap_or_default();
+        let is_private = announcement.as_ref().is_some_and(|item| item.private);
+
+        self.checking_announcement_freshness = true;
+        self.announcement_freshness_error = None;
+        cx.notify();
+
+        let backend = Backend::global(cx);
+        let inspect = backend.update(cx, |backend, cx| {
+            backend.inspect_announcement_freshness(addr, hint_relays, is_private, cx)
+        });
+
+        cx.spawn(async move |this, cx| {
+            let guard = cx.on_drop(&this, |this, cx| {
+                this.checking_announcement_freshness = false;
+                cx.notify();
+            });
+            let result = inspect.await;
+
+            this.update(cx, |this, cx| {
+                this.checking_announcement_freshness = false;
+
+                match &result {
+                    Ok(freshness) => {
+                        let changed = this.announcement.as_ref().map(|item| item.event_id)
+                            != Some(freshness.announcement.event_id);
+                        this.announcement_freshness = Some(freshness.clone());
+                        this.announcement_freshness_error = None;
+                        if changed {
+                            this.refresh(cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.announcement_freshness_error = Some(error.to_string());
+                    }
+                }
+
+                cx.notify();
+            })?;
+
+            guard.abort();
+            result
+        })
+    }
+
     /// Reconciles this repository's announcement across its relays and refreshes local state.
     pub fn sync_announcement(
         &mut self,
@@ -1654,8 +1730,10 @@ impl RepoStore {
                 this.syncing_announcement = false;
 
                 match &result {
-                    Ok(_) => {
+                    Ok(outcome) => {
                         this.last_error = None;
+                        this.announcement_freshness = Some(outcome.freshness());
+                        this.announcement_freshness_error = None;
                         this.refresh(cx);
                     }
                     Err(error) => {
@@ -1771,6 +1849,10 @@ impl RepoStore {
                     Ok(outcome) => {
                         this.last_error = None;
                         this.last_push_warning = outcome.partial_warning();
+                        if let Some(sync) = &outcome.announcement_sync {
+                            this.announcement_freshness = Some(sync.freshness());
+                            this.announcement_freshness_error = None;
+                        }
                         this.refresh(cx);
                     }
                     Err(e) => {

@@ -80,14 +80,21 @@ struct TrackedSubscription {
     done: Option<futures::channel::oneshot::Sender<usize>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Default)]
-struct SubscriptionTracker {
-    entries: Arc<Mutex<HashMap<SubscriptionId, TrackedSubscription>>>,
+struct TrackedRelayQuery {
+    relay: RelayUrl,
+    latest: Option<Event>,
+    done: Option<futures::channel::oneshot::Sender<Result<Option<Event>, String>>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct SubscriptionTracker {
+    #[cfg(not(target_arch = "wasm32"))]
+    entries: Arc<Mutex<HashMap<SubscriptionId, TrackedSubscription>>>,
+    relay_queries: Arc<Mutex<HashMap<SubscriptionId, TrackedRelayQuery>>>,
+}
+
 impl SubscriptionTracker {
+    #[cfg(not(target_arch = "wasm32"))]
     fn register(
         &self,
         id: SubscriptionId,
@@ -114,33 +121,120 @@ impl SubscriptionTracker {
         receiver
     }
 
-    fn finish_relay(&self, id: &SubscriptionId, relay: &RelayUrl, failed: bool) {
-        let completed = {
-            let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(entry) = guard.get_mut(id) else {
-                return;
-            };
-            if !entry.pending.remove(relay) {
-                return;
-            }
-            if failed {
-                entry.failed += 1;
-            }
-            if entry.pending.is_empty() {
-                guard.remove(id)
-            } else {
-                None
-            }
-        };
+    fn register_relay_query(
+        &self,
+        id: SubscriptionId,
+        relay: RelayUrl,
+    ) -> futures::channel::oneshot::Receiver<Result<Option<Event>, String>> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let mut guard = self
+            .relay_queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.insert(
+            id,
+            TrackedRelayQuery {
+                relay,
+                latest: None,
+                done: Some(sender),
+            },
+        );
+        receiver
+    }
 
-        if let Some(mut entry) = completed
-            && let Some(done) = entry.done.take()
-            && done.send(entry.failed).is_err()
+    fn record_event(&self, id: &SubscriptionId, relay: &RelayUrl, event: &Event) {
+        let mut guard = self
+            .relay_queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(query) = guard.get_mut(id) else {
+            return;
+        };
+        if &query.relay != relay {
+            return;
+        }
+        if query
+            .latest
+            .as_ref()
+            .is_none_or(|current| Backend::is_newer_event(event, current))
         {
-            log::debug!("subscription waiter dropped before relay completion");
+            query.latest = Some(event.clone());
         }
     }
 
+    fn finish_relay(&self, id: &SubscriptionId, relay: &RelayUrl, failed: bool) {
+        self.finish_relay_closed(id, relay, failed, "subscription closed");
+    }
+
+    fn finish_relay_closed(
+        &self,
+        id: &SubscriptionId,
+        relay: &RelayUrl,
+        failed: bool,
+        reason: &str,
+    ) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let completed = {
+                let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(entry) = guard.get_mut(id)
+                    && entry.pending.remove(relay)
+                {
+                    if failed {
+                        entry.failed += 1;
+                    }
+                    if entry.pending.is_empty() {
+                        guard.remove(id)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(mut entry) = completed
+                && let Some(done) = entry.done.take()
+                && done.send(entry.failed).is_err()
+            {
+                log::debug!("subscription waiter dropped before relay completion");
+            }
+        }
+
+        let completed_query = {
+            let mut guard = self
+                .relay_queries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match guard.get(id) {
+                Some(query) if &query.relay == relay => guard.remove(id),
+                _ => None,
+            }
+        };
+
+        if let Some(mut query) = completed_query
+            && let Some(done) = query.done.take()
+        {
+            let result = if failed {
+                Err(reason.to_owned())
+            } else {
+                Ok(query.latest)
+            };
+            if done.send(result).is_err() {
+                log::debug!("relay query waiter dropped before completion");
+            }
+        }
+    }
+
+    fn cancel_relay_query(&self, id: &SubscriptionId) {
+        let mut guard = self
+            .relay_queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.remove(id);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     fn cancel(&self, id: &SubscriptionId) -> usize {
         let mut guard = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -276,6 +370,160 @@ impl AnnouncementSyncOutcome {
             republished => format!("Re-published announcement to {republished} relays"),
         }
     }
+
+    pub fn freshness(&self) -> AnnouncementFreshness {
+        let event_id = self.announcement.event_id;
+        let created_at = self.announcement.created_at;
+
+        let relays = self
+            .relays
+            .iter()
+            .map(|entry| {
+                let status = match &entry.status {
+                    AnnouncementRelayStatus::UpToDate | AnnouncementRelayStatus::Republished => {
+                        AnnouncementFreshnessStatus::UpToDate {
+                            event_id,
+                            created_at,
+                        }
+                    }
+                    AnnouncementRelayStatus::Failed(reason) => {
+                        AnnouncementFreshnessStatus::Unreachable(reason.clone())
+                    }
+                };
+                AnnouncementRelayFreshness {
+                    relay: entry.relay.clone(),
+                    status,
+                }
+            })
+            .collect();
+
+        AnnouncementFreshness {
+            announcement: self.announcement.clone(),
+            checked_at: Timestamp::now(),
+            relays,
+        }
+    }
+}
+
+/// Announcement freshness for one grasp relay listed in the repository announcement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnouncementFreshnessStatus {
+    /// Relay already holds the latest signed announcement event.
+    UpToDate {
+        event_id: EventId,
+        created_at: Timestamp,
+    },
+    /// Relay holds an older (or NIP-01 tie-break losing) announcement event.
+    Stale {
+        event_id: EventId,
+        created_at: Timestamp,
+    },
+    /// Relay responded cleanly but has no non-deleted announcement for this repository.
+    Missing,
+    /// Relay could not be connected to or queried, or rejected a write during sync.
+    Unreachable(String),
+}
+
+/// Per-relay freshness result inside [`AnnouncementFreshness`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncementRelayFreshness {
+    pub relay: RelayUrl,
+    pub status: AnnouncementFreshnessStatus,
+}
+
+/// Read-only per-grasp-server announcement freshness snapshot for a repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncementFreshness {
+    /// The latest non-deleted announcement found across local storage and queried relays.
+    pub announcement: Announcement,
+    /// Timestamp when this check completed.
+    pub checked_at: Timestamp,
+    /// Freshness status for each deduplicated relay in `announcement.relays`.
+    pub relays: Vec<AnnouncementRelayFreshness>,
+}
+
+impl AnnouncementFreshness {
+    pub fn up_to_date_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementFreshnessStatus::UpToDate { .. }))
+            .count()
+    }
+
+    pub fn stale_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementFreshnessStatus::Stale { .. }))
+            .count()
+    }
+
+    pub fn missing_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementFreshnessStatus::Missing))
+            .count()
+    }
+
+    pub fn unreachable_count(&self) -> usize {
+        self.relays
+            .iter()
+            .filter(|entry| matches!(entry.status, AnnouncementFreshnessStatus::Unreachable(_)))
+            .count()
+    }
+
+    pub fn outdated_count(&self) -> usize {
+        self.stale_count() + self.missing_count()
+    }
+
+    pub fn needs_sync(&self) -> bool {
+        self.outdated_count() > 0
+    }
+
+    pub fn is_all_up_to_date(&self) -> bool {
+        !self.relays.is_empty() && self.up_to_date_count() == self.relays.len()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.relays.is_empty() {
+            return "Repository lists no grasp relays".to_owned();
+        }
+
+        if self.is_all_up_to_date() {
+            return match self.relays.len() {
+                1 => "1 grasp relay up to date".to_owned(),
+                count => format!("All {count} grasp relays up to date"),
+            };
+        }
+
+        let mut parts = Vec::new();
+        let up_to_date = self.up_to_date_count();
+        let stale = self.stale_count();
+        let missing = self.missing_count();
+        let unreachable = self.unreachable_count();
+
+        if up_to_date > 0 {
+            parts.push(format!("{up_to_date} up to date"));
+        }
+        if stale > 0 {
+            parts.push(format!("{stale} stale"));
+        }
+        if missing > 0 {
+            parts.push(format!("{missing} missing"));
+        }
+        if unreachable > 0 {
+            parts.push(format!("{unreachable} unreachable"));
+        }
+
+        parts.join(", ")
+    }
+}
+
+struct DiscoveredAnnouncement {
+    event: Event,
+    announcement: Announcement,
+    target_relays: Vec<RelayUrl>,
+    observed: HashMap<RelayUrl, Result<Option<Event>, String>>,
+    ephemeral_relays: HashSet<RelayUrl>,
 }
 
 enum UpdateEvent {
@@ -289,17 +537,18 @@ impl UpdateEvent {
     async fn next(
         notifications: &mut (impl futures::Stream<Item = ClientNotification> + Unpin),
         seen: &mut HashSet<EventId>,
-        #[cfg(not(target_arch = "wasm32"))] subscriptions: &SubscriptionTracker,
+        subscriptions: &SubscriptionTracker,
     ) -> Option<Self> {
         loop {
             match notifications.next().await {
                 Some(ClientNotification::Message {
-                    #[cfg(not(target_arch = "wasm32"))]
-                    relay_url,
-                    message,
-                    ..
+                    relay_url, message, ..
                 }) => match *message {
-                    RelayMessage::Event { event, .. } => {
+                    RelayMessage::Event {
+                        subscription_id,
+                        event,
+                    } => {
+                        subscriptions.record_event(&subscription_id, &relay_url, &event);
                         let update = match event.kind {
                             Kind::Metadata => UpdateEvent::Profile(event.pubkey),
                             Kind::GitUserGraspList => UpdateEvent::Grasp(event.pubkey),
@@ -320,23 +569,22 @@ impl UpdateEvent {
                             return Some(update);
                         }
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
                     RelayMessage::EndOfStoredEvents {
                         subscription_id, ..
                     } => {
                         subscriptions.finish_relay(&subscription_id, &relay_url, false);
                     }
-                    #[cfg(not(target_arch = "wasm32"))]
                     RelayMessage::Closed {
                         subscription_id,
                         message,
                     } => match MachineReadablePrefix::parse(&message) {
                         Some(MachineReadablePrefix::AuthRequired) => {}
                         prefix => {
-                            subscriptions.finish_relay(
+                            subscriptions.finish_relay_closed(
                                 &subscription_id,
                                 &relay_url,
                                 prefix.is_some(),
+                                &message,
                             );
                         }
                     },
@@ -399,7 +647,6 @@ pub struct Backend {
     private_relays_error: Option<String>,
     tracked_private_relays: Arc<RwLock<HashSet<RelayUrl>>>,
     http_auth_cache: AuthCache,
-    #[cfg(not(target_arch = "wasm32"))]
     subscriptions: SubscriptionTracker,
     #[cfg(not(target_arch = "wasm32"))]
     pushing_repos: HashSet<RepoAddr>,
@@ -437,24 +684,16 @@ impl Backend {
     ) -> Self {
         // Subscribe to client notifications synchronously before returning so no early message is missed.
         let mut notifications = client.notifications();
-        #[cfg(not(target_arch = "wasm32"))]
         let subscriptions = SubscriptionTracker::default();
-        #[cfg(not(target_arch = "wasm32"))]
         let pump_subscriptions = subscriptions.clone();
 
         let pump: Task<Result<(), Error>> = cx.spawn(async move |this, cx| {
             let mut pending = PendingUpdates::default();
             let mut seen: HashSet<EventId> = HashSet::new();
 
-            while pending.push(
-                UpdateEvent::next(
-                    &mut notifications,
-                    &mut seen,
-                    #[cfg(not(target_arch = "wasm32"))]
-                    &pump_subscriptions,
-                )
-                .await,
-            ) {
+            while pending
+                .push(UpdateEvent::next(&mut notifications, &mut seen, &pump_subscriptions).await)
+            {
                 let deadline = Instant::now() + PUMP_DEBOUNCE;
 
                 loop {
@@ -466,12 +705,8 @@ impl Backend {
                     let timer = cx.background_executor().timer(deadline - now);
                     futures::pin_mut!(timer);
 
-                    let next = UpdateEvent::next(
-                        &mut notifications,
-                        &mut seen,
-                        #[cfg(not(target_arch = "wasm32"))]
-                        &pump_subscriptions,
-                    );
+                    let next =
+                        UpdateEvent::next(&mut notifications, &mut seen, &pump_subscriptions);
                     futures::pin_mut!(next);
 
                     match futures::future::select(next, timer).await {
@@ -527,7 +762,6 @@ impl Backend {
             private_relays_error: None,
             tracked_private_relays: Arc::default(),
             http_auth_cache: Arc::default(),
-            #[cfg(not(target_arch = "wasm32"))]
             subscriptions,
             #[cfg(not(target_arch = "wasm32"))]
             pushing_repos: HashSet::new(),
@@ -1388,6 +1622,7 @@ impl Backend {
         }
 
         let client = self.client.clone();
+        let subscriptions = self.subscriptions.clone();
         let signer = self.signer.clone();
         let auth_cache = Arc::clone(&self.http_auth_cache);
         let excluded_private = self.excluded_private_relays();
@@ -1409,6 +1644,7 @@ impl Backend {
             let sync_result = cx
                 .spawn_io({
                     let client = client.clone();
+                    let subscriptions = subscriptions.clone();
                     let addr = addr.clone();
                     let hint_relays = announcement.relays.clone();
                     let is_private = announcement.private;
@@ -1416,6 +1652,7 @@ impl Backend {
                     async move {
                         Self::reconcile_announcement_on_client(
                             &client,
+                            &subscriptions,
                             &addr,
                             &hint_relays,
                             is_private,
@@ -2050,6 +2287,7 @@ impl Backend {
 
     async fn query_relay_latest_event(
         client: &Client,
+        subscriptions: &SubscriptionTracker,
         url: &RelayUrl,
         filter: Filter,
         read_only: bool,
@@ -2092,32 +2330,60 @@ impl Backend {
             return (added, Err(error.to_string()));
         }
 
-        // Stream directly from one relay so RelayPool's cross-relay EventId deduplication does not hide freshness.
-        let mut stream = match relay.stream_events(filter).timeout(timeout).await {
-            Ok(stream) => stream,
-            Err(error) => return (added, Err(error.to_string())),
-        };
+        let sub_id = SubscriptionId::generate();
+        let done = subscriptions.register_relay_query(sub_id.clone(), url.clone());
+        let opts = SubscribeAutoCloseOptions::default()
+            .exit_policy(ReqExitPolicy::ExitOnEOSE)
+            .timeout(Some(timeout));
 
-        let mut latest: Option<Event> = None;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(event) => {
-                    if latest
-                        .as_ref()
-                        .is_none_or(|current| Self::is_newer_event(&event, current))
-                    {
-                        latest = Some(event);
-                    }
-                }
-                Err(error) => return (added, Err(error.to_string())),
-            }
+        if let Err(error) = relay
+            .subscribe(filter)
+            .with_id(sub_id.clone())
+            .close_on(opts)
+            .await
+        {
+            subscriptions.cancel_relay_query(&sub_id);
+            return (added, Err(error.to_string()));
         }
 
-        (added, Ok(latest))
+        let outcome = match done.await {
+            Ok(result) => result,
+            Err(_) => Err("subscription waiter closed".to_owned()),
+        };
+
+        (added, outcome)
+    }
+
+    async fn run_with_client_notifications<F, T>(
+        client: &Client,
+        subscriptions: &SubscriptionTracker,
+        future: F,
+    ) -> T
+    where
+        F: Future<Output = T>,
+    {
+        let mut notifications = client.notifications();
+        let mut seen = HashSet::new();
+
+        let pump = async {
+            while UpdateEvent::next(&mut notifications, &mut seen, subscriptions)
+                .await
+                .is_some()
+            {}
+        };
+
+        futures::pin_mut!(future);
+        futures::pin_mut!(pump);
+
+        match futures::future::select(future, pump).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(((), remaining)) => remaining.await,
+        }
     }
 
     async fn owner_outbox_relays(
         client: &Client,
+        subscriptions: &SubscriptionTracker,
         owner: PublicKey,
         excluded_private: &HashSet<RelayUrl>,
     ) -> Vec<RelayUrl> {
@@ -2148,6 +2414,7 @@ impl Backend {
                 async move {
                     let (added, result) = Self::query_relay_latest_event(
                         client,
+                        subscriptions,
                         url,
                         query_filter,
                         true,
@@ -2313,16 +2580,20 @@ impl Backend {
         Ok(candidate.is_effectively_private(&announcements))
     }
 
-    /// Reconciles `addr`'s kind `30617` announcement across `hint_relays` and `discovery_relays`,
-    /// re-publishing the newest signed event verbatim to lagging relays listed in that announcement.
-    pub async fn reconcile_announcement_with_sources(
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "discovery sources and privacy context"
+    )]
+    async fn discover_announcement_with_sources(
         client: &Client,
+        subscriptions: &SubscriptionTracker,
         addr: &RepoAddr,
         hint_relays: &[RelayUrl],
         discovery_relays: &[RelayUrl],
         known_private: bool,
         excluded_private: &HashSet<RelayUrl>,
-    ) -> Result<AnnouncementSyncOutcome, Error> {
+        read_only_targets: bool,
+    ) -> Result<DiscoveredAnnouncement, Error> {
         let deletions =
             Deletions::from_events(client.database().query(Filters::deletions()).await?);
 
@@ -2338,7 +2609,7 @@ impl Backend {
                 .is_some_and(|announcement| announcement.private);
 
         let mut observed: HashMap<RelayUrl, Result<Option<Event>, String>> = HashMap::new();
-        let mut ephemeral_discovery_relays: HashSet<RelayUrl> = HashSet::new();
+        let mut ephemeral_relays: HashSet<RelayUrl> = HashSet::new();
 
         let mut seen_pass1 = HashSet::new();
         let mut query_relays: Vec<(RelayUrl, bool)> = Vec::new();
@@ -2351,8 +2622,9 @@ impl Backend {
             if !effective_private && excluded_private.contains(relay) {
                 continue;
             }
+
             if seen_pass1.insert(relay.clone()) {
-                query_relays.push((relay.clone(), false));
+                query_relays.push((relay.clone(), read_only_targets));
             }
         }
 
@@ -2367,13 +2639,22 @@ impl Backend {
             }
         }
 
+        let probe_client =
+            (read_only_targets && !effective_private).then(|| ClientBuilder::default().build());
+        let probe_subscriptions = SubscriptionTracker::default();
+        let (query_client, query_subscriptions) = match &probe_client {
+            Some(probe) => (probe, &probe_subscriptions),
+            None => (client, subscriptions),
+        };
+
         let filter = addr.announcement_filter();
-        let pass1 = futures::future::join_all(query_relays.iter().map(|(url, read_only)| {
+        let pass1_fut = futures::future::join_all(query_relays.iter().map(|(url, read_only)| {
             let filter = filter.clone();
             let read_only = *read_only;
             async move {
                 let (added, result) = Self::query_relay_latest_event(
-                    client,
+                    query_client,
+                    query_subscriptions,
                     url,
                     filter,
                     read_only,
@@ -2382,13 +2663,18 @@ impl Backend {
                 .await;
                 (url.clone(), read_only, added, result)
             }
-        }))
-        .await;
+        }));
+
+        let pass1 = if let Some(probe) = &probe_client {
+            Self::run_with_client_notifications(probe, &probe_subscriptions, pass1_fut).await
+        } else {
+            pass1_fut.await
+        };
 
         let mut latest_event = local_latest;
         for (url, read_only, added, result) in pass1 {
             if read_only && added {
-                ephemeral_discovery_relays.insert(url.clone());
+                ephemeral_relays.insert(url.clone());
             }
             let normalized = result.map(|maybe_event| {
                 maybe_event.filter(|event| {
@@ -2421,12 +2707,8 @@ impl Backend {
                     Ok(true) => effective_private = true,
                     Ok(false) => {}
                     Err(error) => {
-                        Self::cleanup_ephemeral_relays(
-                            client,
-                            &ephemeral_discovery_relays,
-                            &HashSet::new(),
-                        )
-                        .await;
+                        Self::cleanup_ephemeral_relays(client, &ephemeral_relays, &HashSet::new())
+                            .await;
                         return Err(error);
                     }
                 }
@@ -2446,23 +2728,32 @@ impl Backend {
                 break;
             }
 
-            let round_results = futures::future::join_all(missing.iter().map(|url| {
+            let round_fut = futures::future::join_all(missing.iter().map(|url| {
                 let filter = filter.clone();
                 async move {
-                    let (_added, result) = Self::query_relay_latest_event(
-                        client,
+                    let (added, result) = Self::query_relay_latest_event(
+                        query_client,
+                        query_subscriptions,
                         url,
                         filter,
-                        false,
+                        read_only_targets,
                         ANNOUNCEMENT_RELAY_TIMEOUT,
                     )
                     .await;
-                    (url.clone(), result)
+                    (url.clone(), added, result)
                 }
-            }))
-            .await;
+            }));
 
-            for (url, result) in round_results {
+            let round_results = if let Some(probe) = &probe_client {
+                Self::run_with_client_notifications(probe, &probe_subscriptions, round_fut).await
+            } else {
+                round_fut.await
+            };
+
+            for (url, added, result) in round_results {
+                if read_only_targets && added {
+                    ephemeral_relays.insert(url.clone());
+                }
                 let normalized = result.map(|maybe_event| {
                     maybe_event.filter(|event| {
                         !deletions.is_deleted(event) && Announcement::from_event(event).is_ok()
@@ -2481,21 +2772,20 @@ impl Backend {
             }
         }
 
+        if let Some(probe) = &probe_client {
+            probe.shutdown().await;
+            ephemeral_relays.clear();
+        }
+
         let Some(latest_event) = latest_event else {
-            Self::cleanup_ephemeral_relays(client, &ephemeral_discovery_relays, &HashSet::new())
-                .await;
+            Self::cleanup_ephemeral_relays(client, &ephemeral_relays, &HashSet::new()).await;
             bail!("no announcement of {addr} was found");
         };
 
         let mut latest_announcement = match Announcement::from_event(&latest_event) {
             Ok(announcement) => announcement,
             Err(error) => {
-                Self::cleanup_ephemeral_relays(
-                    client,
-                    &ephemeral_discovery_relays,
-                    &HashSet::new(),
-                )
-                .await;
+                Self::cleanup_ephemeral_relays(client, &ephemeral_relays, &HashSet::new()).await;
                 return Err(error.into());
             }
         };
@@ -2511,12 +2801,8 @@ impl Backend {
                 Ok(true) => effective_private = true,
                 Ok(false) => {}
                 Err(error) => {
-                    Self::cleanup_ephemeral_relays(
-                        client,
-                        &ephemeral_discovery_relays,
-                        &HashSet::new(),
-                    )
-                    .await;
+                    Self::cleanup_ephemeral_relays(client, &ephemeral_relays, &HashSet::new())
+                        .await;
                     return Err(error);
                 }
             }
@@ -2530,13 +2816,268 @@ impl Backend {
             &latest_announcement.relays,
             (!latest_announcement.private).then_some(excluded_private),
         );
-        let target_set: HashSet<RelayUrl> = target_relays.iter().cloned().collect();
 
-        let stale_relays: Vec<RelayUrl> = target_relays
+        Ok(DiscoveredAnnouncement {
+            event: latest_event,
+            announcement: latest_announcement,
+            target_relays,
+            observed,
+            ephemeral_relays,
+        })
+    }
+
+    async fn resolve_announcement_discovery_relays(
+        client: &Client,
+        subscriptions: &SubscriptionTracker,
+        addr: &RepoAddr,
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<(bool, Vec<RelayUrl>), Error> {
+        let deletions =
+            Deletions::from_events(client.database().query(Filters::deletions()).await?);
+        let local_private = Self::stored_announcement_event_with_privacy(client, addr, &deletions)
+            .await?
+            .is_some_and(|(_, announcement)| announcement.private);
+        let effective_private = known_private || local_private;
+
+        if effective_private {
+            return Ok((true, Vec::new()));
+        }
+
+        if let Err(error) = ensure_bootstrap_relays(client).await {
+            log::warn!("failed to ensure bootstrap relays for announcement discovery: {error}");
+        }
+
+        let mut seen = HashSet::new();
+        let mut discovery_relays: Vec<RelayUrl> = BOOTSTRAP_RELAYS
             .iter()
-            .filter(|relay| match observed.get(*relay) {
+            .filter_map(|url| RelayUrl::parse(url).ok())
+            .filter(|relay| !excluded_private.contains(relay) && seen.insert(relay.clone()))
+            .collect();
+
+        for relay in
+            Self::owner_outbox_relays(client, subscriptions, addr.public_key(), excluded_private)
+                .await
+        {
+            if seen.insert(relay.clone()) {
+                discovery_relays.push(relay);
+            }
+        }
+
+        Ok((false, discovery_relays))
+    }
+
+    pub async fn inspect_announcement_freshness_with_sources(
+        client: &Client,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        discovery_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementFreshness, Error> {
+        let subscriptions = SubscriptionTracker::default();
+        Self::run_with_client_notifications(
+            client,
+            &subscriptions,
+            Self::inspect_announcement_freshness_with_tracker(
+                client,
+                &subscriptions,
+                addr,
+                hint_relays,
+                discovery_relays,
+                known_private,
+                excluded_private,
+            ),
+        )
+        .await
+    }
+
+    async fn inspect_announcement_freshness_with_tracker(
+        client: &Client,
+        subscriptions: &SubscriptionTracker,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        discovery_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementFreshness, Error> {
+        let discovered = Self::discover_announcement_with_sources(
+            client,
+            subscriptions,
+            addr,
+            hint_relays,
+            discovery_relays,
+            known_private,
+            excluded_private,
+            true,
+        )
+        .await?;
+
+        let relays = discovered
+            .target_relays
+            .iter()
+            .map(|relay| {
+                let status = match discovered.observed.get(relay) {
+                    Some(Ok(Some(event))) if event.id == discovered.event.id => {
+                        AnnouncementFreshnessStatus::UpToDate {
+                            event_id: event.id,
+                            created_at: event.created_at,
+                        }
+                    }
+                    Some(Ok(Some(event))) => AnnouncementFreshnessStatus::Stale {
+                        event_id: event.id,
+                        created_at: event.created_at,
+                    },
+                    Some(Ok(None)) => AnnouncementFreshnessStatus::Missing,
+                    Some(Err(reason)) => AnnouncementFreshnessStatus::Unreachable(reason.clone()),
+                    None => {
+                        AnnouncementFreshnessStatus::Unreachable("relay was not queried".to_owned())
+                    }
+                };
+                AnnouncementRelayFreshness {
+                    relay: relay.clone(),
+                    status,
+                }
+            })
+            .collect();
+
+        Self::cleanup_ephemeral_relays(client, &discovered.ephemeral_relays, &HashSet::new()).await;
+
+        Ok(AnnouncementFreshness {
+            announcement: discovered.announcement,
+            checked_at: Timestamp::now(),
+            relays,
+        })
+    }
+
+    async fn inspect_announcement_freshness_on_client(
+        client: &Client,
+        subscriptions: &SubscriptionTracker,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementFreshness, Error> {
+        let (effective_private, discovery_relays) = Self::resolve_announcement_discovery_relays(
+            client,
+            subscriptions,
+            addr,
+            known_private,
+            excluded_private,
+        )
+        .await?;
+
+        Self::inspect_announcement_freshness_with_tracker(
+            client,
+            subscriptions,
+            addr,
+            hint_relays,
+            &discovery_relays,
+            effective_private,
+            excluded_private,
+        )
+        .await
+    }
+
+    /// Inspects per-grasp-server announcement freshness and tracks any newly discovered private relays.
+    pub fn inspect_announcement_freshness(
+        &mut self,
+        addr: RepoAddr,
+        hint_relays: Vec<RelayUrl>,
+        known_private: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AnnouncementFreshness, Error>> {
+        if known_private {
+            self.track_private_relays(&hint_relays);
+        }
+
+        let client = self.client.clone();
+        let subscriptions = self.subscriptions.clone();
+        let excluded_private = self.excluded_private_relays();
+
+        cx.spawn(async move |this, cx| {
+            let freshness = cx
+                .spawn_io(async move {
+                    Self::inspect_announcement_freshness_on_client(
+                        &client,
+                        &subscriptions,
+                        &addr,
+                        &hint_relays,
+                        known_private,
+                        &excluded_private,
+                    )
+                    .await
+                })
+                .await?;
+
+            if freshness.announcement.private
+                && let Err(error) = this.update(cx, |backend, _| {
+                    backend.track_private_relays(&freshness.announcement.relays);
+                })
+            {
+                log::debug!("backend dropped before tracking discovered private relays: {error}");
+            }
+
+            Ok(freshness)
+        })
+    }
+
+    /// Reconciles `addr`'s kind `30617` announcement across `hint_relays` and `discovery_relays`,
+    /// re-publishing the newest signed event verbatim to lagging relays listed in that announcement.
+    pub async fn reconcile_announcement_with_sources(
+        client: &Client,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        discovery_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementSyncOutcome, Error> {
+        let subscriptions = SubscriptionTracker::default();
+        Self::run_with_client_notifications(
+            client,
+            &subscriptions,
+            Self::reconcile_announcement_with_tracker(
+                client,
+                &subscriptions,
+                addr,
+                hint_relays,
+                discovery_relays,
+                known_private,
+                excluded_private,
+            ),
+        )
+        .await
+    }
+
+    async fn reconcile_announcement_with_tracker(
+        client: &Client,
+        subscriptions: &SubscriptionTracker,
+        addr: &RepoAddr,
+        hint_relays: &[RelayUrl],
+        discovery_relays: &[RelayUrl],
+        known_private: bool,
+        excluded_private: &HashSet<RelayUrl>,
+    ) -> Result<AnnouncementSyncOutcome, Error> {
+        let mut discovered = Self::discover_announcement_with_sources(
+            client,
+            subscriptions,
+            addr,
+            hint_relays,
+            discovery_relays,
+            known_private,
+            excluded_private,
+            false,
+        )
+        .await?;
+
+        let target_set: HashSet<RelayUrl> = discovered.target_relays.iter().cloned().collect();
+
+        let stale_relays: Vec<RelayUrl> = discovered
+            .target_relays
+            .iter()
+            .filter(|relay| match discovered.observed.get(*relay) {
                 Some(Err(_)) => false,
-                Some(Ok(Some(event))) if event.id == latest_event.id => false,
+                Some(Ok(Some(event))) if event.id == discovered.event.id => false,
                 _ => true,
             })
             .cloned()
@@ -2546,7 +3087,7 @@ impl Backend {
             None
         } else {
             for relay in &stale_relays {
-                ephemeral_discovery_relays.remove(relay);
+                discovered.ephemeral_relays.remove(relay);
                 if let Err(error) = client.add_relay(relay).and_connect().await {
                     log::warn!(
                         "failed to prepare relay {relay} for announcement republish: {error}"
@@ -2555,18 +3096,19 @@ impl Backend {
             }
             Some(
                 client
-                    .send_event(&latest_event)
+                    .send_event(&discovered.event)
                     .to(stale_relays.iter().cloned())
                     .await,
             )
         };
 
-        let relays = target_relays
+        let relays = discovered
+            .target_relays
             .iter()
             .map(|relay| {
                 let status =
-                    match observed.get(relay) {
-                        Some(Ok(Some(event))) if event.id == latest_event.id => {
+                    match discovered.observed.get(relay) {
+                        Some(Ok(Some(event))) if event.id == discovered.event.id => {
                             AnnouncementRelayStatus::UpToDate
                         }
                         Some(Err(reason)) => AnnouncementRelayStatus::Failed(reason.clone()),
@@ -2592,65 +3134,38 @@ impl Backend {
             })
             .collect();
 
-        Self::cleanup_ephemeral_relays(client, &ephemeral_discovery_relays, &target_set).await;
+        Self::cleanup_ephemeral_relays(client, &discovered.ephemeral_relays, &target_set).await;
 
         Ok(AnnouncementSyncOutcome {
-            announcement: latest_announcement,
+            announcement: discovered.announcement,
             relays,
         })
     }
 
     async fn reconcile_announcement_on_client(
         client: &Client,
+        subscriptions: &SubscriptionTracker,
         addr: &RepoAddr,
         hint_relays: &[RelayUrl],
         known_private: bool,
         excluded_private: &HashSet<RelayUrl>,
     ) -> Result<AnnouncementSyncOutcome, Error> {
-        let deletions =
-            Deletions::from_events(client.database().query(Filters::deletions()).await?);
-        let local_private = Self::stored_announcement_event_with_privacy(client, addr, &deletions)
-            .await?
-            .is_some_and(|(_, announcement)| announcement.private);
-        let effective_private = known_private || local_private;
-
-        if effective_private {
-            return Self::reconcile_announcement_with_sources(
-                client,
-                addr,
-                hint_relays,
-                &[],
-                true,
-                excluded_private,
-            )
-            .await;
-        }
-
-        if let Err(error) = ensure_bootstrap_relays(client).await {
-            log::warn!(
-                "failed to ensure bootstrap relays for announcement reconciliation: {error}"
-            );
-        }
-
-        let mut seen = HashSet::new();
-        let mut discovery_relays: Vec<RelayUrl> = BOOTSTRAP_RELAYS
-            .iter()
-            .filter_map(|url| RelayUrl::parse(url).ok())
-            .filter(|relay| !excluded_private.contains(relay) && seen.insert(relay.clone()))
-            .collect();
-
-        for relay in Self::owner_outbox_relays(client, addr.public_key(), excluded_private).await {
-            if seen.insert(relay.clone()) {
-                discovery_relays.push(relay);
-            }
-        }
-
-        Self::reconcile_announcement_with_sources(
+        let (effective_private, discovery_relays) = Self::resolve_announcement_discovery_relays(
             client,
+            subscriptions,
+            addr,
+            known_private,
+            excluded_private,
+        )
+        .await?;
+
+        Self::reconcile_announcement_with_tracker(
+            client,
+            subscriptions,
             addr,
             hint_relays,
             &discovery_relays,
-            false,
+            effective_private,
             excluded_private,
         )
         .await
@@ -2669,6 +3184,7 @@ impl Backend {
         }
 
         let client = self.client.clone();
+        let subscriptions = self.subscriptions.clone();
         let excluded_private = self.excluded_private_relays();
 
         cx.spawn(async move |this, cx| {
@@ -2676,6 +3192,7 @@ impl Backend {
                 .spawn_io(async move {
                     Self::reconcile_announcement_on_client(
                         &client,
+                        &subscriptions,
                         &addr,
                         &hint_relays,
                         known_private,
